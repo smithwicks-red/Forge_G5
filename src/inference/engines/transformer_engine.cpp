@@ -20,6 +20,7 @@
 #include "forge/kv_memory.h"
 #include "forge/kernel_selector.h"
 #include "forge/kv_sizing.h"
+#include "forge/host_mem_pool.h"
 #include "forge/logger.h"
 #include "forge/operators.h"
 #include "forge/perf_profiler.h"
@@ -53,30 +54,6 @@ size_t file_size_bytes(const std::string& path) {
     if (end <= 0)
         return 0;
     return static_cast<size_t>(end);
-}
-
-// Available host RAM in bytes (Linux: /proc/meminfo "MemAvailable").
-// Returns 0 when it cannot be determined, so callers fall back rather than
-// guess -- a wrong guess means either a needlessly short context or an OOM
-// kill of the whole process.
-size_t available_system_memory_bytes() {
-#if defined(__linux__)
-    std::ifstream in("/proc/meminfo");
-    if (!in)
-        return 0;
-    std::string key;
-    unsigned long long kb = 0;
-    std::string unit;
-    while (in >> key >> kb >> unit) {
-        if (key == "MemAvailable:")
-            return static_cast<size_t>(kb) * 1024ull;
-        std::string rest;
-        std::getline(in, rest);  // consume the remainder of this line
-    }
-    return 0;
-#else
-    return 0;
-#endif
 }
 
 }  // namespace
@@ -1124,7 +1101,7 @@ void TransformerEngine::init_kv_cache(const ModelConfig& cfg) {
         } else {
             // Host KV competes with the OS page cache and every other process,
             // so only claim a fraction of what is actually available.
-            const size_t host_ram = available_system_memory_bytes();
+            const size_t host_ram = host_mem::available_system_bytes();
             if (host_ram > 0)
                 usable_mem = host_ram / 2;
         }

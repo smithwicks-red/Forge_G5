@@ -12,6 +12,7 @@
 #include "forge/inference/tensor_device_utils.h"
 #include "forge/inference_batch.h"
 #include "forge/kv_cache_dtype.h"
+#include "forge/host_mem_pool.h"
 #include "forge/logger.h"
 #include "forge/operators.h"
 #include "forge/perf_profiler.h"
@@ -21,35 +22,6 @@
 #endif
 
 namespace forge {
-
-namespace {
-
-// Available host RAM in bytes (Linux: /proc/meminfo "MemAvailable").
-// Returns 0 when it cannot be determined, so the caller keeps the requested
-// context rather than guessing: a wrong guess means either a needlessly short
-// context or an OOM kill of the whole process. Mirrors the identically named
-// helper in transformer_engine.cpp.
-size_t available_system_memory_bytes() {
-#if defined(__linux__)
-    std::ifstream in("/proc/meminfo");
-    if (!in)
-        return 0;
-    std::string key;
-    unsigned long long kb = 0;
-    std::string unit;
-    while (in >> key >> kb >> unit) {
-        if (key == "MemAvailable:")
-            return static_cast<size_t>(kb) * 1024ull;
-        std::string rest;
-        std::getline(in, rest);  // consume the remainder of this line
-    }
-    return 0;
-#else
-    return 0;
-#endif
-}
-
-}  // namespace
 
 Gemma4Engine::Gemma4Engine(Model& model, InferenceContext& ctx)
     : TransformerEngine(model, ctx), attention_(kv_cache_) {
@@ -239,7 +211,7 @@ void Gemma4Engine::init_kv_cache(const ModelConfig& cfg) {
 #endif
         } else {
             // Host KV competes with the page cache and every other process.
-            const size_t host_ram = available_system_memory_bytes();
+            const size_t host_ram = host_mem::available_system_bytes();
             if (host_ram > 0)
                 usable_mem = host_ram / 2;
         }

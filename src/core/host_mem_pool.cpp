@@ -1,13 +1,21 @@
 #include "forge/host_mem_pool.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
 #if defined(_MSC_VER)
 #include <malloc.h>
+#endif
+#if defined(__linux__)
+#include <fstream>
+#include <string>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
 #endif
 
 namespace forge {
@@ -181,6 +189,47 @@ void print_stats() {
     double hit_pct = p.allocs > 0 ? 100.0 * p.hits / p.allocs : 0.0;
     std::fprintf(stderr, "[host_mem_pool] allocs=%zu hits=%zu (%.1f%%) cached=%zuKB live=%zu\n",
                  p.allocs, p.hits, hit_pct, p.cached / 1024, p.sizes.size());
+}
+
+size_t available_system_bytes() {
+#if defined(__linux__)
+    std::ifstream in("/proc/meminfo");
+    if (!in)
+        return 0;
+    std::string key;
+    unsigned long long kb = 0;
+    std::string unit;
+    while (in >> key >> kb >> unit) {
+        if (key == "MemAvailable:")
+            return static_cast<size_t>(
+                std::min<unsigned long long>(kb * 1024ull, std::numeric_limits<size_t>::max()));
+        std::string rest;
+        std::getline(in, rest);  // consume the remainder of this line
+    }
+    return 0;
+#elif defined(__APPLE__)
+    // Free plus inactive pages: inactive pages are reclaimed without paging
+    // anything out, which is about what Linux reports as MemAvailable. The
+    // 32-bit vm_statistics form exists on every Darwin release
+    // (host_statistics64 needs 10.6).
+    mach_port_t host = mach_host_self();
+    vm_statistics_data_t vm;
+    mach_msg_type_number_t count = HOST_VM_INFO_COUNT;
+    vm_size_t page = 0;
+    const bool ok = host_page_size(host, &page) == KERN_SUCCESS &&
+                    host_statistics(host, HOST_VM_INFO, reinterpret_cast<host_info_t>(&vm),
+                                    &count) == KERN_SUCCESS;
+    mach_port_deallocate(mach_task_self(), host);
+    if (!ok || page == 0)
+        return 0;
+    const uint64_t bytes =
+        (static_cast<uint64_t>(vm.free_count) + static_cast<uint64_t>(vm.inactive_count)) *
+        static_cast<uint64_t>(page);
+    // A 32-bit process cannot use more than size_t anyway.
+    return static_cast<size_t>(std::min<uint64_t>(bytes, std::numeric_limits<size_t>::max()));
+#else
+    return 0;
+#endif
 }
 
 }  // namespace host_mem

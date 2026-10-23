@@ -24,6 +24,11 @@ void deallocate(void* ptr);
 // Free every cached block back to the OS.
 void clear_cache();
 
+// RAM the system could give this process without paging anything out, in
+// bytes: MemAvailable on Linux, free + inactive pages on Darwin. 0 when it
+// cannot be determined (callers then fall back instead of guessing).
+size_t available_system_bytes();
+
 // Diagnostics.
 size_t cached_bytes();
 size_t alloc_count();   // total allocate() calls
