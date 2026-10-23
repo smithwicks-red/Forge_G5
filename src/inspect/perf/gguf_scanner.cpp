@@ -352,7 +352,7 @@ GgufSnapshot load_gguf(const std::string& path, int threads, ThreadPool* pool) {
             case 4: { uint32_t v; if (off + 4 > size) break; std::memcpy(&v, data + off, 4); off += 4; part.meta_int[key] = v; break; }
             case 5: { int32_t v; if (off + 4 > size) break; std::memcpy(&v, data + off, 4); off += 4; part.meta_int[key] = v; break; }
             case 6: { float v; if (off + 4 > size) break; std::memcpy(&v, data + off, 4); off += 4; part.meta_float[key] = v; break; }
-            case 7: { bool v; if (off + 1 > size) break; std::memcpy(&v, data + off, 1); off += 1; part.meta_int[key] = v ? 1 : 0; break; }
+            case 7: { uint8_t v; if (off + 1 > size) break; std::memcpy(&v, data + off, 1); off += 1; part.meta_int[key] = v ? 1 : 0; break; }
             case 8: { std::string v = read_gguf_string(data, size, off); part.meta_str[key] = v; break; }
             case 9: {
                 if (off + 12 > size) break;
@@ -374,7 +374,7 @@ GgufSnapshot load_gguf(const std::string& path, int threads, ThreadPool* pool) {
                     std::vector<int32_t> arr(arr_len);
                     for (uint64_t j = 0; j < arr_len; ++j) {
                         if (off + 1 > size) break;
-                        bool v;
+                        uint8_t v;
                         std::memcpy(&v, data + off, 1);
                         off += 1;
                         arr[j] = v ? 1 : 0;

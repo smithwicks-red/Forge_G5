@@ -260,7 +260,8 @@ bool GgufModel::load(const std::string& path) {
             break;
         }
         case 7: {
-            bool val;
+            // GGUF bools are one byte; sizeof(bool) is not (4 on PowerPC Darwin).
+            uint8_t val;
             std::memcpy(&val, data + offset, 1);
             offset += 1;
             metadata_int_[key] = val ? 1 : 0;
@@ -290,7 +291,7 @@ bool GgufModel::load(const std::string& path) {
             } else if (arr_type == 7) {  // BOOL array -> store as INT32 array
                 std::vector<int32_t> arr(arr_len);
                 for (uint64_t j = 0; j < arr_len; ++j) {
-                    bool val;
+                    uint8_t val;
                     std::memcpy(&val, data + offset, 1);
                     offset += 1;
                     arr[j] = val ? 1 : 0;
