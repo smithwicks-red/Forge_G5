@@ -227,7 +227,18 @@ void TransformerEngine::set_gpu_layers(int gpu_layers) {
     }
 }
 
-void TransformerEngine::set_gpu_layers(int gpu_layers, const std::vector<int>& gpu_layers_per_dev) {
+void TransformerEngine::set_gpu_layers(int gpu_layers, const std::vector<int>& requested_per_dev) {
+    // Without a usable CUDA device (a CPU-only build, or no GPU present) every
+    // layer stays on the CPU: "auto"/"all" (negative, -1 is the default -ngl)
+    // resolve to 0 and an explicit count is ignored (Model::load already warned
+    // about that). Otherwise the default placed the layers on GPU 0 and the
+    // weight moves below threw "CUDA not available" from Tensor::to_device.
+    std::vector<int> gpu_layers_per_dev = requested_per_dev;
+    if (gpu_layers != 0 && !BackendManager::instance().has_cuda()) {
+        gpu_layers = 0;
+        gpu_layers_per_dev.clear();
+    }
+
     graph_runtime_.invalidate();
     gpu_layers_ = gpu_layers;
     const auto& cfg = model_.config();

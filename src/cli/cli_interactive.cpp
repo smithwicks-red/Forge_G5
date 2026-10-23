@@ -7,6 +7,7 @@
 #include <iostream>
 
 #include "cli_common.h"
+#include "forge/backend.h"
 #include "forge/chat_template.h"
 #include "forge/context.h"
 #include "forge/engine.h"
@@ -55,10 +56,13 @@ void interactive_chat(InferenceContext& ctx, Model& model, Tokenizer& tokenizer,
     std::cout << "\n";
     std::cout << "  " << cli_color::green("Model:") << " " << cli_color::bold(cfg.arch_type) << " ("
               << cli_color::cyan(std::to_string(cfg.num_layers)) << " layers)\n";
+    // The engine keeps everything on the CPU when no CUDA device exists,
+    // whatever -ngl says (see TransformerEngine::set_gpu_layers).
+    const bool on_gpu = args.common.n_gpu_layers != 0 && BackendManager::instance().has_cuda();
     std::cout << "  " << cli_color::green("Device:") << " "
-              << cli_color::bold(args.common.n_gpu_layers == 0 ? "CPU" : "CUDA") << "\n";
+              << cli_color::bold(on_gpu ? "CUDA" : "CPU") << "\n";
     std::cout << "  " << cli_color::green("GPU layers:") << " "
-              << cli_color::cyan(std::to_string(args.common.n_gpu_layers)) << "\n";
+              << cli_color::cyan(std::to_string(on_gpu ? args.common.n_gpu_layers : 0)) << "\n";
     std::cout << "  " << cli_color::green("Commands:") << " "
               << cli_color::dim("/quit, /clear, /system, /image, /save, /help") << "\n";
     std::cout << "\n";

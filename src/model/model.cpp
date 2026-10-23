@@ -11,6 +11,7 @@
 #    include <cuda_runtime.h>
 #endif
 
+#include "forge/backend.h"
 #include "forge/gguf_model.h"
 #include "forge/logger.h"
 #include "forge/ninf_model.h"
@@ -160,6 +161,18 @@ bool Model::load(const std::string& model_path, int n_gpu_layers) {
         config_ = parse_config_from_gguf(*loader_);
     } else if (format_name_ == "ninf") {
         config_ = parse_config_from_ninf(*loader_);
+    }
+
+    // Without a usable CUDA device (a CPU-only build, or no GPU present) all
+    // layers load on the CPU: "auto"/"all" (negative; -1 is the default -ngl)
+    // become 0 and an explicit count is ignored. Placing them on CUDA anyway
+    // made the loader copy every tensor instead of mapping it, and marked the
+    // model as a CUDA model, so later transfers threw "CUDA not available".
+    if (n_gpu_layers != 0 && !BackendManager::instance().has_cuda()) {
+        if (n_gpu_layers > 0)
+            LOG_WARN("-ngl " + std::to_string(n_gpu_layers) +
+                     ": no CUDA device is available; running all layers on the CPU");
+        n_gpu_layers = 0;
     }
 
     // Compute per-layer device vector from n_gpu_layers
