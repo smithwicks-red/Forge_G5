@@ -9,6 +9,7 @@
 #include <regex>
 #include <sstream>
 
+#include "forge/byteorder.h"
 #include "forge/logger.h"
 
 namespace forge {
@@ -93,6 +94,7 @@ struct GgufMetaReader {
     const uint8_t* data;
     size_t size;
     size_t offset;
+    bool swap = false;  // file byte order differs from the host's
 
     bool check(size_t n) const { return offset + n <= size; }
 
@@ -101,6 +103,8 @@ struct GgufMetaReader {
             return "";
         uint64_t len;
         std::memcpy(&len, data + offset, 8);
+        if (swap)
+            len = bswap64(len);
         if (len > size - offset - 8)
             return "";
         offset += 8;
@@ -115,7 +119,7 @@ struct GgufMetaReader {
         uint32_t v;
         std::memcpy(&v, data + offset, 4);
         offset += 4;
-        return v;
+        return swap ? bswap32(v) : v;
     }
 
     uint8_t read_u8() {
@@ -129,10 +133,10 @@ struct GgufMetaReader {
     int32_t read_i32() {
         if (!check(4))
             return 0;
-        int32_t v;
+        uint32_t v;
         std::memcpy(&v, data + offset, 4);
         offset += 4;
-        return v;
+        return static_cast<int32_t>(swap ? bswap32(v) : v);
     }
 
     uint64_t read_u64() {
@@ -141,15 +145,19 @@ struct GgufMetaReader {
         uint64_t v;
         std::memcpy(&v, data + offset, 8);
         offset += 8;
-        return v;
+        return swap ? bswap64(v) : v;
     }
 
     float read_f32() {
         if (!check(4))
             return 0.0f;
-        float v;
-        std::memcpy(&v, data + offset, 4);
+        uint32_t bits;
+        std::memcpy(&bits, data + offset, 4);
         offset += 4;
+        if (swap)
+            bits = bswap32(bits);
+        float v;
+        std::memcpy(&v, &bits, 4);
         return v;
     }
 
@@ -224,17 +232,20 @@ bool Tokenizer::load_from_gguf(const std::string& path) {
         return false;
     }
 
-    uint32_t magic;
-    std::memcpy(&magic, buf.data(), 4);
-    if (magic != 0x46554747) {
+    if (std::memcmp(buf.data(), "GGUF", 4) != 0) {
         LOG_ERROR("Tokenizer: Not a GGUF file: " + path);
         return false;
     }
 
+    // GGUF is little-endian; big-endian GGUF files also exist. The version
+    // word is small, so its byte order identifies the file's.
     uint32_t version;
     std::memcpy(&version, buf.data() + 4, 4);
+    const bool swap = version > 0xFFFF && bswap32(version) <= 0xFFFF;
+    if (swap)
+        version = bswap32(version);
 
-    GgufMetaReader reader{buf.data(), buf.size(), 8};
+    GgufMetaReader reader{buf.data(), buf.size(), 8, swap};
 
     uint64_t tensor_count, meta_count;
     if (version >= 3) {

@@ -253,6 +253,7 @@ add_library(
   src/model/model_loader.cpp
   src/model/ninf_model.cpp
   src/model/gguf_model.cpp
+  src/model/tensor_byteswap.cpp
   src/model/arch_config_parser.cpp
   src/model/arch_weight_init.cpp
   src/model/arch_capability.cpp

@@ -58,6 +58,12 @@ static inline int forge_munmap(void* addr, size_t) {
     return UnmapViewOfFile(addr) ? 0 : -1;
 }
 
+// Make a read-only file mapping privately writable (copy-on-write). Not
+// supported for the read-only views created above.
+static inline int forge_mprotect_rw(void*, size_t) {
+    return -1;
+}
+
 // Eagerly pull the mapped range into memory (cold-cache readahead). No-op on
 // Windows versions without PrefetchVirtualMemory (Win8+).
 static inline void forge_prefetch(void* addr, size_t length) {
@@ -90,6 +96,11 @@ static inline void* forge_mmap(void* a, size_t l, int p, int f, int fd, off_t o)
 }
 static inline int forge_munmap(void* a, size_t l) {
     return munmap(a, l);
+}
+// Make a MAP_PRIVATE file mapping writable; writes go to copy-on-write pages
+// and never reach the file.
+static inline int forge_mprotect_rw(void* a, size_t l) {
+    return mprotect(a, l, PROT_READ | PROT_WRITE);
 }
 static inline void forge_prefetch(void* addr, size_t length) {
     madvise(addr, length, MADV_WILLNEED);

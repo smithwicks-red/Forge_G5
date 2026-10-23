@@ -13,8 +13,10 @@
 #include <vector>
 
 #include "../core/platform.h"
+#include "forge/byteorder.h"
 #include "forge/fp16_compat.h"
 #include "forge/logger.h"
+#include "forge/tensor_byteswap.h"
 
 #ifdef USE_CUDA
 #    include <cuda_runtime.h>
@@ -124,13 +126,12 @@ bool GgufModel::supports_format(const std::string& path) const {
     if (fd < 0)
         return false;
 
-    uint32_t magic = 0;
-    ssize_t n = forge_read(fd, &magic, 4);
+    char magic[4] = {};
+    ssize_t n = forge_read(fd, magic, 4);
     forge_close(fd);
 
-    if (n != 4)
-        return false;
-    return magic == 0x46554747;
+    // Compare bytes: the magic is the same in little- and big-endian files.
+    return n == 4 && std::memcmp(magic, "GGUF", 4) == 0;
 }
 
 bool GgufModel::load(const std::string& path) {
@@ -160,29 +161,41 @@ bool GgufModel::load(const std::string& path) {
 
     const uint8_t* data = static_cast<const uint8_t*>(mapped_data_);
 
-    uint32_t magic;
-    std::memcpy(&magic, data, 4);
-    if (magic != 0x46554747) {
+    if (mapped_size_ < 24 || std::memcmp(data, "GGUF", 4) != 0) {
         close();
         return false;
     }
 
+    // GGUF is little-endian, but big-endian files exist too (written by
+    // llama.cpp's gguf_convert_endian.py for s390x/ppc64 hosts). The version
+    // word is small, so its byte order tells which one this is. Read every
+    // header field in file order via rd().
     uint32_t version;
     std::memcpy(&version, data + 4, 4);
+    file_swapped_ = version > 0xFFFF && bswap32(version) <= 0xFFFF;
+    const bool swap = file_swapped_;
+    auto rd = [&](auto& out, size_t off) {
+        std::memcpy(&out, data + off, sizeof(out));
+        if (swap && sizeof(out) > 1) {
+            uint8_t* b = reinterpret_cast<uint8_t*>(&out);
+            std::reverse(b, b + sizeof(out));
+        }
+    };
+    rd(version, 4);
 
     uint64_t tensor_count, metadata_kv_count;
     size_t offset = 8;
 
     if (version >= 3) {
-        std::memcpy(&tensor_count, data + offset, 8);
+        rd(tensor_count, offset);
         offset += 8;
-        std::memcpy(&metadata_kv_count, data + offset, 8);
+        rd(metadata_kv_count, offset);
         offset += 8;
     } else {
         uint32_t tc, mc;
-        std::memcpy(&tc, data + offset, 4);
+        rd(tc, offset);
         offset += 4;
-        std::memcpy(&mc, data + offset, 4);
+        rd(mc, offset);
         offset += 4;
         tensor_count = tc;
         metadata_kv_count = mc;
@@ -204,7 +217,7 @@ bool GgufModel::load(const std::string& path) {
 
     auto read_string = [&](size_t& off) -> std::string {
         uint64_t len;
-        std::memcpy(&len, data + off, 8);
+        rd(len, off);
         off += 8;
         LOG_DEBUG("read_string: len=" + std::to_string(len) + " off=" + std::to_string(off));
         if (len > mapped_size_ - off) {
@@ -221,7 +234,7 @@ bool GgufModel::load(const std::string& path) {
         std::string key = read_string(offset);
 
         uint32_t vtype;
-        std::memcpy(&vtype, data + offset, 4);
+        rd(vtype, offset);
         offset += 4;
 
         LOG_DEBUG("metadata[" + std::to_string(i) + "] key=" + key +
@@ -230,49 +243,49 @@ bool GgufModel::load(const std::string& path) {
         switch (vtype) {
         case 0: {
             uint8_t val;
-            std::memcpy(&val, data + offset, 1);
+            rd(val, offset);
             offset += 1;
             metadata_int_[key] = static_cast<int64_t>(val);
             break;
         }
         case 1: {
             int8_t val;
-            std::memcpy(&val, data + offset, 1);
+            rd(val, offset);
             offset += 1;
             metadata_int_[key] = static_cast<int64_t>(val);
             break;
         }
         case 2: {
             uint16_t val;
-            std::memcpy(&val, data + offset, 2);
+            rd(val, offset);
             offset += 2;
             metadata_int_[key] = static_cast<int64_t>(val);
             break;
         }
         case 3: {
             int16_t val;
-            std::memcpy(&val, data + offset, 2);
+            rd(val, offset);
             offset += 2;
             metadata_int_[key] = static_cast<int64_t>(val);
             break;
         }
         case 4: {
             uint32_t val;
-            std::memcpy(&val, data + offset, 4);
+            rd(val, offset);
             offset += 4;
             metadata_int_[key] = static_cast<int64_t>(val);
             break;
         }
         case 5: {
             int32_t val;
-            std::memcpy(&val, data + offset, 4);
+            rd(val, offset);
             offset += 4;
             metadata_int_[key] = static_cast<int64_t>(val);
             break;
         }
         case 6: {
             float val;
-            std::memcpy(&val, data + offset, 4);
+            rd(val, offset);
             offset += 4;
             metadata_float_[key] = static_cast<double>(val);
             break;
@@ -280,7 +293,7 @@ bool GgufModel::load(const std::string& path) {
         case 7: {
             // GGUF bools are one byte; sizeof(bool) is not (4 on PowerPC Darwin).
             uint8_t val;
-            std::memcpy(&val, data + offset, 1);
+            rd(val, offset);
             offset += 1;
             metadata_int_[key] = val ? 1 : 0;
             break;
@@ -292,10 +305,10 @@ bool GgufModel::load(const std::string& path) {
         }
         case 9: {
             uint32_t arr_type;
-            std::memcpy(&arr_type, data + offset, 4);
+            rd(arr_type, offset);
             offset += 4;
             uint64_t arr_len;
-            std::memcpy(&arr_len, data + offset, 8);
+            rd(arr_len, offset);
             offset += 8;
             // Each element takes at least one byte; a longer array is corrupt
             // (and would be truncated by std::vector's size_t on 32-bit).
@@ -309,7 +322,7 @@ bool GgufModel::load(const std::string& path) {
             if (arr_type == 5) {  // INT32 array
                 std::vector<int32_t> arr(arr_len);
                 for (uint64_t j = 0; j < arr_len; ++j) {
-                    std::memcpy(&arr[j], data + offset, 4);
+                    rd(arr[j], offset);
                     offset += 4;
                 }
                 metadata_int_arrays_[key] = std::move(arr);
@@ -317,7 +330,7 @@ bool GgufModel::load(const std::string& path) {
                 std::vector<int32_t> arr(arr_len);
                 for (uint64_t j = 0; j < arr_len; ++j) {
                     uint8_t val;
-                    std::memcpy(&val, data + offset, 1);
+                    rd(val, offset);
                     offset += 1;
                     arr[j] = val ? 1 : 0;
                 }
@@ -371,21 +384,21 @@ bool GgufModel::load(const std::string& path) {
         }
         case 10: {
             uint64_t val;
-            std::memcpy(&val, data + offset, 8);
+            rd(val, offset);
             offset += 8;
             metadata_int_[key] = static_cast<int64_t>(val);
             break;
         }
         case 11: {
             int64_t val;
-            std::memcpy(&val, data + offset, 8);
+            rd(val, offset);
             offset += 8;
             metadata_int_[key] = val;
             break;
         }
         case 12: {
             double val;
-            std::memcpy(&val, data + offset, 8);
+            rd(val, offset);
             offset += 8;
             metadata_float_[key] = val;
             break;
@@ -403,23 +416,23 @@ bool GgufModel::load(const std::string& path) {
         tensor_infos[i].name = read_string(offset);
 
         uint32_t ndim;
-        std::memcpy(&ndim, data + offset, 4);
+        rd(ndim, offset);
         offset += 4;
 
         tensor_infos[i].dims.resize(ndim);
         for (uint32_t d = 0; d < ndim; ++d) {
             uint64_t dim;
-            std::memcpy(&dim, data + offset, 8);
+            rd(dim, offset);
             offset += 8;
             tensor_infos[i].dims[d] = static_cast<int64_t>(dim);
         }
 
         uint32_t dtype_val;
-        std::memcpy(&dtype_val, data + offset, 4);
+        rd(dtype_val, offset);
         offset += 4;
         tensor_infos[i].dtype = static_cast<GgmlDType>(dtype_val);
 
-        std::memcpy(&tensor_infos[i].offset, data + offset, 8);
+        rd(tensor_infos[i].offset, offset);
         offset += 8;
     }
 
@@ -460,6 +473,34 @@ bool GgufModel::load(const std::string& path) {
         name_index_[lt.name] = static_cast<size_t>(i);
     }
 
+    // Bring the tensor payloads to host byte order. The mapping is private, so
+    // this only writes this process's copy-on-write pages, never the file; the
+    // tensors are then used zero-copy exactly as on a matching host.
+    if (file_swapped_) {
+        if (forge_mprotect_rw(mapped_data_, mapped_size_) != 0) {
+            LOG_ERROR("GGUF: cannot make the mapping writable to convert byte order: " + path);
+            close();
+            return false;
+        }
+        uint8_t* base = static_cast<uint8_t*>(mapped_data_);
+        uint64_t converted = 0;
+        for (const auto& lt : tensors_) {
+            const bool in_bounds = lt.file_offset >= 0 && lt.data_size >= 0 &&
+                                   static_cast<uint64_t>(lt.file_offset) +
+                                           static_cast<uint64_t>(lt.data_size) <= mapped_size_;
+            if (!in_bounds || !byteswap_tensor_data(lt.dtype, base + lt.file_offset,
+                                                    static_cast<size_t>(lt.data_size))) {
+                LOG_ERROR("GGUF: cannot convert tensor '" + lt.name + "' (" +
+                          dtype_name(lt.dtype) + ") to host byte order");
+                close();
+                return false;
+            }
+            converted += static_cast<uint64_t>(lt.data_size);
+        }
+        LOG_INFO("GGUF: converted " + std::to_string(converted / (1024 * 1024)) + " MB of " +
+                 (kHostBigEndian ? "little" : "big") + "-endian tensor data to host order");
+    }
+
     LOG_INFO("GgufModel loaded: " + std::to_string(tensors_.size()) + " tensors from " + path);
 
     // Log total tensor data size
@@ -482,6 +523,7 @@ void GgufModel::close() {
         fd_ = -1;
     }
     mapped_size_ = 0;
+    file_swapped_ = false;
     tensors_.clear();
     name_index_.clear();
     metadata_str_.clear();

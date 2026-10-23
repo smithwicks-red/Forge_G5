@@ -107,6 +107,9 @@ private:
     int fd_ = -1;
     void* mapped_data_ = nullptr;
     size_t mapped_size_ = 0;
+    // File byte order differs from the host's (a little-endian GGUF on a
+    // big-endian host, or vice versa); tensor data is converted at load.
+    bool file_swapped_ = false;
 
     std::unordered_map<std::string, std::string> metadata_str_;
     std::unordered_map<std::string, int64_t> metadata_int_;

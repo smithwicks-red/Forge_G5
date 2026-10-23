@@ -8,13 +8,13 @@
 #include <unordered_map>
 
 #include "../core/platform.h"
+#include "forge/byteorder.h"
 #include "perf/thread_pool.h"
 
 namespace forge::inspect {
 
 namespace {
 
-constexpr uint32_t GGUF_MAGIC = 0x46554747;
 
 // GGML tensor type -> human-readable name (superset of what Forge loads).
 const char* ggml_dtype_name(GgmlDType dt) {
@@ -107,12 +107,24 @@ int64_t packed_bytes_impl(GgmlDType dt, int64_t numel) {
 
 bool is_quantized_dtype(GgmlDType dt) { return ggml_layout(dt).block_size > 0; }
 
+// Copy a scalar out of the file, reversing its bytes when the file's byte
+// order differs from the host's (GGUF is little-endian, but big-endian files
+// written by llama.cpp's gguf_convert_endian.py exist too).
+template <typename T>
+void read_field(T& out, const uint8_t* p, bool swap) {
+    std::memcpy(&out, p, sizeof(out));
+    if (swap && sizeof(out) > 1) {
+        uint8_t* b = reinterpret_cast<uint8_t*>(&out);
+        std::reverse(b, b + sizeof(out));
+    }
+}
+
 // Read a length-prefixed GGUF string at [off]; returns "" on OOB.
-std::string read_gguf_string(const uint8_t* data, size_t size, size_t& off) {
+std::string read_gguf_string(const uint8_t* data, size_t size, size_t& off, bool swap) {
     if (off + 8 > size)
         return "";
     uint64_t len;
-    std::memcpy(&len, data + off, 8);
+    read_field(len, data + off, swap);
     off += 8;
     if (len > size - off)
         return "";
@@ -123,13 +135,13 @@ std::string read_gguf_string(const uint8_t* data, size_t size, size_t& off) {
 
 // Byte length of a KV value payload located at `off` (after the type tag).
 // Pure arithmetic (no allocations), clamped so pass 1 can never walk past EOF.
-size_t kv_skip(const uint8_t* data, size_t size, size_t off, uint32_t vtype) {
+size_t kv_skip(const uint8_t* data, size_t size, size_t off, uint32_t vtype, bool swap) {
     const size_t avail = off < size ? size - off : 0;
     auto peek_u64 = [&](size_t at) -> uint64_t {
         if (at + 8 > size)
             return 0;
         uint64_t v;
-        std::memcpy(&v, data + at, 8);
+        read_field(v, data + at, swap);
         return v;
     };
     switch (vtype) {
@@ -148,7 +160,7 @@ size_t kv_skip(const uint8_t* data, size_t size, size_t off, uint32_t vtype) {
             if (avail < 12)
                 return 0;
             uint32_t arr_type;
-            std::memcpy(&arr_type, data + off, 4);
+            read_field(arr_type, data + off, swap);
             const uint64_t n = peek_u64(off + 4);
             size_t p = off + 12;
             if (arr_type == 8) {                                // string array
@@ -160,7 +172,7 @@ size_t kv_skip(const uint8_t* data, size_t size, size_t off, uint32_t vtype) {
             if (arr_type == 9) {                                // array of arrays
                 size_t cur = p;
                 for (uint64_t i = 0; i < n; ++i) {
-                    const size_t adv = kv_skip(data, size, cur, 9);
+                    const size_t adv = kv_skip(data, size, cur, 9, swap);
                     if (adv == 0)
                         return (size > off) ? (size - off) : 0;
                     cur += adv;
@@ -254,17 +266,22 @@ GgufSnapshot load_gguf(const std::string& path, int threads, ThreadPool* pool) {
         return fail(buf);
     }
 
-    uint32_t magic;
-    std::memcpy(&magic, data, 4);
-    if (magic != GGUF_MAGIC) {
+    // The magic bytes are the same in little- and big-endian files.
+    if (std::memcmp(data, "GGUF", 4) != 0) {
+        uint32_t magic;
+        read_field(magic, data, !kHostBigEndian);  // as a little-endian word
         char buf[96];
         std::snprintf(buf, sizeof(buf),
                       "not a GGUF file (bad magic 0x%08x, expected 0x46554747)", magic);
         return fail(buf);
     }
 
+    // The version word is small, so its byte order identifies the file's.
     uint32_t version;
     std::memcpy(&version, data + 4, 4);
+    const bool swap = version > 0xFFFF && bswap32(version) <= 0xFFFF;
+    if (swap)
+        version = bswap32(version);
     snap.version = version;
 
     uint64_t tensor_count, metadata_count;
@@ -285,9 +302,9 @@ GgufSnapshot load_gguf(const std::string& path, int threads, ThreadPool* pool) {
     }
     if (offset + 16 > size)
         return fail("truncated GGUF header (need 16 bytes for tensor/metadata counts)");
-    std::memcpy(&tensor_count, data + offset, 8);
+    read_field(tensor_count, data + offset, swap);
     offset += 8;
-    std::memcpy(&metadata_count, data + offset, 8);
+    read_field(metadata_count, data + offset, swap);
     offset += 8;
     snap.tensor_count = tensor_count;
     snap.metadata_count = metadata_count;
@@ -304,7 +321,7 @@ GgufSnapshot load_gguf(const std::string& path, int threads, ThreadPool* pool) {
             if (off + 8 > size)
                 break;
             uint64_t klen;
-            std::memcpy(&klen, data + off, 8);
+            read_field(klen, data + off, swap);
             off += 8;
             if (klen > size - off)
                 break;
@@ -312,9 +329,9 @@ GgufSnapshot load_gguf(const std::string& path, int threads, ThreadPool* pool) {
             if (off + 4 > size)
                 break;
             uint32_t vtype;
-            std::memcpy(&vtype, data + off, 4);
+            read_field(vtype, data + off, swap);
             off += 4;
-            off += kv_skip(data, size, off, vtype);
+            off += kv_skip(data, size, off, vtype, swap);
         }
         if (i < metadata_count) {
             char buf[128];
@@ -347,35 +364,35 @@ GgufSnapshot load_gguf(const std::string& path, int threads, ThreadPool* pool) {
         size_t off = begin < metadata_count ? kv_offsets[begin] : 0;
         for (size_t k = begin; k < end; ++k) {
             size_t entry = off;
-            std::string key = read_gguf_string(data, size, off);
+            std::string key = read_gguf_string(data, size, off, swap);
             uint32_t vtype = 0;
             if (off + 4 <= size) {
-                std::memcpy(&vtype, data + off, 4);
+                read_field(vtype, data + off, swap);
                 off += 4;
             }
             switch (vtype) {
-            case 0: { uint8_t v; if (off + 1 > size) break; std::memcpy(&v, data + off, 1); off += 1; part.meta_int[key] = v; break; }
-            case 1: { int8_t v; if (off + 1 > size) break; std::memcpy(&v, data + off, 1); off += 1; part.meta_int[key] = v; break; }
-            case 2: { uint16_t v; if (off + 2 > size) break; std::memcpy(&v, data + off, 2); off += 2; part.meta_int[key] = v; break; }
-            case 3: { int16_t v; if (off + 2 > size) break; std::memcpy(&v, data + off, 2); off += 2; part.meta_int[key] = v; break; }
-            case 4: { uint32_t v; if (off + 4 > size) break; std::memcpy(&v, data + off, 4); off += 4; part.meta_int[key] = v; break; }
-            case 5: { int32_t v; if (off + 4 > size) break; std::memcpy(&v, data + off, 4); off += 4; part.meta_int[key] = v; break; }
-            case 6: { float v; if (off + 4 > size) break; std::memcpy(&v, data + off, 4); off += 4; part.meta_float[key] = v; break; }
-            case 7: { uint8_t v; if (off + 1 > size) break; std::memcpy(&v, data + off, 1); off += 1; part.meta_int[key] = v ? 1 : 0; break; }
-            case 8: { std::string v = read_gguf_string(data, size, off); part.meta_str[key] = v; break; }
+            case 0: { uint8_t v; if (off + 1 > size) break; read_field(v, data + off, swap); off += 1; part.meta_int[key] = v; break; }
+            case 1: { int8_t v; if (off + 1 > size) break; read_field(v, data + off, swap); off += 1; part.meta_int[key] = v; break; }
+            case 2: { uint16_t v; if (off + 2 > size) break; read_field(v, data + off, swap); off += 2; part.meta_int[key] = v; break; }
+            case 3: { int16_t v; if (off + 2 > size) break; read_field(v, data + off, swap); off += 2; part.meta_int[key] = v; break; }
+            case 4: { uint32_t v; if (off + 4 > size) break; read_field(v, data + off, swap); off += 4; part.meta_int[key] = v; break; }
+            case 5: { int32_t v; if (off + 4 > size) break; read_field(v, data + off, swap); off += 4; part.meta_int[key] = v; break; }
+            case 6: { float v; if (off + 4 > size) break; read_field(v, data + off, swap); off += 4; part.meta_float[key] = v; break; }
+            case 7: { uint8_t v; if (off + 1 > size) break; read_field(v, data + off, swap); off += 1; part.meta_int[key] = v ? 1 : 0; break; }
+            case 8: { std::string v = read_gguf_string(data, size, off, swap); part.meta_str[key] = v; break; }
             case 9: {
                 if (off + 12 > size) break;
                 uint32_t arr_type;
-                std::memcpy(&arr_type, data + off, 4);
+                read_field(arr_type, data + off, swap);
                 off += 4;
                 uint64_t arr_len;
-                std::memcpy(&arr_len, data + off, 8);
+                read_field(arr_len, data + off, swap);
                 off += 8;
                 if (arr_type == 5) {
                     std::vector<int32_t> arr(arr_len);
                     for (uint64_t j = 0; j < arr_len; ++j) {
                         if (off + 4 > size) break;
-                        std::memcpy(&arr[j], data + off, 4);
+                        read_field(arr[j], data + off, swap);
                         off += 4;
                     }
                     part.meta_int_array[key] = std::move(arr);
@@ -384,7 +401,7 @@ GgufSnapshot load_gguf(const std::string& path, int threads, ThreadPool* pool) {
                     for (uint64_t j = 0; j < arr_len; ++j) {
                         if (off + 1 > size) break;
                         uint8_t v;
-                        std::memcpy(&v, data + off, 1);
+                        read_field(v, data + off, swap);
                         off += 1;
                         arr[j] = v ? 1 : 0;
                     }
@@ -394,16 +411,16 @@ GgufSnapshot load_gguf(const std::string& path, int threads, ThreadPool* pool) {
                     // just to throw them away would dominate the parse time.
                     part.meta_str_array_len[key] = arr_len;
                     for (uint64_t j = 0; j < arr_len; ++j)
-                        read_gguf_string(data, size, off);
+                        read_gguf_string(data, size, off, swap);
                 } else {
                     size_t elem = (arr_type <= 1) ? 1 : (arr_type <= 3) ? 2 : (arr_type <= 6) ? 4 : (arr_type <= 12) ? 8 : 4;
                     off += static_cast<size_t>(arr_len) * elem;
                 }
                 break;
             }
-            case 10: { uint64_t v; if (off + 8 > size) break; std::memcpy(&v, data + off, 8); off += 8; part.meta_int[key] = static_cast<int64_t>(v); break; }
-            case 11: { int64_t v; if (off + 8 > size) break; std::memcpy(&v, data + off, 8); off += 8; part.meta_int[key] = v; break; }
-            case 12: { double v; if (off + 8 > size) break; std::memcpy(&v, data + off, 8); off += 8; part.meta_float[key] = v; break; }
+            case 10: { uint64_t v; if (off + 8 > size) break; read_field(v, data + off, swap); off += 8; part.meta_int[key] = static_cast<int64_t>(v); break; }
+            case 11: { int64_t v; if (off + 8 > size) break; read_field(v, data + off, swap); off += 8; part.meta_int[key] = v; break; }
+            case 12: { double v; if (off + 8 > size) break; read_field(v, data + off, swap); off += 8; part.meta_float[key] = v; break; }
             default:
                 off += 8;
                 break;
@@ -456,7 +473,7 @@ GgufSnapshot load_gguf(const std::string& path, int threads, ThreadPool* pool) {
                 return fail(buf);
             }
             uint64_t name_len = 0;
-            std::memcpy(&name_len, data + off, 8);
+            read_field(name_len, data + off, swap);
             off += 8;
             if (name_len > size - off) {
                 char buf[160];
@@ -473,7 +490,7 @@ GgufSnapshot load_gguf(const std::string& path, int threads, ThreadPool* pool) {
                 return fail(buf);
             }
             uint32_t ndim = 0;
-            std::memcpy(&ndim, data + off, 4);
+            read_field(ndim, data + off, swap);
             off += 4;
             // GGUF caps ndim at 4. Checking it here also bounds the multiplication
             // below, and a nonsense ndim is the cheapest sign of a misparse.
@@ -522,26 +539,26 @@ GgufSnapshot load_gguf(const std::string& path, int threads, ThreadPool* pool) {
     auto decode_one = [&](size_t i) {
         GgufLoadedTensor& t = snap.tensors[i];
         size_t off = record_offsets[i];
-        std::string name = read_gguf_string(data, size, off);
+        std::string name = read_gguf_string(data, size, off, swap);
         t.name = name;
 
         uint32_t ndim = 0;
         if (off + 4 <= size) {
-            std::memcpy(&ndim, data + off, 4);
+            read_field(ndim, data + off, swap);
             off += 4;
         }
         t.shape.resize(ndim);
         for (uint32_t d = 0; d < ndim; ++d) {
             uint64_t dim = 0;
             if (off + 8 <= size) {
-                std::memcpy(&dim, data + off, 8);
+                read_field(dim, data + off, swap);
                 off += 8;
             }
             t.shape[d] = static_cast<int64_t>(dim);
         }
         uint32_t dtype_val = 0;
         if (off + 4 <= size) {
-            std::memcpy(&dtype_val, data + off, 4);
+            read_field(dtype_val, data + off, swap);
             off += 4;
         }
         t.orig_dtype = static_cast<GgmlDType>(dtype_val);
@@ -549,7 +566,7 @@ GgufSnapshot load_gguf(const std::string& path, int threads, ThreadPool* pool) {
         t.dtype = DataType::FP32;
         int64_t file_offset = 0;
         if (off + 8 <= size) {
-            std::memcpy(&file_offset, data + off, 8);
+            read_field(file_offset, data + off, swap);
             off += 8;
         }
         t.file_offset = static_cast<int64_t>(data_start) + file_offset;

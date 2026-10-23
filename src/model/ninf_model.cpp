@@ -7,7 +7,9 @@
 #include <stdexcept>
 
 #include "../core/platform.h"
+#include "forge/byteorder.h"
 #include "forge/logger.h"
+#include "forge/tensor_byteswap.h"
 
 namespace forge {
 
@@ -198,6 +200,15 @@ bool NinfModel::load(const std::string& path) {
     }
 
     std::memcpy(&header_, mapped_data_, sizeof(NinfHeader));
+    // tools/format.py writes host-order ("=") structs, i.e. little-endian on
+    // the x86/arm64 machines that produce these files.
+    if (kHostBigEndian) {
+        header_.version = bswap32(header_.version);
+        header_.meta_offset = bswap32(header_.meta_offset);
+        header_.meta_size = bswap32(header_.meta_size);
+        header_.tensor_count = bswap32(header_.tensor_count);
+        header_.total_data_size = bswap64(header_.total_data_size);
+    }
 
     if (std::strncmp(header_.magic, "NINFMODL", 8) != 0) {
         close();
@@ -216,6 +227,14 @@ bool NinfModel::load(const std::string& path) {
     for (uint32_t i = 0; i < header_.tensor_count; ++i) {
         TensorInfo info;
         std::memcpy(&info, base + tensor_info_offset + i * sizeof(TensorInfo), sizeof(TensorInfo));
+        if (kHostBigEndian) {
+            info.dtype = bswap32(info.dtype);
+            info.ndim = bswap32(info.ndim);
+            for (uint64_t& d : info.dims)
+                d = bswap64(d);
+            info.offset = bswap64(info.offset);
+            info.size = bswap64(info.size);
+        }
 
         LoadedTensor& lt = tensors_[i];
         lt.name = std::string(info.name, strnlen(info.name, 64));
@@ -267,6 +286,9 @@ TensorPtr NinfModel::get_tensor(const std::string& name, DeviceType device) cons
     if (tensor->data() && lt.data_size > 0) {
         size_t copy_size = std::min(static_cast<size_t>(lt.data_size), tensor->nbytes());
         std::memcpy(tensor->data(), src, copy_size);
+        // The file is little-endian; convert the copy to host order.
+        if (kHostBigEndian && !byteswap_tensor_data(lt.dtype, tensor->data(), copy_size))
+            LOG_WARN("NinfModel: cannot convert tensor '" + name + "' to host byte order");
     }
 
     if (device == DeviceType::CUDA) {

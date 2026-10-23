@@ -77,6 +77,14 @@ add_executable(forge-args-test test_args.cpp)
 forge_link_native(forge-args-test)
 add_test(NAME args COMMAND forge-args-test)
 
+# GGUF byte order: the same synthetic model written little- and big-endian,
+# loaded with GgufModel and the tokenizer. Metadata must read back exactly and
+# every tensor, dequantized, must match hashes recorded on a little-endian host
+# -- on a big-endian host this checks the load-time conversion. Host-only.
+add_executable(forge-gguf-byteorder-test test_gguf_byteorder.cpp)
+forge_link_native(forge-gguf-byteorder-test)
+add_test(NAME gguf-byteorder COMMAND forge-gguf-byteorder-test)
+
 # Server-side per-session state: seq allocation, per-session token mirrors and
 # LRU eviction, so two conversations cannot clobber each other's KV prefix.
 # Host-only.
