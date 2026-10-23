@@ -3,15 +3,12 @@
 // PPC64 VSX I-quant (IQ2_S / IQ2_XS / IQ3_S / IQ4_NL) fused dot-product and
 // GEMV kernels.
 //
-// These are VSX translations of the ARM64 NEON kernels in arch/arm64/quants.h
-// (same block layouts, same grid/LUT tables from quant_tables.h). VSX has no
-// dotprod instruction, so every 16-element dot uses the vec_mule/vec_mulo +
-// vec_sum4s fallback from vec_dot.h.
+// These are AltiVec/VSX translations of the ARM64 NEON kernels in
+// arch/arm64/quants.h (same block layouts, same grid/LUT tables from
+// quant_tables.h).
 //
-// All I-quant grid values are small non-negative integers (0..7), so their
-// bit patterns are identical when reinterpreted as signed int8; the signed×
-// signed dot helper therefore computes the same result as the unsigned×signed
-// maddubs used on NEON.
+// I-quant grid values are unsigned bytes, so the grid dots use vmsummbm
+// (unsigned x signed), like the unsigned x signed maddubs used on NEON.
 
 #include "ppc_simd.h"
 #include <cstring>
@@ -34,13 +31,10 @@ namespace cpu {
 // Internal helpers
 // ============================================================================
 
-// Dot product of 16 grid bytes (non-negative) with 16 signed q8 bytes.
-// Grid bytes are small (0..7) so the signed×signed helper gives the same
-// arithmetic result as the NEON unsigned×signed maddubs.
+// Dot product of 16 unsigned grid bytes with 16 signed q8 bytes (vmsummbm).
 static inline int dot_16_grid_q8(__vector unsigned char grid,
                                  __vector signed char q8) {
-    return vsx_dot::dot_16_signed_signed(
-        (__vector signed char)grid, q8);
+    return vsx_dot::dot_16_nibble_q8(grid, q8);
 }
 
 // ============================================================================

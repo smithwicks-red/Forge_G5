@@ -1017,6 +1017,17 @@ TensorPtr matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr&
                     }
                 });
 #    endif
+#elif defined(USE_ALTIVEC)
+                // Row-wise dequant (formats without a fused PowerPC kernel) and
+                // an AltiVec/VSX dot product.
+                cpu::parallel_for_chunks_dynamic(N, 64, [&](int n0, int n1) {
+                    std::vector<float> row_buf(K);
+                    for (int n = n0; n < n1; ++n) {
+                        dequant_fn(q_data, row_buf.data(), K, n);
+                        for (int m = 0; m < M; ++m)
+                            o_data[m * N + n] = cpu::dot_f32(a_data + m * K, row_buf.data(), K);
+                    }
+                });
 #else
 #    if FORGE_USE_OPENBLAS
                 PERF_SCOPE("matmul_transB/dequant+gemm_openblas");

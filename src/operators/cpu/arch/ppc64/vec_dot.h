@@ -1,10 +1,8 @@
 #pragma once
-// PowerPC64 VSX quantized dot product kernels.
+// PowerPC (AltiVec/VSX) quantized dot product kernels.
 // Provides vec_dot_q4_0_q8_0, vec_dot_q8_0_q8_0, vec_dot_q4_1_q8_0
-// — matching the x86 AVX2 and ARM64 NEON API.
-//
-// VSX has NO dotprod instruction, so we always use the vmull fallback
-// path via vec_mule/vec_mulo + vec_sum4s.
+// — matching the x86 AVX2 and ARM64 NEON API. Unsigned x signed byte dots
+// use vec_msum (vmsummbm); signed x signed ones widen via vec_mule/vec_mulo.
 //
 // This header is self-contained and does NOT include vec.h or
 // elementwise_kernels.h.
@@ -29,19 +27,8 @@ struct block_q8_0_act {
 
 namespace vsx_dot {
 
-// Software fp16-to-fp32 (same as vec.h — kept self-contained for vec_dot)
 static inline float fp16_to_fp32(uint16_t bits) {
-    uint32_t sign     = (bits >> 15) & 1;
-    uint32_t exponent = (bits >> 10) & 0x1F;
-    uint32_t mantissa = bits & 0x3FF;
-    float value;
-    if (exponent == 0) {
-        value = std::ldexp(static_cast<float>(mantissa) / 1024.0f, -14);
-    } else {
-        value = std::ldexp(1.0f + static_cast<float>(mantissa) / 1024.0f,
-                           static_cast<int>(exponent) - 15);
-    }
-    return sign ? -value : value;
+    return ppc_half_to_float(bits);
 }
 
 // Expand 16 packed nibble bytes into 32 unsigned bytes in [0..15].
@@ -57,22 +44,11 @@ static inline void nibbles_to_bytes_32(const uint8_t* src,
     hi = vec_sr(tmp, vec_splats((unsigned char)4));
 }
 
-// Dot product of 16 unsigned nibble bytes with 16 signed q8 bytes.
-// Uses vec_mule/vec_mulo fallback (VSX has no dotprod instruction).
-// Returns scalar int sum. Caller handles -8*sum(q8) bias correction.
+// Dot product of 16 unsigned bytes (nibbles, grid values: any value) with 16
+// signed q8 bytes (vmsummbm). Caller handles any offset correction.
 static inline int dot_16_nibble_q8(__vector unsigned char q4_nibbles,
                                    __vector signed char q8_signed) {
-    __vector signed char q4_s = (__vector signed char)q4_nibbles;
-    __vector signed short pe = vec_mule(q4_s, q8_signed);
-    __vector signed short po = vec_mulo(q4_s, q8_signed);
-    __vector signed int zero = vec_splats((int)0);
-    __vector signed int se = vec_sum4s(pe, zero);
-    __vector signed int so = vec_sum4s(po, zero);
-    __vector signed int s32 = se + so;
-    // Horizontal sum of 4 int32 lanes
-    union { __vector signed int vi; int i[4]; } u;
-    u.vi = s32;
-    return u.i[0] + u.i[1] + u.i[2] + u.i[3];
+    return ppc_hsum_i32(ppc_msum_u8s8(q4_nibbles, q8_signed, vec_splats(0)));
 }
 
 // Dot product of 16 signed bytes with 16 signed bytes.
@@ -83,10 +59,7 @@ static inline int dot_16_signed_signed(__vector signed char a, __vector signed c
     __vector signed int zero = vec_splats((int)0);
     __vector signed int se = vec_sum4s(pe, zero);
     __vector signed int so = vec_sum4s(po, zero);
-    __vector signed int s32 = se + so;
-    union { __vector signed int vi; int i[4]; } u;
-    u.vi = s32;
-    return u.i[0] + u.i[1] + u.i[2] + u.i[3];
+    return ppc_hsum_i32(se + so);
 }
 
 }  // namespace vsx_dot

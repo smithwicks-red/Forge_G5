@@ -890,6 +890,12 @@ int main() {
                      144, {0, 2});
     test_gemm_kquant("gemm_q6_K", forge::cpu::gemm_q6_K_vsx, forge::ops::dequantize_q6_k_row,
                      210, {208});
+    test_gemm_kquant("gemm_q2_K", forge::cpu::gemm_q2_K_vsx, forge::ops::dequantize_q2_k_row,
+                     84, {80, 82});
+    test_gemm_kquant("gemm_q3_K", forge::cpu::gemm_q3_K_vsx, forge::ops::dequantize_q3_k_row,
+                     110, {108});
+    test_gemm_kquant("gemm_q5_K", forge::cpu::gemm_q5_K_vsx, forge::ops::dequantize_q5_k_row,
+                     176, {0, 2});
 
     std::printf("\n=== Results: %d passed, %d failed ===\n", tests_passed, tests_failed);
     return tests_failed > 0 ? 1 : 0;
