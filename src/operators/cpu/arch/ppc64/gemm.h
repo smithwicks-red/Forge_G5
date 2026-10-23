@@ -59,12 +59,64 @@ static inline void decode_q4_k_scales_vsx(const uint8_t scales[12],
 }
 
 // ============================================================================
+// Shared helpers for the K-quant GEMMs
+// ============================================================================
+
+// acc += 16-lane signed-byte dot product of a and b, as 4 int32 partial sums.
+static inline __vector signed int dot16_s8_acc_vsx(__vector signed char a,
+                                                   __vector signed char b,
+                                                   __vector signed int acc) {
+    acc = vec_sum4s(vec_mule(a, b), acc);
+    return vec_sum4s(vec_mulo(a, b), acc);
+}
+
+static inline int hsum_i32x4_vsx(__vector signed int v) {
+    union { __vector signed int vi; int i[4]; } u;
+    u.vi = v;
+    return u.i[0] + u.i[1] + u.i[2] + u.i[3];
+}
+
+// ============================================================================
 // Q4_K GEMM: decode (M=1) and prefill (M>1)
 // Q4_K block: 144 bytes per 256 elements
 // Layout: d[2](fp16) + dmin[2](fp16) + scales[12] + qs[128]
-// 8 sub-blocks of 32 elements each.
-// Value = scale_sb * nibble + min_sb (super-block scale + min applied after).
+// 8 sub-blocks of 32 elements; qs is consumed 32 bytes (64 elements) at a time:
+// the low nibbles are sub-block 2j, the high nibbles sub-block 2j+1.
+// Value = d * sc[sb] * nibble - dmin * mn[sb]  (see dequantize_q4_k_row).
 // ============================================================================
+
+// Dot product of one Q4_K block with one Q8_K block, before the d / dmin
+// scaling: returns sum_sb sc[sb] * dot(q4, q8) and, via *min_acc,
+// sum_sb mn[sb] * sum(q8) for the sub-block.
+static inline int dot_q4_K_q8_K_block_vsx(const uint8_t* q4_qs, const uint8_t sc[8],
+                                          const uint8_t mn[8], const block_q8_K* y,
+                                          int* min_acc) {
+    const __vector unsigned char m4 = vec_splats((unsigned char)0x0F);
+    const __vector unsigned char s4 = vec_splats((unsigned char)4);
+    const __vector signed int zero = vec_splats((int)0);
+    const int8_t* q8 = y->qs;
+    int acc = 0, macc = 0;
+    for (int j = 0; j < 4; ++j) {
+        __vector unsigned char b0 = vec_xl(0, q4_qs + 32 * j);
+        __vector unsigned char b1 = vec_xl(0, q4_qs + 32 * j + 16);
+        __vector signed char q8_0 = vec_xl(0, q8 + 64 * j);
+        __vector signed char q8_1 = vec_xl(0, q8 + 64 * j + 16);
+        __vector signed char q8_2 = vec_xl(0, q8 + 64 * j + 32);
+        __vector signed char q8_3 = vec_xl(0, q8 + 64 * j + 48);
+
+        __vector signed int lo = dot16_s8_acc_vsx((__vector signed char)(b0 & m4), q8_0, zero);
+        lo = dot16_s8_acc_vsx((__vector signed char)(b1 & m4), q8_1, lo);
+        __vector signed int hi = dot16_s8_acc_vsx((__vector signed char)vec_sr(b0, s4), q8_2, zero);
+        hi = dot16_s8_acc_vsx((__vector signed char)vec_sr(b1, s4), q8_3, hi);
+
+        acc += hsum_i32x4_vsx(lo) * sc[2 * j] + hsum_i32x4_vsx(hi) * sc[2 * j + 1];
+        // bsums[k] = sum of q8[16k .. 16k+15]
+        macc += (y->bsums[4 * j] + y->bsums[4 * j + 1]) * mn[2 * j] +
+                (y->bsums[4 * j + 2] + y->bsums[4 * j + 3]) * mn[2 * j + 1];
+    }
+    *min_acc = macc;
+    return acc;
+}
 
 static void gemm_q4_K_vsx(
     const float* a_data,
@@ -81,16 +133,6 @@ static void gemm_q4_K_vsx(
     for (int m = 0; m < M; ++m)
         quantize_row_q8_K(a_data + (size_t)m * K, q8_all.data() + (size_t)m * nb, K);
 
-    // Interleave masks for nibble expansion (VSX vec_perm)
-    static const __vector unsigned char mz1 = {
-         0, 16,  1, 17,  2, 18,  3, 19,
-         4, 20,  5, 21,  6, 22,  7, 23
-    };
-    static const __vector unsigned char mz2 = {
-         8, 24,  9, 25, 10, 26, 11, 27,
-        12, 28, 13, 29, 14, 30, 15, 31
-    };
-
     if (M == 1) {
         // Decode: RM=4 row grouping, Q8_K shared across 4 weight rows
         const size_t row_bytes = (size_t)nb * Q4_K_BLOCK_BYTES;
@@ -106,62 +148,12 @@ static void gemm_q4_K_vsx(
                         reinterpret_cast<const block_q4_K*>(q4_row) + bi;
                     const block_q8_K* y = q8_all.data() + bi;
 
-                    const float d = y->d * fp16_to_float_scalar(x->d);
-                    const float dmin_ratio =
-                        -fp16_to_float_scalar(x->dmin) / fp16_to_float_scalar(x->d);
-
-                    // Decode 12-byte scales → 8 sc + 8 mn
                     uint8_t sc[8], mn[8];
                     decode_q4_k_scales_vsx(x->scales, sc, mn);
-
-                    const uint8_t* q4_qs = x->qs;
-                    const int8_t* q8_qs = y->qs;
-                    float block_acc = 0.0f;
-
-                    for (int sb = 0; sb < 8; ++sb) {
-                        // Expand 32 nibbles from 16 bytes
-                        __vector unsigned char q4_bytes = vec_xl(0, q4_qs + sb * 16);
-                        __vector unsigned char q4_lo = q4_bytes & vec_splats((unsigned char)0x0F);
-                        __vector unsigned char q4_hi = vec_sr(q4_bytes, vec_splats((unsigned char)4));
-
-                        // Load 32 Q8 values
-                        __vector signed char q8_0 = (__vector signed char)vec_xl(0, q8_qs + sb * 32);
-                        __vector signed char q8_1 = (__vector signed char)vec_xl(0, q8_qs + sb * 32 + 16);
-
-                        // Interleave even/odd nibbles for correct Q8 pairing
-                        // lo=[e0,e2,...,e30], hi=[e1,e3,...,e31]
-                        // Interleave → [e0,e1,...,e15], [e16,e17,...,e31]
-                        __vector unsigned char q4_0 = vec_perm(q4_lo, q4_hi, mz1);
-                        __vector unsigned char q4_1 = vec_perm(q4_lo, q4_hi, mz2);
-
-                        // Dot product via vec_mule/mulo + vec_sum4s
-                        __vector signed char q4_0_s = (__vector signed char)q4_0;
-                        __vector signed char q4_1_s = (__vector signed char)q4_1;
-                        __vector signed char q8_0_s = q8_0;
-                        __vector signed char q8_1_s = q8_1;
-
-                        __vector signed short pe0 = vec_mule(q4_0_s, q8_0_s);
-                        __vector signed short po0 = vec_mulo(q4_0_s, q8_0_s);
-                        __vector signed short pe1 = vec_mule(q4_1_s, q8_1_s);
-                        __vector signed short po1 = vec_mulo(q4_1_s, q8_1_s);
-
-                        __vector signed int zero = vec_splats((int)0);
-                        __vector signed int dot_vec = vec_sum4s(pe0, zero) + vec_sum4s(po0, zero)
-                                                  + vec_sum4s(pe1, zero) + vec_sum4s(po1, zero);
-
-                        union { __vector signed int vi; int i[4]; } u;
-                        u.vi = dot_vec;
-                        int dot_sb = u.i[0] + u.i[1] + u.i[2] + u.i[3];
-
-                        // Sum of Q8 for min correction
-                        int q8sum = 0;
-                        for (int j = 0; j < 32; ++j) q8sum += (int)q8_qs[sb * 32 + j];
-
-                        block_acc += (float)dot_sb * (float)sc[sb] +
-                                     dmin_ratio * (float)q8sum * (float)mn[sb];
-                    }
-
-                    sum += d * block_acc;
+                    int min_acc;
+                    const int acc = dot_q4_K_q8_K_block_vsx(x->qs, sc, mn, y, &min_acc);
+                    sum += y->d * (fp16_to_float_scalar(x->d) * (float)acc -
+                                   fp16_to_float_scalar(x->dmin) * (float)min_acc);
                 }
                 o_data[n_base + r] = sum;
             }
@@ -191,59 +183,16 @@ static void gemm_q4_K_vsx(
                     // Shared Q4_K decode
                     const float d_half = fp16_to_float_scalar(x->d);
                     const float dmin_half = fp16_to_float_scalar(x->dmin);
-                    const float inv_d = 1.0f / d_half;
-
                     uint8_t sc[8], mn[8];
                     decode_q4_k_scales_vsx(x->scales, sc, mn);
-
-                    const uint8_t* q4_qs = x->qs;
 
                     // Per activation row: load Q8_K and dot
                     for (int m = 0; m < M; ++m) {
                         const block_q8_K* y =
                             q8_all.data() + (size_t)m * nb + bi;
-
-                        const float d = y->d * d_half;
-                        const float dmin_ratio = -dmin_half * inv_d;
-
-                        const int8_t* q8_qs = y->qs;
-                        float block_acc = 0.0f;
-
-                        for (int sb = 0; sb < 8; ++sb) {
-                            __vector unsigned char q4_bytes = vec_xl(0, q4_qs + sb * 16);
-                            __vector unsigned char q4_lo = q4_bytes & vec_splats((unsigned char)0x0F);
-                            __vector unsigned char q4_hi = vec_sr(q4_bytes, vec_splats((unsigned char)4));
-
-                            __vector signed char q8_0 = (__vector signed char)vec_xl(0, q8_qs + sb * 32);
-                            __vector signed char q8_1 = (__vector signed char)vec_xl(0, q8_qs + sb * 32 + 16);
-
-                            __vector unsigned char q4_0 = vec_perm(q4_lo, q4_hi, mz1);
-                            __vector unsigned char q4_1 = vec_perm(q4_lo, q4_hi, mz2);
-
-                            __vector signed char q4_0_s = (__vector signed char)q4_0;
-                            __vector signed char q4_1_s = (__vector signed char)q4_1;
-
-                            __vector signed short pe0 = vec_mule(q4_0_s, q8_0);
-                            __vector signed short po0 = vec_mulo(q4_0_s, q8_0);
-                            __vector signed short pe1 = vec_mule(q4_1_s, q8_1);
-                            __vector signed short po1 = vec_mulo(q4_1_s, q8_1);
-
-                            __vector signed int zero = vec_splats((int)0);
-                            __vector signed int dot_vec = vec_sum4s(pe0, zero) + vec_sum4s(po0, zero)
-                                                      + vec_sum4s(pe1, zero) + vec_sum4s(po1, zero);
-
-                            union { __vector signed int vi; int i[4]; } u;
-                            u.vi = dot_vec;
-                            int dot_sb = u.i[0] + u.i[1] + u.i[2] + u.i[3];
-
-                            int q8sum = 0;
-                            for (int j = 0; j < 32; ++j) q8sum += (int)q8_qs[sb * 32 + j];
-
-                            block_acc += (float)dot_sb * (float)sc[sb] +
-                                         dmin_ratio * (float)q8sum * (float)mn[sb];
-                        }
-
-                        acc_vec[m] += d * block_acc;
+                        int min_acc;
+                        const int acc = dot_q4_K_q8_K_block_vsx(x->qs, sc, mn, y, &min_acc);
+                        acc_vec[m] += y->d * (d_half * (float)acc - dmin_half * (float)min_acc);
                     }
                 }
 
@@ -258,10 +207,47 @@ static void gemm_q4_K_vsx(
 // Q6_K GEMM: decode (M=1) and prefill (M>1)
 // Q6_K block: 210 bytes per 256 elements
 // Layout: ql[128] + qh[64] + scales[16] int8 + d[2] fp16
-// 16 sub-blocks of 16 elements each.
-// Value = (ql_lo4 | (qh_hi2 << 4)) - 32, then × scale_sb × d
-// Uses scalar decode loop for each sub-block, then VSX mule/mulo dot with Q8.
+// Two 128-element halves, each using 64 ql bytes, 32 qh bytes and 8 scales.
+// Within a half, for l in [0, 32):
+//   e[l]      = (ql[l]    & 0xF) | ((qh[l] >> 0) & 3) << 4   (scale sc[l/16 + 0])
+//   e[l + 32] = (ql[l+32] & 0xF) | ((qh[l] >> 2) & 3) << 4   (scale sc[l/16 + 2])
+//   e[l + 64] = (ql[l]    >> 4)  | ((qh[l] >> 4) & 3) << 4   (scale sc[l/16 + 4])
+//   e[l + 96] = (ql[l+32] >> 4)  | ((qh[l] >> 6) & 3) << 4   (scale sc[l/16 + 6])
+// minus 32, times d (see dequantize_q6_k_row).
 // ============================================================================
+
+// sum_sub-block sc * dot(q6, q8) for one Q6_K block, before the d scaling.
+static inline int dot_q6_K_q8_K_block_vsx(const block_q6_K* x, const block_q8_K* y) {
+    const __vector unsigned char m4 = vec_splats((unsigned char)0x0F);
+    const __vector unsigned char m3 = vec_splats((unsigned char)3);
+    const __vector unsigned char s2 = vec_splats((unsigned char)2);
+    const __vector unsigned char s4 = vec_splats((unsigned char)4);
+    const __vector unsigned char s6 = vec_splats((unsigned char)6);
+    const __vector signed char off = vec_splats((signed char)32);
+    const __vector signed int zero = vec_splats((int)0);
+    int acc = 0;
+    for (int half = 0; half < 2; ++half) {
+        const uint8_t* ql = x->ql + 64 * half;
+        const uint8_t* qh = x->qh + 32 * half;
+        const int8_t* sc = x->scales + 8 * half;
+        const int8_t* q8 = y->qs + 128 * half;
+        for (int g = 0; g < 2; ++g) {  // l in [16g, 16g + 16)
+            const int l0 = 16 * g;
+            __vector unsigned char a = vec_xl(0, ql + l0);
+            __vector unsigned char b = vec_xl(0, ql + 32 + l0);
+            __vector unsigned char h = vec_xl(0, qh + l0);
+            __vector signed char q1 = (__vector signed char)((a & m4) | vec_sl(h & m3, s4)) - off;
+            __vector signed char q2 = (__vector signed char)((b & m4) | vec_sl(vec_sr(h, s2) & m3, s4)) - off;
+            __vector signed char q3 = (__vector signed char)(vec_sr(a, s4) | vec_sl(vec_sr(h, s4) & m3, s4)) - off;
+            __vector signed char q4 = (__vector signed char)(vec_sr(b, s4) | vec_sl(vec_sr(h, s6), s4)) - off;
+            acc += hsum_i32x4_vsx(dot16_s8_acc_vsx(q1, vec_xl(0, q8 + l0), zero)) * sc[g + 0];
+            acc += hsum_i32x4_vsx(dot16_s8_acc_vsx(q2, vec_xl(0, q8 + 32 + l0), zero)) * sc[g + 2];
+            acc += hsum_i32x4_vsx(dot16_s8_acc_vsx(q3, vec_xl(0, q8 + 64 + l0), zero)) * sc[g + 4];
+            acc += hsum_i32x4_vsx(dot16_s8_acc_vsx(q4, vec_xl(0, q8 + 96 + l0), zero)) * sc[g + 6];
+        }
+    }
+    return acc;
+}
 
 static void gemm_q6_K_vsx(
     const float* a_data,
@@ -290,50 +276,8 @@ static void gemm_q6_K_vsx(
                     const block_q6_K* x =
                         reinterpret_cast<const block_q6_K*>(q6_row) + bi;
                     const block_q8_K* y = q8_all.data() + bi;
-
-                    const float d = y->d * fp16_to_float_scalar(x->d);
-
-                    const uint8_t* ql = x->ql;
-                    const uint8_t* qh = x->qh;
-                    const int8_t* sc = x->scales;
-                    const int8_t* q8_qs = y->qs;
-                    float block_acc = 0.0f;
-
-                    for (int sb = 0; sb < 16; ++sb) {
-                        // Scalar decode of 16 Q6_K values into int8 array
-                        alignas(16) signed char q6_vals[16];
-                        for (int j = 0; j < 8; ++j) {
-                            uint8_t ql_byte = ql[j];
-                            uint8_t qh_bits_lo = qh[j / 2];
-                            uint8_t qh_bits_hi = qh[j / 2 + 2];
-                            int shift = (j % 2) * 2;
-                            q6_vals[2*j]   = (int8_t)((ql_byte & 0x0F) | (((qh_bits_lo >> shift) & 3) << 4)) - 32;
-                            q6_vals[2*j+1] = (int8_t)((ql_byte >> 4)   | (((qh_bits_hi >> shift) & 3) << 4)) - 32;
-                        }
-
-                        __vector signed char q6_vec = (__vector signed char)vec_xl(0, (const signed char*)q6_vals);
-                        __vector signed char q8_vec = (__vector signed char)vec_xl(0, (const signed char*)q8_qs);
-
-                        // Dot via mule/mulo + sum4s
-                        __vector signed short pe = vec_mule(q6_vec, q8_vec);
-                        __vector signed short po = vec_mulo(q6_vec, q8_vec);
-                        __vector signed int zero = vec_splats((int)0);
-                        __vector signed int se = vec_sum4s(pe, zero);
-                        __vector signed int so = vec_sum4s(po, zero);
-                        __vector signed int dot_vec = se + so;
-
-                        union { __vector signed int v; int i[4]; } u;
-                        u.v = dot_vec;
-                        int dot_sb = u.i[0] + u.i[1] + u.i[2] + u.i[3];
-
-                        block_acc += (float)dot_sb * (float)sc[sb];
-
-                        ql += 8;
-                        qh += 4;
-                        q8_qs += 16;
-                    }
-
-                    sum += d * block_acc;
+                    sum += y->d * fp16_to_float_scalar(x->d) *
+                           (float)dot_q6_K_q8_K_block_vsx(x, y);
                 }
                 o_data[n_base + r] = sum;
             }
@@ -358,56 +302,12 @@ static void gemm_q6_K_vsx(
                 for (int bi = 0; bi < nb; ++bi) {
                     const block_q6_K* x =
                         reinterpret_cast<const block_q6_K*>(q6_row) + bi;
-
                     const float d_half = fp16_to_float_scalar(x->d);
-                    const uint8_t* ql_base = x->ql;
-                    const uint8_t* qh_base = x->qh;
-                    const int8_t* sc_base = x->scales;
 
                     for (int m = 0; m < M; ++m) {
                         const block_q8_K* y =
                             q8_all.data() + (size_t)m * nb + bi;
-
-                        const float d = y->d * d_half;
-                        const uint8_t* ql = ql_base;
-                        const uint8_t* qh = qh_base;
-                        const int8_t* sc = sc_base;
-                        const int8_t* q8_qs = y->qs;
-                        float block_acc = 0.0f;
-
-                        for (int sb = 0; sb < 16; ++sb) {
-                            alignas(16) signed char q6_vals[16];
-                            for (int j = 0; j < 8; ++j) {
-                                uint8_t ql_byte = ql[j];
-                                uint8_t qh_bits_lo = qh[j / 2];
-                                uint8_t qh_bits_hi = qh[j / 2 + 2];
-                                int shift = (j % 2) * 2;
-                                q6_vals[2*j]   = (int8_t)((ql_byte & 0x0F) | (((qh_bits_lo >> shift) & 3) << 4)) - 32;
-                                q6_vals[2*j+1] = (int8_t)((ql_byte >> 4)   | (((qh_bits_hi >> shift) & 3) << 4)) - 32;
-                            }
-
-                            __vector signed char q6_vec = (__vector signed char)vec_xl(0, (const signed char*)q6_vals);
-                            __vector signed char q8_vec = (__vector signed char)vec_xl(0, (const signed char*)q8_qs);
-
-                            __vector signed short pe = vec_mule(q6_vec, q8_vec);
-                            __vector signed short po = vec_mulo(q6_vec, q8_vec);
-                            __vector signed int zero = vec_splats((int)0);
-                            __vector signed int se = vec_sum4s(pe, zero);
-                            __vector signed int so = vec_sum4s(po, zero);
-                            __vector signed int dot_vec = se + so;
-
-                            union { __vector signed int v; int i[4]; } u;
-                            u.v = dot_vec;
-                            int dot_sb = u.i[0] + u.i[1] + u.i[2] + u.i[3];
-
-                            block_acc += (float)dot_sb * (float)sc[sb];
-
-                            ql += 8;
-                            qh += 4;
-                            q8_qs += 16;
-                        }
-
-                        acc_vec[m] += d * block_acc;
+                        acc_vec[m] += y->d * d_half * (float)dot_q6_K_q8_K_block_vsx(x, y);
                     }
                 }
 

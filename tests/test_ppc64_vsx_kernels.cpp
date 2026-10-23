@@ -10,6 +10,10 @@
 //       tests/test_ppc64_vsx_kernels.cpp -o test_vsx_ppc64 -static
 //   qemu-ppc64le-static ./test_vsx_ppc64
 //
+// Link src/operators/cpu/common/dequant.cpp and quant_tables.cpp as well: the
+// quantized kernels are checked against the scalar dequant routines, which
+// define the ggml block layouts.
+//
 // Expected: All tests PASS. Each VSX kernel is compared against a scalar
 // reference implementation.
 
@@ -19,10 +23,12 @@
 #include <cstring>
 #include <random>
 #include <algorithm>
+#include <initializer_list>
 #include <vector>
 
 // Include the PPC64 VSX kernels (simulates what simd.h does)
 #include "src/operators/cpu/arch/ppc64/kernels.h"
+#include "src/operators/cpu/common/dequant.h"
 
 static int tests_passed = 0;
 static int tests_failed = 0;
@@ -146,6 +152,27 @@ static void check_close_f32_scalar(const char* name, float got, float expected, 
         std::printf("  FAIL %s: got=%.6f expected=%.6f diff=%.2e\n",
                     name, got, expected, std::fabs(got - expected));
     }
+}
+
+// Relative tolerance for the quantized kernels, whose integer-dot-then-scale
+// arithmetic rounds differently from the dequantize-then-dot reference.
+static void check_rel_f32(const char* name, const float* got, const float* expected,
+                          int n, float rel_tol) {
+    int errors = 0;
+    for (int i = 0; i < n && errors < 3; ++i) {
+        float diff = std::fabs(got[i] - expected[i]);
+        if (diff > rel_tol * std::max(1.0f, std::fabs(expected[i]))) {
+            std::printf("  FAIL %s[%d]: got=%.6f expected=%.6f diff=%.2e\n",
+                        name, i, got[i], expected[i], diff);
+            ++errors;
+        }
+    }
+    if (errors == 0) { ++tests_passed; std::printf("  PASS %s (n=%d)\n", name, n); }
+    else { ++tests_failed; }
+}
+
+static void check_rel_f32_scalar(const char* name, float got, float expected, float rel_tol) {
+    check_rel_f32(name, &got, &expected, 1, rel_tol);
 }
 
 static void fill_random(std::mt19937& rng, float* data, int n, float scale) {
@@ -324,30 +351,36 @@ static float fp16_to_f32_ref(uint16_t bits) {
     return sign ? -value : value;
 }
 
-// Scalar vec_dot_q4_0_q8_0:
-// Q4_0 block = 18 bytes: d[2] fp16 + qs[16] nibbles
-// Each nibble represents (nibble - 8) * d
-static float ref_vec_dot_q4_0_q8_0(const uint8_t* w_row,
-                                    const forge::cpu::block_q8_0_act* act,
-                                    int nb) {
-    float result = 0.0f;
-    for (int i = 0; i < nb; ++i) {
-        uint16_t ws;
-        std::memcpy(&ws, w_row + i * 18, 2);
-        float scale_w = fp16_to_f32_ref(ws);
-        float scale = scale_w * act[i].d;
+// Reference for the 32-element formats: dequantize the weight row with the
+// scalar routine (the ground truth for the block layout) and dot it with the
+// dequantized activations.
+using DequantRowFn = void (*)(const uint8_t*, float*, int, int);
+static float ref_vec_dot_dequant(DequantRowFn dequant, const uint8_t* w_row,
+                                 const forge::cpu::block_q8_0_act* act, int nb) {
+    std::vector<float> w((size_t)nb * 32);
+    dequant(w_row, w.data(), nb * 32, 0);
+    double acc = 0.0;
+    for (int i = 0; i < nb; ++i)
+        for (int j = 0; j < 32; ++j)
+            acc += (double)w[(size_t)i * 32 + j] * act[i].qs[j] * act[i].d;
+    return (float)acc;
+}
 
-        const uint8_t* qs = w_row + i * 18 + 2;
-        float dot = 0.0f;
-        for (int j = 0; j < 32; ++j) {
-            int byte_idx = j / 2;
-            uint8_t nibble = (j % 2 == 0) ? (qs[byte_idx] & 0x0F) : (qs[byte_idx] >> 4);
-            int q4_val = (int)nibble - 8;
-            dot += (float)q4_val * (float)act[i].qs[j];
-        }
-        result += scale * dot;
-    }
-    return result;
+static float ref_vec_dot_q4_0_q8_0(const uint8_t* w_row,
+                                   const forge::cpu::block_q8_0_act* act, int nb) {
+    return ref_vec_dot_dequant(forge::ops::dequantize_q4_0_row, w_row, act, nb);
+}
+static float ref_vec_dot_q4_1_q8_0(const uint8_t* w_row,
+                                   const forge::cpu::block_q8_0_act* act, int nb) {
+    return ref_vec_dot_dequant(forge::ops::dequantize_q4_1_row, w_row, act, nb);
+}
+static float ref_vec_dot_q5_0_q8_0(const uint8_t* w_row,
+                                   const forge::cpu::block_q8_0_act* act, int nb) {
+    return ref_vec_dot_dequant(forge::ops::dequantize_q5_0_row, w_row, act, nb);
+}
+static float ref_vec_dot_q5_1_q8_0(const uint8_t* w_row,
+                                   const forge::cpu::block_q8_0_act* act, int nb) {
+    return ref_vec_dot_dequant(forge::ops::dequantize_q5_1_row, w_row, act, nb);
 }
 
 // Scalar vec_dot_q8_0_q8_0
@@ -366,37 +399,6 @@ static float ref_vec_dot_q8_0_q8_0(const uint8_t* w_row,
         result += scale * (float)dot;
     }
     return result;
-}
-
-// Scalar vec_dot_q4_1_q8_0
-// Q4_1 block = 20 bytes: d[2] fp16 + m[2] fp16 + qs[16] nibbles
-// Q4_1 value = nibble * d + m, so dot = d_scale*sum(nibble*q8) + m_scale*sum(q8)
-static float ref_vec_dot_q4_1_q8_0(const uint8_t* w_row,
-                                    const forge::cpu::block_q8_0_act* act,
-                                    int nb) {
-    float acc_d = 0.0f, acc_m = 0.0f;
-    for (int i = 0; i < nb; ++i) {
-        uint16_t d_bits, m_bits;
-        std::memcpy(&d_bits, w_row + i * 20, 2);
-        std::memcpy(&m_bits, w_row + i * 20 + 2, 2);
-        float d_val = fp16_to_f32_ref(d_bits);
-        float m_val = fp16_to_f32_ref(m_bits);
-        float d_scale = d_val * act[i].d;
-        float m_scale = m_val * act[i].d;
-
-        const uint8_t* qs = w_row + i * 20 + 4;
-        float dot = 0.0f;
-        for (int j = 0; j < 32; ++j) {
-            int byte_idx = j / 2;
-            int nibble = (j % 2 == 0) ? (qs[byte_idx] & 0x0F) : (qs[byte_idx] >> 4);
-            dot += (float)nibble * (float)act[i].qs[j];
-        }
-        float sum_act = 0.0f;
-        for (int j = 0; j < 32; ++j) sum_act += (float)act[i].qs[j];
-        acc_d += d_scale * dot;
-        acc_m += m_scale * sum_act;
-    }
-    return acc_d + acc_m;
 }
 
 // fp16 encoding helper
@@ -438,8 +440,9 @@ static void make_q4_0_blocks(std::mt19937& rng, uint8_t* w, int nb) {
             int q = (int)((x >= 0) ? (x + 0.5f) : (x - 0.5f));
             if (q > 7) q = 7; if (q < -8) q = -8;
             uint8_t nib = (uint8_t)(q + 8);
-            int byte_idx = j / 2;
-            if (j % 2 == 0) blk[2 + byte_idx] = (blk[2 + byte_idx] & 0xF0) | (nib & 0x0F);
+            // ggml layout: byte j holds e_j (low nibble) and e_{j+16} (high)
+            int byte_idx = j % 16;
+            if (j < 16) blk[2 + byte_idx] = (blk[2 + byte_idx] & 0xF0) | (nib & 0x0F);
             else blk[2 + byte_idx] = (blk[2 + byte_idx] & 0x0F) | (nib << 4);
         }
     }
@@ -491,66 +494,11 @@ static void make_q4_1_blocks(std::mt19937& rng, uint8_t* w, int nb) {
             float x = (src[j] - m) * id;
             int qv = (int)((x >= 0) ? (x + 0.5f) : (x - 0.5f));
             if (qv > 15) qv = 15; if (qv < 0) qv = 0;
-            int byte_idx = j / 2;
-            if (j % 2 == 0) qs[byte_idx] = (qs[byte_idx] & 0xF0) | (qv & 0x0F);
+            int byte_idx = j % 16;
+            if (j < 16) qs[byte_idx] = (qs[byte_idx] & 0xF0) | (qv & 0x0F);
             else qs[byte_idx] = (qs[byte_idx] & 0x0F) | (qv << 4);
         }
     }
-}
-
-// Scalar vec_dot_q5_0_q8_0
-// Q5_0 block = 22 bytes: d[2] fp16 + qh[4] bit5 + qs[16] nibbles
-// Q5_0 value = (5bit - 16) * d, where 5bit = nibble | (bit5 << 4)
-static float ref_vec_dot_q5_0_q8_0(const uint8_t* w_row,
-                                   const forge::cpu::block_q8_0_act* act,
-                                   int nb) {
-    float result = 0.0f;
-    for (int i = 0; i < nb; ++i) {
-        uint16_t d_bits;
-        std::memcpy(&d_bits, w_row + i * 22, 2);
-        float scale = fp16_to_f32_ref(d_bits) * act[i].d;
-        const uint8_t* qh = w_row + i * 22 + 2;
-        const uint8_t* qs = w_row + i * 22 + 6;
-        int dot = 0;
-        for (int j = 0; j < 32; ++j) {
-            int nib = (qs[j / 2] >> ((j % 2) << 2)) & 0x0F;
-            int bit5 = (qh[j / 8] >> (j % 8)) & 1;
-            int val = nib | (bit5 << 4);
-            dot += (val - 16) * (int)act[i].qs[j];
-        }
-        result += scale * (float)dot;
-    }
-    return result;
-}
-
-// Scalar vec_dot_q5_1_q8_0
-// Q5_1 block = 24 bytes: d[2] fp16 + m[2] fp16 + qh[4] bit5 + qs[16] nibbles
-// Q5_1 value = 5bit * d + m
-static float ref_vec_dot_q5_1_q8_0(const uint8_t* w_row,
-                                   const forge::cpu::block_q8_0_act* act,
-                                   int nb) {
-    float acc_d = 0.0f, acc_m = 0.0f;
-    for (int i = 0; i < nb; ++i) {
-        uint16_t d_bits, m_bits;
-        std::memcpy(&d_bits, w_row + i * 24, 2);
-        std::memcpy(&m_bits, w_row + i * 24 + 2, 2);
-        float d_scale = fp16_to_f32_ref(d_bits) * act[i].d;
-        float m_scale = fp16_to_f32_ref(m_bits) * act[i].d;
-        const uint8_t* qh = w_row + i * 24 + 4;
-        const uint8_t* qs = w_row + i * 24 + 8;
-        int dot = 0;
-        for (int j = 0; j < 32; ++j) {
-            int nib = (qs[j / 2] >> ((j % 2) << 2)) & 0x0F;
-            int bit5 = (qh[j / 8] >> (j % 8)) & 1;
-            int val = nib | (bit5 << 4);
-            dot += val * (int)act[i].qs[j];
-        }
-        int sum_act = 0;
-        for (int j = 0; j < 32; ++j) sum_act += (int)act[i].qs[j];
-        acc_d += d_scale * (float)dot;
-        acc_m += m_scale * (float)sum_act;
-    }
-    return acc_d + acc_m;
 }
 
 // Create synthetic Q5_0 weight blocks from random floats
@@ -577,8 +525,8 @@ static void make_q5_0_blocks(std::mt19937& rng, uint8_t* w, int nb) {
             int val = q + 16;
             int nib = val & 0x0F;
             int bit5 = (val >> 4) & 1;
-            int byte_idx = j / 2;
-            if (j % 2 == 0) qs[byte_idx] = (qs[byte_idx] & 0xF0) | (nib & 0x0F);
+            int byte_idx = j % 16;
+            if (j < 16) qs[byte_idx] = (qs[byte_idx] & 0xF0) | (nib & 0x0F);
             else qs[byte_idx] = (qs[byte_idx] & 0x0F) | (nib << 4);
             if (bit5) qh[j / 8] |= (uint8_t)(1 << (j % 8));
         }
@@ -614,8 +562,8 @@ static void make_q5_1_blocks(std::mt19937& rng, uint8_t* w, int nb) {
             if (qv > 31) qv = 31; if (qv < 0) qv = 0;
             int nib = qv & 0x0F;
             int bit5 = (qv >> 4) & 1;
-            int byte_idx = j / 2;
-            if (j % 2 == 0) qs[byte_idx] = (qs[byte_idx] & 0xF0) | (nib & 0x0F);
+            int byte_idx = j % 16;
+            if (j < 16) qs[byte_idx] = (qs[byte_idx] & 0xF0) | (nib & 0x0F);
             else qs[byte_idx] = (qs[byte_idx] & 0x0F) | (nib << 4);
             if (bit5) qh[j / 8] |= (uint8_t)(1 << (j % 8));
         }
@@ -635,7 +583,7 @@ static void test_vec_dot_q4_0() {
 
         float vsx = forge::cpu::vec_dot_q4_0_q8_0_vsx(w_blocks.data(), act.data(), nb);
         float ref = ref_vec_dot_q4_0_q8_0(w_blocks.data(), act.data(), nb);
-        check_close_f32_scalar("vec_dot_q4_0_q8_0", vsx, ref, 5e-4f);
+        check_rel_f32_scalar("vec_dot_q4_0_q8_0", vsx, ref, 1e-5f);
     }
 }
 
@@ -663,7 +611,7 @@ static void test_vec_dot_q4_1() {
 
         float vsx = forge::cpu::vec_dot_q4_1_q8_0_vsx(w_blocks.data(), act.data(), nb);
         float ref = ref_vec_dot_q4_1_q8_0(w_blocks.data(), act.data(), nb);
-        check_close_f32_scalar("vec_dot_q4_1_q8_0", vsx, ref, 5e-4f);
+        check_rel_f32_scalar("vec_dot_q4_1_q8_0", vsx, ref, 1e-5f);
     }
 }
 
@@ -712,7 +660,7 @@ static void test_gemv_q4_0() {
                 out_ref[n] = ref_vec_dot_q4_0_q8_0(
                     w_blocks.data() + n * nb * 18, q8_act.data(), nb);
             }
-            check_close_f32("gemv_q4_0_transB", out_vsx.data(), out_ref.data(), N, 1e-4f);
+            check_rel_f32("gemv_q4_0_transB", out_vsx.data(), out_ref.data(), N, 1e-5f);
         }
     }
 }
@@ -767,7 +715,7 @@ static void test_gemv_q5_0() {
                 out_ref[n] = ref_vec_dot_q5_0_q8_0(
                     w_blocks.data() + n * nb * 22, q8_act.data(), nb);
             }
-            check_close_f32("gemv_q5_0_transB", out_vsx.data(), out_ref.data(), N, 1e-4f);
+            check_rel_f32("gemv_q5_0_transB", out_vsx.data(), out_ref.data(), N, 1e-5f);
         }
     }
 }
@@ -794,7 +742,62 @@ static void test_gemv_q5_1() {
                 out_ref[n] = ref_vec_dot_q5_1_q8_0(
                     w_blocks.data() + n * nb * 24, q8_act.data(), nb);
             }
-            check_close_f32("gemv_q5_1_transB", out_vsx.data(), out_ref.data(), N, 1e-4f);
+            check_rel_f32("gemv_q5_1_transB", out_vsx.data(), out_ref.data(), N, 1e-5f);
+        }
+    }
+}
+
+// ---- K-quant GEMM Tests ----
+
+// Random K-quant blocks: random bytes everywhere, then sane positive fp16
+// values at the given scale offsets (in host order, as the kernels read them).
+static void make_random_kquant_blocks(std::mt19937& rng, uint8_t* w, int nblocks,
+                                      int block_bytes, std::initializer_list<int> f16_offsets) {
+    std::uniform_int_distribution<int> byte(0, 255);
+    std::uniform_real_distribution<float> scale(0.01f, 0.1f);
+    for (int i = 0; i < nblocks * block_bytes; ++i) w[i] = (uint8_t)byte(rng);
+    for (int b = 0; b < nblocks; ++b)
+        for (int off : f16_offsets) {
+            uint16_t h = encode_fp16(scale(rng));
+            std::memcpy(w + (size_t)b * block_bytes + off, &h, 2);
+        }
+}
+
+// out[m][n] = sum_k dequant(w[n])[k] * dequant(q8_K(a[m]))[k]
+static void ref_gemm_kquant(DequantRowFn dequant, const float* a, const uint8_t* w,
+                            float* out, int M, int K, int N) {
+    const int nb = K / 256;
+    std::vector<forge::cpu::block_q8_K> q8((size_t)nb);
+    std::vector<float> wrow(K);
+    for (int m = 0; m < M; ++m) {
+        forge::cpu::quantize_row_q8_K(a + (size_t)m * K, q8.data(), K);
+        for (int n = 0; n < N; ++n) {
+            dequant(w, wrow.data(), K, n);
+            double acc = 0.0;
+            for (int k = 0; k < K; ++k)
+                acc += (double)wrow[k] * q8[k / 256].qs[k % 256] * q8[k / 256].d;
+            out[(size_t)m * N + n] = (float)acc;
+        }
+    }
+}
+
+using GemmFn = void (*)(const float*, const uint8_t*, float*, int, int, int);
+static void test_gemm_kquant(const char* name, GemmFn gemm, DequantRowFn dequant,
+                             int block_bytes, std::initializer_list<int> f16_offsets) {
+    std::mt19937 rng(7);
+    for (int nb : {1, 2, 4}) {
+        const int K = nb * 256;
+        for (int M : {1, 3}) {
+            for (int N : {1, 5, 8}) {
+                std::vector<float> a((size_t)M * K);
+                fill_random(rng, a.data(), M * K, 2.0f);
+                std::vector<uint8_t> w((size_t)N * nb * block_bytes);
+                make_random_kquant_blocks(rng, w.data(), N * nb, block_bytes, f16_offsets);
+                std::vector<float> out((size_t)M * N), ref((size_t)M * N);
+                gemm(a.data(), w.data(), out.data(), M, K, N);
+                ref_gemm_kquant(dequant, a.data(), w.data(), ref.data(), M, K, N);
+                check_rel_f32(name, out.data(), ref.data(), M * N, 1e-4f);
+            }
         }
     }
 }
@@ -828,6 +831,12 @@ int main() {
     test_gemv_q8_0();
     test_gemv_q5_0();
     test_gemv_q5_1();
+
+    std::printf("\n--- K-quant GEMM Kernels ---\n");
+    test_gemm_kquant("gemm_q4_K", forge::cpu::gemm_q4_K_vsx, forge::ops::dequantize_q4_k_row,
+                     144, {0, 2});
+    test_gemm_kquant("gemm_q6_K", forge::cpu::gemm_q6_K_vsx, forge::ops::dequantize_q6_k_row,
+                     210, {208});
 
     std::printf("\n=== Results: %d passed, %d failed ===\n", tests_passed, tests_failed);
     return tests_failed > 0 ? 1 : 0;

@@ -150,23 +150,11 @@ static inline void gemv_q4_0_transB_vsx(const float* a, const uint8_t* w,
                 float scale_w = gemv_fp16_to_fp32(ws);
                 float scale = scale_w * scale_a;
 
-                // Expand and interleave nibbles to correct element order:
-                // lo=[e0,e2,...,e30], hi=[e1,e3,...,e31]
-                // q_lo=[e0,e1,...,e15], q_hi=[e16,e17,...,e31]
+                // Expand nibbles (ggml layout): low nibbles are
+                // q_lo=[e0..e15], high nibbles q_hi=[e16..e31].
                 __vector unsigned char q4_bytes = vec_xl(0, (const uint8_t*)(blk + 2));
-                __vector unsigned char lo = q4_bytes & vec_splats((unsigned char)0x0F);
-                __vector unsigned char hi = vec_sr(q4_bytes, vec_splats((unsigned char)4));
-                // Interleave via vec_perm
-                static const __vector unsigned char mz1 = {
-                     0, 16,  1, 17,  2, 18,  3, 19,
-                     4, 20,  5, 21,  6, 22,  7, 23
-                };
-                static const __vector unsigned char mz2 = {
-                     8, 24,  9, 25, 10, 26, 11, 27,
-                    12, 28, 13, 29, 14, 30, 15, 31
-                };
-                __vector unsigned char q_lo = vec_perm(lo, hi, mz1);
-                __vector unsigned char q_hi = vec_perm(lo, hi, mz2);
+                __vector unsigned char q_lo = q4_bytes & vec_splats((unsigned char)0x0F);
+                __vector unsigned char q_hi = vec_sr(q4_bytes, vec_splats((unsigned char)4));
 
                 // Dot using vec_mule/mulo + vec_sum4s (nibbles [0..15], bias -8*sum(q8))
                 __vector signed char q_lo_s = (__vector signed char)q_lo;
@@ -210,18 +198,8 @@ static inline void gemv_q4_0_transB_vsx(const float* a, const uint8_t* w,
             float scale = scale_w * q8_act[bi].d;
 
             __vector unsigned char q4_bytes = vec_xl(0, (const uint8_t*)(w_row + (size_t)bi * BLOCK_BYTES + 2));
-            __vector unsigned char lo = q4_bytes & vec_splats((unsigned char)0x0F);
-            __vector unsigned char hi = vec_sr(q4_bytes, vec_splats((unsigned char)4));
-            static const __vector unsigned char mz1 = {
-                 0, 16,  1, 17,  2, 18,  3, 19,
-                 4, 20,  5, 21,  6, 22,  7, 23
-            };
-            static const __vector unsigned char mz2 = {
-                 8, 24,  9, 25, 10, 26, 11, 27,
-                12, 28, 13, 29, 14, 30, 15, 31
-            };
-            __vector unsigned char q_lo = vec_perm(lo, hi, mz1);
-            __vector unsigned char q_hi = vec_perm(lo, hi, mz2);
+            __vector unsigned char q_lo = q4_bytes & vec_splats((unsigned char)0x0F);
+            __vector unsigned char q_hi = vec_sr(q4_bytes, vec_splats((unsigned char)4));
 
             __vector signed char q8_lo = (__vector signed char)vec_xl(0, q8_act[bi].qs);
             __vector signed char q8_hi = (__vector signed char)vec_xl(0, q8_act[bi].qs + 16);
@@ -329,19 +307,10 @@ static inline void gemv_q4_1_transB_vsx(const float* a, const uint8_t* w,
                 float d = gemv_fp16_to_fp32(d_bits) * q8_act[bi].d;
                 float min = gemv_fp16_to_fp32(m_bits) * q8_act[bi].d;
 
+                // ggml layout: low nibbles = e0..e15, high nibbles = e16..e31
                 __vector unsigned char packed = vec_xl(0, blk + 4);
-                __vector unsigned char lo = packed & vec_splats((unsigned char)0x0F);
-                __vector unsigned char hi = vec_sr(packed, vec_splats((unsigned char)4));
-                static const __vector unsigned char mz1 = {
-                     0, 16,  1, 17,  2, 18,  3, 19,
-                     4, 20,  5, 21,  6, 22,  7, 23
-                };
-                static const __vector unsigned char mz2 = {
-                     8, 24,  9, 25, 10, 26, 11, 27,
-                    12, 28, 13, 29, 14, 30, 15, 31
-                };
-                __vector signed char q_lo = (__vector signed char)vec_perm(lo, hi, mz1);
-                __vector signed char q_hi = (__vector signed char)vec_perm(lo, hi, mz2);
+                __vector signed char q_lo = (__vector signed char)(packed & vec_splats((unsigned char)0x0F));
+                __vector signed char q_hi = (__vector signed char)vec_sr(packed, vec_splats((unsigned char)4));
                 __vector signed char a_lo = (__vector signed char)vec_xl(0, q8_act[bi].qs);
                 __vector signed char a_hi = (__vector signed char)vec_xl(0, q8_act[bi].qs + 16);
 
@@ -389,7 +358,9 @@ static inline void gemv_q5_0_transB_vsx(const float* a, const uint8_t* w,
                 const uint8_t* qh = blk + 2;
                 const uint8_t* qs = blk + 6;
                 for (int j = 0; j < QK; ++j) {
-                    const int nib = (qs[j >> 1] >> ((j & 1) << 2)) & 0x0F;
+                    // ggml layout: qs[j] holds e_j (low) and e_{j+16} (high);
+                    // qh bit j is e_j's fifth bit.
+                    const int nib = j < 16 ? (qs[j] & 0x0F) : (qs[j - 16] >> 4);
                     const int bit5 = (qh[j >> 3] >> (j & 7)) & 1;
                     vals[j] = (signed char)(nib | (bit5 << 4));
                 }
@@ -444,7 +415,9 @@ static inline void gemv_q5_1_transB_vsx(const float* a, const uint8_t* w,
                 const uint8_t* qh = blk + 4;
                 const uint8_t* qs = blk + 8;
                 for (int j = 0; j < QK; ++j) {
-                    const int nib = (qs[j >> 1] >> ((j & 1) << 2)) & 0x0F;
+                    // ggml layout: qs[j] holds e_j (low) and e_{j+16} (high);
+                    // qh bit j is e_j's fifth bit.
+                    const int nib = j < 16 ? (qs[j] & 0x0F) : (qs[j - 16] >> 4);
                     const int bit5 = (qh[j >> 3] >> (j & 7)) & 1;
                     vals[j] = (signed char)(nib | (bit5 << 4));
                 }

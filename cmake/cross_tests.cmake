@@ -65,6 +65,9 @@ function(
       # data and must be linked into the standalone cross binary (see the
       # cross-compile command documented in each test source).
       ${PROJECT_SOURCE_DIR}/src/operators/cpu/common/quant_tables.cpp
+      # dequant.cpp holds the scalar dequant routines the quantized kernels
+      # are checked against (they define the ggml block layouts).
+      ${PROJECT_SOURCE_DIR}/src/operators/cpu/common/dequant.cpp
       ${PROJECT_SOURCE_DIR}/tests/cross_host_mem_stub.cpp -o ${out_bin}
     DEPENDS ${PROJECT_SOURCE_DIR}/${src}
             ${PROJECT_SOURCE_DIR}/tests/cross_host_mem_stub.cpp

@@ -47,8 +47,9 @@ static inline float fp16_to_fp32(uint16_t bits) {
 }
 
 // Expand 16 packed nibble bytes into 32 unsigned bytes in [0..15].
-// Input: 16 bytes with 2 nibbles each (low nibble = even element, high = odd).
-// Output: lo=[e0,e2,...,e30], hi=[e1,e3,...,e31].
+// ggml layout (Q4_0/Q4_1): byte j holds element j in its low nibble and
+// element j+16 in its high nibble.
+// Output: lo=[e0,e1,...,e15], hi=[e16,e17,...,e31].
 static inline void nibbles_to_bytes_32(const uint8_t* src,
                                        __vector unsigned char& lo,
                                        __vector unsigned char& hi) {
@@ -56,26 +57,6 @@ static inline void nibbles_to_bytes_32(const uint8_t* src,
     __vector unsigned char mask = vec_splats((unsigned char)0x0F);
     lo = tmp & mask;
     hi = vec_sr(tmp, vec_splats((unsigned char)4));
-}
-
-// Interleave even/odd nibbles to produce consecutive element order.
-// Input: lo=[e0,e2,...,e30], hi=[e1,e3,...,e31]
-// Output: q0=[e0,e1,...,e15], q1=[e16,e17,...,e31]
-// Uses vec_perm with shuffle masks equivalent to NEON vzip1/vzip2.
-static inline void interleave_nibbles_vsx(const __vector unsigned char& lo,
-                                          const __vector unsigned char& hi,
-                                          __vector unsigned char& q0,
-                                          __vector unsigned char& q1) {
-    static const __vector unsigned char perm_mask_z1 = {
-         0, 16,  1, 17,  2, 18,  3, 19,
-         4, 20,  5, 21,  6, 22,  7, 23
-    };
-    static const __vector unsigned char perm_mask_z2 = {
-         8, 24,  9, 25, 10, 26, 11, 27,
-        12, 28, 13, 29, 14, 30, 15, 31
-    };
-    q0 = vec_perm(lo, hi, perm_mask_z1);
-    q1 = vec_perm(lo, hi, perm_mask_z2);
 }
 
 // Dot product of 16 unsigned nibble bytes with 16 signed q8 bytes.
@@ -172,13 +153,9 @@ static inline float vec_dot_q4_0_q8_0_vsx(const uint8_t* w_row,
         std::memcpy(&scale_bits, w_row + i * BLOCK_BYTES, 2);
         float scale = vsx_dot::fp16_to_fp32(scale_bits) * act[i].d;
 
-        // Expand 32 nibbles and interleave to correct element order:
-        // lo=[e0, e2, ..., e30], hi=[e1, e3, ..., e31]
-        // After interleave: q0=[e0, e1, ..., e15], q1=[e16, e17, ..., e31]
-        __vector unsigned char lo, hi;
-        vsx_dot::nibbles_to_bytes_32(w_row + i * BLOCK_BYTES + 2, lo, hi);
+        // Expand 32 nibbles: q0=[e0..e15] (low), q1=[e16..e31] (high)
         __vector unsigned char q0, q1;
-        vsx_dot::interleave_nibbles_vsx(lo, hi, q0, q1);
+        vsx_dot::nibbles_to_bytes_32(w_row + i * BLOCK_BYTES + 2, q0, q1);
 
         // Load activation quants as signed int8
         __vector signed char q8_lo = (__vector signed char)vec_xl(0, act[i].qs);
@@ -248,11 +225,9 @@ static inline float vec_dot_q4_1_q8_0_vsx(const uint8_t* w_row,
         float d_scale = d_val * act[i].d;
         float m_scale = m_val * act[i].d;
 
-        // Expand 32 nibbles and interleave (same interleave as Q4_0)
-        __vector unsigned char lo, hi;
-        vsx_dot::nibbles_to_bytes_32(w_row + i * BLOCK_BYTES + 4, lo, hi);
+        // Expand 32 nibbles (same layout as Q4_0)
         __vector unsigned char q0, q1;
-        vsx_dot::interleave_nibbles_vsx(lo, hi, q0, q1);
+        vsx_dot::nibbles_to_bytes_32(w_row + i * BLOCK_BYTES + 4, q0, q1);
 
         __vector signed char q8_lo = (__vector signed char)vec_xl(0, act[i].qs);
         __vector signed char q8_hi = (__vector signed char)vec_xl(0, act[i].qs + 16);
