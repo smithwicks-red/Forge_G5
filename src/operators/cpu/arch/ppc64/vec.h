@@ -3,9 +3,7 @@
 // Provides hsum, fp16 conversion, and broadcast utilities for VSX.
 // VSX registers are 128-bit, matching ARM NEON register width.
 
-#ifdef USE_VSX
-#include <altivec.h>
-#endif
+#include "ppc_simd.h"
 #include <cstdint>
 #include <cstring>
 #include <cmath>
@@ -13,7 +11,7 @@
 namespace forge {
 namespace cpu {
 
-#ifdef USE_VSX
+#ifdef USE_ALTIVEC
 
 // ---- Horizontal sum of __vector float ----
 // VSX does not have a single-instruction horizontal sum like ARM vaddvq_f32.
@@ -46,7 +44,7 @@ static inline __vector float fp16_to_fp32_broadcast_vsx(uint16_t fp16_val) {
     return vec_splats(f);
 }
 
-#endif // USE_VSX
+#endif // USE_ALTIVEC
 
 }  // namespace cpu
 }  // namespace forge

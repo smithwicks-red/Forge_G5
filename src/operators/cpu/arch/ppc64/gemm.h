@@ -9,9 +9,7 @@
 //
 // VSX has NO dotprod instruction — always uses vec_mule/vec_mulo + vec_sum4s fallback.
 
-#ifdef USE_VSX
-#include <altivec.h>
-#endif
+#include "ppc_simd.h"
 #include <cstring>
 #include <cmath>
 #include <cstdint>
@@ -26,7 +24,7 @@
 namespace forge {
 namespace cpu {
 
-#ifdef USE_VSX
+#ifdef USE_ALTIVEC
 
 // ============================================================================
 // Q4_K scale decoding helper — extracts 8 scale + 8 min uint6 values from
@@ -97,12 +95,12 @@ static inline int dot_q4_K_q8_K_block_vsx(const uint8_t* q4_qs, const uint8_t sc
     const int8_t* q8 = y->qs;
     int acc = 0, macc = 0;
     for (int j = 0; j < 4; ++j) {
-        __vector unsigned char b0 = vec_xl(0, q4_qs + 32 * j);
-        __vector unsigned char b1 = vec_xl(0, q4_qs + 32 * j + 16);
-        __vector signed char q8_0 = vec_xl(0, q8 + 64 * j);
-        __vector signed char q8_1 = vec_xl(0, q8 + 64 * j + 16);
-        __vector signed char q8_2 = vec_xl(0, q8 + 64 * j + 32);
-        __vector signed char q8_3 = vec_xl(0, q8 + 64 * j + 48);
+        __vector unsigned char b0 = ppc_load(q4_qs + 32 * j);
+        __vector unsigned char b1 = ppc_load(q4_qs + 32 * j + 16);
+        __vector signed char q8_0 = ppc_load(q8 + 64 * j);
+        __vector signed char q8_1 = ppc_load(q8 + 64 * j + 16);
+        __vector signed char q8_2 = ppc_load(q8 + 64 * j + 32);
+        __vector signed char q8_3 = ppc_load(q8 + 64 * j + 48);
 
         __vector signed int lo = dot16_s8_acc_vsx((__vector signed char)(b0 & m4), q8_0, zero);
         lo = dot16_s8_acc_vsx((__vector signed char)(b1 & m4), q8_1, lo);
@@ -233,17 +231,17 @@ static inline int dot_q6_K_q8_K_block_vsx(const block_q6_K* x, const block_q8_K*
         const int8_t* q8 = y->qs + 128 * half;
         for (int g = 0; g < 2; ++g) {  // l in [16g, 16g + 16)
             const int l0 = 16 * g;
-            __vector unsigned char a = vec_xl(0, ql + l0);
-            __vector unsigned char b = vec_xl(0, ql + 32 + l0);
-            __vector unsigned char h = vec_xl(0, qh + l0);
+            __vector unsigned char a = ppc_load(ql + l0);
+            __vector unsigned char b = ppc_load(ql + 32 + l0);
+            __vector unsigned char h = ppc_load(qh + l0);
             __vector signed char q1 = (__vector signed char)((a & m4) | vec_sl(h & m3, s4)) - off;
             __vector signed char q2 = (__vector signed char)((b & m4) | vec_sl(vec_sr(h, s2) & m3, s4)) - off;
             __vector signed char q3 = (__vector signed char)(vec_sr(a, s4) | vec_sl(vec_sr(h, s4) & m3, s4)) - off;
             __vector signed char q4 = (__vector signed char)(vec_sr(b, s4) | vec_sl(vec_sr(h, s6), s4)) - off;
-            acc += hsum_i32x4_vsx(dot16_s8_acc_vsx(q1, vec_xl(0, q8 + l0), zero)) * sc[g + 0];
-            acc += hsum_i32x4_vsx(dot16_s8_acc_vsx(q2, vec_xl(0, q8 + 32 + l0), zero)) * sc[g + 2];
-            acc += hsum_i32x4_vsx(dot16_s8_acc_vsx(q3, vec_xl(0, q8 + 64 + l0), zero)) * sc[g + 4];
-            acc += hsum_i32x4_vsx(dot16_s8_acc_vsx(q4, vec_xl(0, q8 + 96 + l0), zero)) * sc[g + 6];
+            acc += hsum_i32x4_vsx(dot16_s8_acc_vsx(q1, ppc_load(q8 + l0), zero)) * sc[g + 0];
+            acc += hsum_i32x4_vsx(dot16_s8_acc_vsx(q2, ppc_load(q8 + 32 + l0), zero)) * sc[g + 2];
+            acc += hsum_i32x4_vsx(dot16_s8_acc_vsx(q3, ppc_load(q8 + 64 + l0), zero)) * sc[g + 4];
+            acc += hsum_i32x4_vsx(dot16_s8_acc_vsx(q4, ppc_load(q8 + 96 + l0), zero)) * sc[g + 6];
         }
     }
     return acc;
@@ -390,7 +388,7 @@ static void gemm_q5_K_vsx(
     gemv_fp32_transB_vsx(a_data, w_fp32.data(), o_data, M, K, N);
 }
 
-#endif // USE_VSX
+#endif // USE_ALTIVEC
 
 }  // namespace cpu
 }  // namespace forge

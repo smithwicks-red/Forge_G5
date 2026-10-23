@@ -17,8 +17,8 @@
 #ifdef USE_NEON
 #    include <arm_neon.h>
 #endif
-#ifdef USE_VSX
-#    include <altivec.h>
+#if defined(USE_VSX) || defined(USE_ALTIVEC)
+#    include "cpu/arch/ppc64/ppc_simd.h"
 #endif
 
 namespace forge {
@@ -200,10 +200,11 @@ static void fp32_to_fp16_batch_simd(const float* src, uint16_t* dst, int n) {
 }
 #endif  // USE_NEON
 
-#ifdef USE_VSX
-// VSX software fp16 batch conversion: processes 8 elements at a time using
-// 128-bit vector integer bit manipulation. POWER8+ has no hardware F16C;
-// subnormal fp16 inputs are treated as zero (acceptable for NN KV cache).
+#ifdef USE_ALTIVEC
+// AltiVec/VSX software fp16 batch conversion: processes 8 elements at a time
+// using 128-bit vector integer bit manipulation (AltiVec and POWER8 have no
+// hardware fp16 conversion); subnormal fp16 inputs are treated as zero
+// (acceptable for NN KV cache).
 static __vector unsigned int vsx_half_to_float4(__vector unsigned int h) {
     __vector unsigned int shift16 = vec_splats(16U);
     __vector unsigned int shift10 = vec_splats(10U);
@@ -228,13 +229,13 @@ static __vector unsigned int vsx_half_to_float4(__vector unsigned int h) {
 static void fp16_to_fp32_batch_simd(const uint16_t* src, float* dst, int n) {
     int i = 0;
     for (; i + 8 <= n; i += 8) {
-        __vector unsigned short hv = vec_xl(0, (const unsigned short*)(src + i));
+        __vector unsigned short hv = cpu::ppc_load((const unsigned short*)(src + i));
         __vector unsigned int h_lo = vec_and(
             (__vector unsigned int)vec_unpackl((__vector signed short)hv), vec_splats(0x0000FFFFU));
         __vector unsigned int h_hi = vec_and(
             (__vector unsigned int)vec_unpackh((__vector signed short)hv), vec_splats(0x0000FFFFU));
-        vec_xst((__vector float)vsx_half_to_float4(h_hi), 0, dst + i);
-        vec_xst((__vector float)vsx_half_to_float4(h_lo), 0, dst + i + 4);
+        cpu::ppc_store((__vector float)vsx_half_to_float4(h_hi), dst + i);
+        cpu::ppc_store((__vector float)vsx_half_to_float4(h_lo), dst + i + 4);
     }
     for (; i < n; ++i) {
         dst[i] = fp16_to_fp32(src[i]);
@@ -254,8 +255,9 @@ static __vector unsigned int vsx_float4_to_half(__vector float fv) {
     __vector unsigned int exp = vec_sr(vec_and(bits, vec_splats(0x7F800000U)), shift23);
     __vector unsigned int mant = vec_and(bits, vec_splats(0x007FE000U));
 
-    __vector unsigned int is_ge_113 = (__vector unsigned int)vec_cmpge(exp, vec_splats(113U));
-    __vector unsigned int is_ge_143 = (__vector unsigned int)vec_cmpge(exp, vec_splats(143U));
+    // exp >= 113 / >= 143, as vcmpgtuw (integer vec_cmpge needs VSX)
+    __vector unsigned int is_ge_113 = (__vector unsigned int)vec_cmpgt(exp, vec_splats(112U));
+    __vector unsigned int is_ge_143 = (__vector unsigned int)vec_cmpgt(exp, vec_splats(142U));
     __vector unsigned int is_ff = (__vector unsigned int)vec_cmpeq(exp, vec_splats(0xFFU));
 
     __vector unsigned int norm_exp = vec_sub(exp, vec_splats(112U));
@@ -277,19 +279,19 @@ static void fp32_to_fp16_batch_simd(const float* src, uint16_t* dst, int n) {
     // 8 floats per iteration so the packed result fills exactly one 16-byte
     // store (packing 4 lanes and storing 16 bytes wrote 8 bytes past dst[n]).
     for (; i + 8 <= n; i += 8) {
-        __vector unsigned int lo = vsx_float4_to_half(vec_xl(0, src + i));
-        __vector unsigned int hi = vsx_float4_to_half(vec_xl(0, src + i + 4));
-        vec_xst(vec_pack(lo, hi), 0, (unsigned short*)(dst + i));
+        __vector unsigned int lo = vsx_float4_to_half(cpu::ppc_load(src + i));
+        __vector unsigned int hi = vsx_float4_to_half(cpu::ppc_load(src + i + 4));
+        cpu::ppc_store(vec_pack(lo, hi), (unsigned short*)(dst + i));
     }
     for (; i < n; ++i) {
         dst[i] = fp32_to_fp16(src[i]);
     }
 }
-#endif  // USE_VSX
+#endif  // USE_ALTIVEC
 
 static void quantize_f16_cpu(const float* data, uint8_t* q_data, int n) {
     auto* qs = reinterpret_cast<uint16_t*>(q_data);
-#if defined(USE_AVX2) || defined(USE_NEON) || defined(USE_VSX)
+#if defined(USE_AVX2) || defined(USE_NEON) || defined(USE_ALTIVEC)
     fp32_to_fp16_batch_simd(data, qs, n);
 #else
     for (int i = 0; i < n; ++i) {
@@ -300,7 +302,7 @@ static void quantize_f16_cpu(const float* data, uint8_t* q_data, int n) {
 
 static void dequantize_f16_cpu(const uint8_t* q_data, float* out, int n) {
     auto* qs = reinterpret_cast<const uint16_t*>(q_data);
-#if defined(USE_AVX2) || defined(USE_NEON) || defined(USE_VSX)
+#if defined(USE_AVX2) || defined(USE_NEON) || defined(USE_ALTIVEC)
     fp16_to_fp32_batch_simd(qs, out, n);
 #else
     for (int i = 0; i < n; ++i) {

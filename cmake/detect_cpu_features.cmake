@@ -1,8 +1,8 @@
 # detect_cpu_features.cmake — Two-level CPU feature detection for Forge.
 #
 # Level 1: Architecture
-#   FORGE_ARCH_X86   / FORGE_ARCH_ARM64   / FORGE_ARCH_PPC64   / FORGE_ARCH_GENERIC
-#   Override with -DFORGE_ARCH=X86|ARM64|PPC64|GENERIC
+#   FORGE_ARCH_X86   / FORGE_ARCH_ARM64   / FORGE_ARCH_PPC   / FORGE_ARCH_GENERIC
+#   Override with -DFORGE_ARCH=X86|ARM64|PPC|GENERIC (PPC64 is accepted as PPC)
 #
 # Level 2: SIMD features (native builds only; cross-compile uses FORGE_CPU_FEATURES)
 #   FORGE_CPU_HAS_AVX2           — AVX2 + FMA + F16C
@@ -10,15 +10,17 @@
 #   FORGE_CPU_HAS_NEON           — ARM NEON (always true on arm64)
 #   FORGE_CPU_HAS_DOTPROD        — ARMv8.2-a dotprod
 #   FORGE_CPU_HAS_MATMUL_INT8    — ARMv8.2-a i8mm
-#   FORGE_CPU_HAS_VSX            — PowerPC VSX (POWER7+, always on ppc64/ppc64le)
+#   FORGE_CPU_HAS_ALTIVEC        — PowerPC AltiVec/VMX (G4, G5, POWER6+)
+#   FORGE_CPU_HAS_VSX            — PowerPC VSX (POWER7+; implies ALTIVEC)
 #
 # Output variables:
-#   FORGE_ARCH                — X86 | ARM64 | PPC64 | GENERIC
+#   FORGE_ARCH                — X86 | ARM64 | PPC | GENERIC
 #   FORGE_CPU_HAS_AVX2        — TRUE | FALSE
 #   FORGE_CPU_HAS_AVX512_VNNI — TRUE | FALSE
 #   FORGE_CPU_HAS_NEON        — TRUE | FALSE
 #   FORGE_CPU_HAS_DOTPROD     — TRUE | FALSE
 #   FORGE_CPU_HAS_MATMUL_INT8 — TRUE | FALSE
+#   FORGE_CPU_HAS_ALTIVEC     — TRUE | FALSE
 #   FORGE_CPU_HAS_VSX         — TRUE | FALSE
 
 include(CheckCXXCompilerFlag)
@@ -34,11 +36,13 @@ endif()
 # ---- Level 1: Architecture detection ----
 if(DEFINED FORGE_ARCH)
   string(TOUPPER "${FORGE_ARCH}" FORGE_ARCH)
-  if(NOT FORGE_ARCH MATCHES "^(X86|ARM64|PPC64|GENERIC)$")
+  if(FORGE_ARCH STREQUAL "PPC64")
+    set(FORGE_ARCH "PPC")
+  endif()
+  if(NOT FORGE_ARCH MATCHES "^(X86|ARM64|PPC|GENERIC)$")
     message(
       FATAL_ERROR
-        "FORGE_ARCH must be X86, ARM64, PPC64, or GENERIC (got '${FORGE_ARCH}')"
-    )
+        "FORGE_ARCH must be X86, ARM64, PPC, or GENERIC (got '${FORGE_ARCH}')")
   endif()
   message(STATUS "CPU arch: ${FORGE_ARCH} (user override)")
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|i[3-6]86)")
@@ -53,11 +57,12 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64|armv[78])")
     STATUS
       "CPU arch: ARM64 (detected from CMAKE_SYSTEM_PROCESSOR=${CMAKE_SYSTEM_PROCESSOR})"
   )
-elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ppc64|ppc64le|powerpc64|powerpc64le)")
-  set(FORGE_ARCH "PPC64")
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ppc|powerpc|Power Macintosh)")
+  # 32- and 64-bit, either byte order (Darwin reports "Power Macintosh").
+  set(FORGE_ARCH "PPC")
   message(
     STATUS
-      "CPU arch: PPC64 (detected from CMAKE_SYSTEM_PROCESSOR=${CMAKE_SYSTEM_PROCESSOR})"
+      "CPU arch: PPC (detected from CMAKE_SYSTEM_PROCESSOR=${CMAKE_SYSTEM_PROCESSOR})"
   )
 else()
   set(FORGE_ARCH "GENERIC")
@@ -73,6 +78,7 @@ set(FORGE_CPU_HAS_AVX512_VNNI FALSE)
 set(FORGE_CPU_HAS_NEON FALSE)
 set(FORGE_CPU_HAS_DOTPROD FALSE)
 set(FORGE_CPU_HAS_MATMUL_INT8 FALSE)
+set(FORGE_CPU_HAS_ALTIVEC FALSE)
 set(FORGE_CPU_HAS_VSX FALSE)
 
 if(FORGE_ARCH STREQUAL "X86")
@@ -354,41 +360,52 @@ elseif(FORGE_ARCH STREQUAL "ARM64")
     endif()
   endif()
 
-elseif(FORGE_ARCH STREQUAL "PPC64")
-  # VSX is available on POWER7+ (POWER8 is the baseline for ppc64le). VSX
-  # provides 128-bit SIMD vector float/int operations via <altivec.h>.
-  set(FORGE_CPU_HAS_VSX TRUE)
-
+elseif(FORGE_ARCH STREQUAL "PPC")
+  # The arch/ppc64 kernels are written for AltiVec (VMX: G4, G5, POWER6+);
+  # VSX (POWER7+) is a superset that only speeds up their unaligned loads,
+  # stores and division, so VSX implies ALTIVEC.
   if(DEFINED FORGE_CPU_FEATURES)
-    message(
-      STATUS "CPU features: ${FORGE_CPU_FEATURES} (cross-compile override)")
-  elseif(CMAKE_CROSSCOMPILING)
-    message(STATUS "Cross-compiling for PPC64 — VSX enabled by default.")
+    message(STATUS "CPU features: ${FORGE_CPU_FEATURES} (override)")
+    if("VSX" IN_LIST FORGE_CPU_FEATURES)
+      set(FORGE_CPU_HAS_VSX TRUE)
+      set(FORGE_CPU_HAS_ALTIVEC TRUE)
+    elseif("ALTIVEC" IN_LIST FORGE_CPU_FEATURES)
+      set(FORGE_CPU_HAS_ALTIVEC TRUE)
+    endif()
   else()
-    # Native PPC64: probe via compile-time predefined macros.
-    set(_probe_dir "${CMAKE_BINARY_DIR}/CMakeFiles/forge_cpu_probe")
-
-    # VSX: check __VSX__ (should be defined on POWER7+)
-    file(MAKE_DIRECTORY "${_probe_dir}")
-    file(WRITE "${_probe_dir}/probe_vsx.cpp"
-         "#if !defined(__VSX__)\n" "#error \"VSX not available\"\n" "#endif\n"
-         "int probe_vsx(){ return 0; }\n")
-    execute_process(
-      COMMAND "${CMAKE_CXX_COMPILER}" ${CMAKE_CXX_COMPILER_ARG1}
-              ${CMAKE_CXX_FLAGS} ${_forge_syntax_only} "${_probe_dir}/probe_vsx.cpp"
-      RESULT_VARIABLE _vsx_result
-      ERROR_VARIABLE _vsx_err)
-    if(_vsx_result EQUAL 0)
-      message(STATUS "  VSX: YES")
+    # Probe the compiler's predefined macros with the CPU flags the build will
+    # use. Without an explicit CPU (portable build, cross-compile without
+    # FORGE_TUNE_MARCH) this follows the compiler default: ppc64le defaults to
+    # POWER8 (VSX), 32-bit PowerPC to a CPU without AltiVec, so G3-safe.
+    set(_forge_ppc_flags "${FORGE_TUNE_MARCH}")
+    if(NOT _forge_ppc_flags
+       AND FORGE_NATIVE_BUILD
+       AND NOT CMAKE_CROSSCOMPILING)
+      set(_forge_ppc_flags "-mcpu=native")
+    endif()
+    set(CMAKE_REQUIRED_FLAGS "${_forge_ppc_flags}")
+    check_cxx_source_compiles(
+      "#if !defined(__VSX__)\n#error no VSX\n#endif\nint main() { return 0; }\n"
+      FORGE_PPC_HAS_VSX_MACRO)
+    check_cxx_source_compiles(
+      "#if !defined(__ALTIVEC__)\n#error no AltiVec\n#endif\nint main() { return 0; }\n"
+      FORGE_PPC_HAS_ALTIVEC_MACRO)
+    unset(CMAKE_REQUIRED_FLAGS)
+    if(FORGE_PPC_HAS_VSX_MACRO)
+      set(FORGE_CPU_HAS_VSX TRUE)
+      set(FORGE_CPU_HAS_ALTIVEC TRUE)
+    elseif(FORGE_PPC_HAS_ALTIVEC_MACRO)
+      set(FORGE_CPU_HAS_ALTIVEC TRUE)
     else()
       message(
-        WARNING
-          "  VSX: NO — unexpected on PPC64. Override with FORGE_CPU_FEATURES.")
-      set(FORGE_CPU_HAS_VSX FALSE)
+        STATUS
+          "  AltiVec: not enabled by the target CPU flags ('${_forge_ppc_flags}'); "
+          "using scalar kernels. Set FORGE_TUNE_MARCH (e.g. -mcpu=7450 or "
+          "-mcpu=970) or -DFORGE_CPU_FEATURES=ALTIVEC for a G4/G5 build.")
     endif()
-    unset(_vsx_result)
-    unset(_vsx_err)
+    unset(_forge_ppc_flags)
   endif()
+  message(STATUS "  AltiVec: ${FORGE_CPU_HAS_ALTIVEC}, VSX: ${FORGE_CPU_HAS_VSX}")
 
 else()
   message(STATUS "CPU features: GENERIC (no SIMD)")

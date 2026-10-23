@@ -3,37 +3,35 @@
 // Provides vectorised add / mul / silu_mul / gelu_mul for float32 vectors.
 // VSX uses C operator overloading (+, -, *, &, |, ^) directly on vector types.
 
-#ifdef USE_VSX
-#include <altivec.h>
-#endif
+#include "ppc_simd.h"
 #include <cmath>
 
 namespace forge {
 namespace cpu {
 
-#ifdef USE_VSX
+#ifdef USE_ALTIVEC
 
 // ---- add_f32_vec ----
 static inline void add_f32_vec(const float* a, const float* b, float* out, int n) {
     int i = 0;
     for (; i + 15 < n; i += 16) {
-        __vector float a0 = vec_xl(0, (const float*)(a + i));
-        __vector float a1 = vec_xl(0, (const float*)(a + i + 4));
-        __vector float a2 = vec_xl(0, (const float*)(a + i + 8));
-        __vector float a3 = vec_xl(0, (const float*)(a + i + 12));
-        __vector float b0 = vec_xl(0, (const float*)(b + i));
-        __vector float b1 = vec_xl(0, (const float*)(b + i + 4));
-        __vector float b2 = vec_xl(0, (const float*)(b + i + 8));
-        __vector float b3 = vec_xl(0, (const float*)(b + i + 12));
-        vec_xst(a0 + b0, 0, (float*)(out + i));
-        vec_xst(a1 + b1, 0, (float*)(out + i + 4));
-        vec_xst(a2 + b2, 0, (float*)(out + i + 8));
-        vec_xst(a3 + b3, 0, (float*)(out + i + 12));
+        __vector float a0 = ppc_load((const float*)(a + i));
+        __vector float a1 = ppc_load((const float*)(a + i + 4));
+        __vector float a2 = ppc_load((const float*)(a + i + 8));
+        __vector float a3 = ppc_load((const float*)(a + i + 12));
+        __vector float b0 = ppc_load((const float*)(b + i));
+        __vector float b1 = ppc_load((const float*)(b + i + 4));
+        __vector float b2 = ppc_load((const float*)(b + i + 8));
+        __vector float b3 = ppc_load((const float*)(b + i + 12));
+        ppc_store(a0 + b0, (float*)(out + i));
+        ppc_store(a1 + b1, (float*)(out + i + 4));
+        ppc_store(a2 + b2, (float*)(out + i + 8));
+        ppc_store(a3 + b3, (float*)(out + i + 12));
     }
     for (; i + 3 < n; i += 4) {
-        __vector float a0 = vec_xl(0, (const float*)(a + i));
-        __vector float b0 = vec_xl(0, (const float*)(b + i));
-        vec_xst(a0 + b0, 0, (float*)(out + i));
+        __vector float a0 = ppc_load((const float*)(a + i));
+        __vector float b0 = ppc_load((const float*)(b + i));
+        ppc_store(a0 + b0, (float*)(out + i));
     }
     for (; i < n; ++i) {
         out[i] = a[i] + b[i];
@@ -44,23 +42,23 @@ static inline void add_f32_vec(const float* a, const float* b, float* out, int n
 static inline void mul_f32_vec(const float* a, const float* b, float* out, int n) {
     int i = 0;
     for (; i + 15 < n; i += 16) {
-        __vector float a0 = vec_xl(0, (const float*)(a + i));
-        __vector float a1 = vec_xl(0, (const float*)(a + i + 4));
-        __vector float a2 = vec_xl(0, (const float*)(a + i + 8));
-        __vector float a3 = vec_xl(0, (const float*)(a + i + 12));
-        __vector float b0 = vec_xl(0, (const float*)(b + i));
-        __vector float b1 = vec_xl(0, (const float*)(b + i + 4));
-        __vector float b2 = vec_xl(0, (const float*)(b + i + 8));
-        __vector float b3 = vec_xl(0, (const float*)(b + i + 12));
-        vec_xst(a0 * b0, 0, (float*)(out + i));
-        vec_xst(a1 * b1, 0, (float*)(out + i + 4));
-        vec_xst(a2 * b2, 0, (float*)(out + i + 8));
-        vec_xst(a3 * b3, 0, (float*)(out + i + 12));
+        __vector float a0 = ppc_load((const float*)(a + i));
+        __vector float a1 = ppc_load((const float*)(a + i + 4));
+        __vector float a2 = ppc_load((const float*)(a + i + 8));
+        __vector float a3 = ppc_load((const float*)(a + i + 12));
+        __vector float b0 = ppc_load((const float*)(b + i));
+        __vector float b1 = ppc_load((const float*)(b + i + 4));
+        __vector float b2 = ppc_load((const float*)(b + i + 8));
+        __vector float b3 = ppc_load((const float*)(b + i + 12));
+        ppc_store(a0 * b0, (float*)(out + i));
+        ppc_store(a1 * b1, (float*)(out + i + 4));
+        ppc_store(a2 * b2, (float*)(out + i + 8));
+        ppc_store(a3 * b3, (float*)(out + i + 12));
     }
     for (; i + 3 < n; i += 4) {
-        __vector float a0 = vec_xl(0, (const float*)(a + i));
-        __vector float b0 = vec_xl(0, (const float*)(b + i));
-        vec_xst(a0 * b0, 0, (float*)(out + i));
+        __vector float a0 = ppc_load((const float*)(a + i));
+        __vector float b0 = ppc_load((const float*)(b + i));
+        ppc_store(a0 * b0, (float*)(out + i));
     }
     for (; i < n; ++i) {
         out[i] = a[i] * b[i];
@@ -115,15 +113,15 @@ static inline void silu_mul_f32_vec(const float* gate, const float* up, float* o
     __vector float one = vec_splats(1.0f);
     int i = 0;
     for (; i + 3 < n; i += 4) {
-        __vector float x = vec_xl(0, (const float*)(gate + i));
-        __vector float u = vec_xl(0, (const float*)(up + i));
+        __vector float x = ppc_load((const float*)(gate + i));
+        __vector float u = ppc_load((const float*)(up + i));
 
         // sigmoid(x) = 1 / (1 + exp(-x))
         __vector float exp_neg = cephes_exp_f32_vsx(-x);
-        __vector float sigmoid = one / (one + exp_neg);
+        __vector float sigmoid = ppc_div(one, one + exp_neg);
 
         __vector float silu_v = x * sigmoid;
-        vec_xst(silu_v * u, 0, (float*)(out + i));
+        ppc_store(silu_v * u, (float*)(out + i));
     }
     for (; i < n; ++i) {
         float v = gate[i];
@@ -147,8 +145,8 @@ static inline void gelu_mul_f32_vec(const float* gate, const float* up, float* o
 
     int i = 0;
     for (; i + 3 < n; i += 4) {
-        __vector float x = vec_xl(0, (const float*)(gate + i));
-        __vector float u = vec_xl(0, (const float*)(up + i));
+        __vector float x = ppc_load((const float*)(gate + i));
+        __vector float u = ppc_load((const float*)(up + i));
 
         // z = sqrt(2/pi) * (x + 0.044715*x^3)
         __vector float x2 = x * x;
@@ -159,12 +157,12 @@ static inline void gelu_mul_f32_vec(const float* gate, const float* up, float* o
         // tanh(z) = (exp(2z) - 1) / (exp(2z) + 1)
         __vector float two_z = z + z;
         __vector float e2z = cephes_exp_f32_vsx(two_z);
-        __vector float tanh_z = (e2z - one) / (e2z + one);
+        __vector float tanh_z = ppc_div(e2z - one, e2z + one);
 
         // gelu = 0.5 * x * (1 + tanh(z))
         __vector float gelu_val = v_half * (x * (tanh_z + one));
 
-        vec_xst(gelu_val * u, 0, (float*)(out + i));
+        ppc_store(gelu_val * u, (float*)(out + i));
     }
     for (; i < n; ++i) {
         float x = gate[i];
@@ -173,7 +171,7 @@ static inline void gelu_mul_f32_vec(const float* gate, const float* up, float* o
     }
 }
 
-#endif // USE_VSX
+#endif // USE_ALTIVEC
 
 }  // namespace cpu
 }  // namespace forge

@@ -6,9 +6,7 @@
 // VSX has NO dotprod instruction, so we always use the vec_mule/vec_mulo
 // + vec_sum4s fallback path for nibble×q8 dot products.
 
-#ifdef USE_VSX
-#include <altivec.h>
-#endif
+#include "ppc_simd.h"
 #include <cstdint>
 #include <cstring>
 #include <cmath>
@@ -22,7 +20,7 @@
 namespace forge {
 namespace cpu {
 
-#ifdef USE_VSX
+#ifdef USE_ALTIVEC
 
 // ---- FP32 GEMV: out[n] = sum_k(a[k] * w[n][k]) ----
 // NR=4 row-level unrolling. Each iteration processes 4 output rows,
@@ -44,11 +42,11 @@ static inline void gemv_fp32_transB_vsx(const float* a, const float* b,
 
             int k = 0;
             for (; k + 3 < K; k += 4) {
-                __vector float av = vec_xl(0, a_row + k);
-                acc0 = vec_madd(av, vec_xl(0, b + (size_t)n * K + k), acc0);
-                acc1 = vec_madd(av, vec_xl(0, b + (size_t)(n+1) * K + k), acc1);
-                acc2 = vec_madd(av, vec_xl(0, b + (size_t)(n+2) * K + k), acc2);
-                acc3 = vec_madd(av, vec_xl(0, b + (size_t)(n+3) * K + k), acc3);
+                __vector float av = ppc_load(a_row + k);
+                acc0 = vec_madd(av, ppc_load(b + (size_t)n * K + k), acc0);
+                acc1 = vec_madd(av, ppc_load(b + (size_t)(n+1) * K + k), acc1);
+                acc2 = vec_madd(av, ppc_load(b + (size_t)(n+2) * K + k), acc2);
+                acc3 = vec_madd(av, ppc_load(b + (size_t)(n+3) * K + k), acc3);
             }
             // Scalar tail
             float sum0 = hsum_f32x4(acc0);
@@ -73,13 +71,13 @@ static inline void gemv_fp32_transB_vsx(const float* a, const float* b,
             __vector float acc1 = vec_splats(0.0f);
             int k = 0;
             for (; k + 7 < K; k += 8) {
-                __vector float a0 = vec_xl(0, a_row + k);
-                __vector float a1 = vec_xl(0, a_row + k + 4);
-                acc0 = vec_madd(a0, vec_xl(0, b + (size_t)n * K + k), acc0);
-                acc1 = vec_madd(a1, vec_xl(0, b + (size_t)n * K + k + 4), acc1);
+                __vector float a0 = ppc_load(a_row + k);
+                __vector float a1 = ppc_load(a_row + k + 4);
+                acc0 = vec_madd(a0, ppc_load(b + (size_t)n * K + k), acc0);
+                acc1 = vec_madd(a1, ppc_load(b + (size_t)n * K + k + 4), acc1);
             }
             for (; k + 3 < K; k += 4) {
-                acc0 = vec_madd(vec_xl(0, a_row + k), vec_xl(0, b + (size_t)n * K + k), acc0);
+                acc0 = vec_madd(ppc_load(a_row + k), ppc_load(b + (size_t)n * K + k), acc0);
             }
             float sum = hsum_f32x4(acc0 + acc1);
             for (; k < K; ++k) sum += a_row[k] * b[(size_t)n * K + k];
@@ -138,8 +136,8 @@ static inline void gemv_q4_0_transB_vsx(const float* a, const uint8_t* w,
 
         for (int bi = 0; bi < nb; ++bi) {
             float scale_a = q8_act[bi].d;
-            __vector signed char q8_lo = (__vector signed char)vec_xl(0, q8_act[bi].qs);
-            __vector signed char q8_hi = (__vector signed char)vec_xl(0, q8_act[bi].qs + 16);
+            __vector signed char q8_lo = (__vector signed char)ppc_load(q8_act[bi].qs);
+            __vector signed char q8_hi = (__vector signed char)ppc_load(q8_act[bi].qs + 16);
 
             // Process 4 weight rows for this block
             float row_sum[4] = {0, 0, 0, 0};
@@ -152,7 +150,7 @@ static inline void gemv_q4_0_transB_vsx(const float* a, const uint8_t* w,
 
                 // Expand nibbles (ggml layout): low nibbles are
                 // q_lo=[e0..e15], high nibbles q_hi=[e16..e31].
-                __vector unsigned char q4_bytes = vec_xl(0, (const uint8_t*)(blk + 2));
+                __vector unsigned char q4_bytes = ppc_load((const uint8_t*)(blk + 2));
                 __vector unsigned char q_lo = q4_bytes & vec_splats((unsigned char)0x0F);
                 __vector unsigned char q_hi = vec_sr(q4_bytes, vec_splats((unsigned char)4));
 
@@ -183,9 +181,9 @@ static inline void gemv_q4_0_transB_vsx(const float* a, const uint8_t* w,
 
                 row_sum[r] += scale * (float)dot_i32;
             }
-            acc = acc + vec_xl(0, row_sum);
+            acc = acc + ppc_load(row_sum);
         }
-        vec_xst(acc, 0, o_row + n);
+        ppc_store(acc, o_row + n);
     }
     // Remaining rows
     for (; n < N; ++n) {
@@ -197,12 +195,12 @@ static inline void gemv_q4_0_transB_vsx(const float* a, const uint8_t* w,
             float scale_w = gemv_fp16_to_fp32(ws);
             float scale = scale_w * q8_act[bi].d;
 
-            __vector unsigned char q4_bytes = vec_xl(0, (const uint8_t*)(w_row + (size_t)bi * BLOCK_BYTES + 2));
+            __vector unsigned char q4_bytes = ppc_load((const uint8_t*)(w_row + (size_t)bi * BLOCK_BYTES + 2));
             __vector unsigned char q_lo = q4_bytes & vec_splats((unsigned char)0x0F);
             __vector unsigned char q_hi = vec_sr(q4_bytes, vec_splats((unsigned char)4));
 
-            __vector signed char q8_lo = (__vector signed char)vec_xl(0, q8_act[bi].qs);
-            __vector signed char q8_hi = (__vector signed char)vec_xl(0, q8_act[bi].qs + 16);
+            __vector signed char q8_lo = (__vector signed char)ppc_load(q8_act[bi].qs);
+            __vector signed char q8_hi = (__vector signed char)ppc_load(q8_act[bi].qs + 16);
 
             __vector signed char q_lo_s = (__vector signed char)q_lo;
             __vector signed char q_hi_s = (__vector signed char)q_hi;
@@ -258,10 +256,10 @@ static inline void gemv_q8_0_transB_vsx(const float* a, const uint8_t* w,
             float scale_w = gemv_fp16_to_fp32(ws);
             float scale = scale_w * q8_act[bi].d;
 
-            __vector signed char w_lo = (__vector signed char)vec_xl(0, w_row + (size_t)bi * BLOCK_BYTES + 2);
-            __vector signed char w_hi = (__vector signed char)vec_xl(0, w_row + (size_t)bi * BLOCK_BYTES + 18);
-            __vector signed char a_lo = (__vector signed char)vec_xl(0, q8_act[bi].qs);
-            __vector signed char a_hi = (__vector signed char)vec_xl(0, q8_act[bi].qs + 16);
+            __vector signed char w_lo = (__vector signed char)ppc_load(w_row + (size_t)bi * BLOCK_BYTES + 2);
+            __vector signed char w_hi = (__vector signed char)ppc_load(w_row + (size_t)bi * BLOCK_BYTES + 18);
+            __vector signed char a_lo = (__vector signed char)ppc_load(q8_act[bi].qs);
+            __vector signed char a_hi = (__vector signed char)ppc_load(q8_act[bi].qs + 16);
 
             // Signed×signed dot via vec_mule/mulo
             __vector signed short pe0 = vec_mule(w_lo, a_lo);
@@ -308,11 +306,11 @@ static inline void gemv_q4_1_transB_vsx(const float* a, const uint8_t* w,
                 float min = gemv_fp16_to_fp32(m_bits) * q8_act[bi].d;
 
                 // ggml layout: low nibbles = e0..e15, high nibbles = e16..e31
-                __vector unsigned char packed = vec_xl(0, blk + 4);
+                __vector unsigned char packed = ppc_load(blk + 4);
                 __vector signed char q_lo = (__vector signed char)(packed & vec_splats((unsigned char)0x0F));
                 __vector signed char q_hi = (__vector signed char)vec_sr(packed, vec_splats((unsigned char)4));
-                __vector signed char a_lo = (__vector signed char)vec_xl(0, q8_act[bi].qs);
-                __vector signed char a_hi = (__vector signed char)vec_xl(0, q8_act[bi].qs + 16);
+                __vector signed char a_lo = (__vector signed char)ppc_load(q8_act[bi].qs);
+                __vector signed char a_hi = (__vector signed char)ppc_load(q8_act[bi].qs + 16);
 
                 __vector signed int zero = vec_splats((int)0);
                 __vector signed int dot_vec = vec_sum4s(vec_mule(q_lo, a_lo), zero) +
@@ -364,10 +362,10 @@ static inline void gemv_q5_0_transB_vsx(const float* a, const uint8_t* w,
                     const int bit5 = (qh[j >> 3] >> (j & 7)) & 1;
                     vals[j] = (signed char)(nib | (bit5 << 4));
                 }
-                __vector signed char w_lo = vec_xl(0, vals);
-                __vector signed char w_hi = vec_xl(0, vals + 16);
-                __vector signed char a_lo = (__vector signed char)vec_xl(0, q8_act[bi].qs);
-                __vector signed char a_hi = (__vector signed char)vec_xl(0, q8_act[bi].qs + 16);
+                __vector signed char w_lo = ppc_load(vals);
+                __vector signed char w_hi = ppc_load(vals + 16);
+                __vector signed char a_lo = (__vector signed char)ppc_load(q8_act[bi].qs);
+                __vector signed char a_hi = (__vector signed char)ppc_load(q8_act[bi].qs + 16);
 
                 __vector signed int zero = vec_splats((int)0);
                 __vector signed int dot_vec = vec_sum4s(vec_mule(w_lo, a_lo), zero) +
@@ -421,10 +419,10 @@ static inline void gemv_q5_1_transB_vsx(const float* a, const uint8_t* w,
                     const int bit5 = (qh[j >> 3] >> (j & 7)) & 1;
                     vals[j] = (signed char)(nib | (bit5 << 4));
                 }
-                __vector signed char w_lo = vec_xl(0, vals);
-                __vector signed char w_hi = vec_xl(0, vals + 16);
-                __vector signed char a_lo = (__vector signed char)vec_xl(0, q8_act[bi].qs);
-                __vector signed char a_hi = (__vector signed char)vec_xl(0, q8_act[bi].qs + 16);
+                __vector signed char w_lo = ppc_load(vals);
+                __vector signed char w_hi = ppc_load(vals + 16);
+                __vector signed char a_lo = (__vector signed char)ppc_load(q8_act[bi].qs);
+                __vector signed char a_hi = (__vector signed char)ppc_load(q8_act[bi].qs + 16);
 
                 __vector signed int zero = vec_splats((int)0);
                 __vector signed int dot_vec = vec_sum4s(vec_mule(w_lo, a_lo), zero) +
@@ -443,7 +441,7 @@ static inline void gemv_q5_1_transB_vsx(const float* a, const uint8_t* w,
     }
 }
 
-#endif // USE_VSX
+#endif // USE_ALTIVEC
 
 }  // namespace cpu
 }  // namespace forge

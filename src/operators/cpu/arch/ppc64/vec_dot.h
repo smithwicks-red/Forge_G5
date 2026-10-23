@@ -9,9 +9,7 @@
 // This header is self-contained and does NOT include vec.h or
 // elementwise_kernels.h.
 
-#ifdef USE_VSX
-#include <altivec.h>
-#endif
+#include "ppc_simd.h"
 #include <cstdint>
 #include <cstring>
 #include <cmath>
@@ -25,7 +23,7 @@ struct block_q8_0_act {
     int8_t  qs[32];  // quantized values
 };
 
-#ifdef USE_VSX
+#ifdef USE_ALTIVEC
 
 // ---- Internal helpers (namespace vsx_dot) ----
 
@@ -53,7 +51,7 @@ static inline float fp16_to_fp32(uint16_t bits) {
 static inline void nibbles_to_bytes_32(const uint8_t* src,
                                        __vector unsigned char& lo,
                                        __vector unsigned char& hi) {
-    __vector unsigned char tmp = vec_xl(0, src);
+    __vector unsigned char tmp = ppc_load(src);
     __vector unsigned char mask = vec_splats((unsigned char)0x0F);
     lo = tmp & mask;
     hi = vec_sr(tmp, vec_splats((unsigned char)4));
@@ -158,8 +156,8 @@ static inline float vec_dot_q4_0_q8_0_vsx(const uint8_t* w_row,
         vsx_dot::nibbles_to_bytes_32(w_row + i * BLOCK_BYTES + 2, q0, q1);
 
         // Load activation quants as signed int8
-        __vector signed char q8_lo = (__vector signed char)vec_xl(0, act[i].qs);
-        __vector signed char q8_hi = (__vector signed char)vec_xl(0, act[i].qs + 16);
+        __vector signed char q8_lo = (__vector signed char)ppc_load(act[i].qs);
+        __vector signed char q8_hi = (__vector signed char)ppc_load(act[i].qs + 16);
 
         // Dot product of 2×16 elements
         int dot_i32 = vsx_dot::dot_16_nibble_q8(q0, q8_lo);
@@ -190,13 +188,11 @@ static inline float vec_dot_q8_0_q8_0_vsx(const uint8_t* w_row,
         float scale = vsx_dot::fp16_to_fp32(scale_bits) * act[i].d;
 
         // Load weight quants as signed int8
-        __vector signed char w_lo = (__vector signed char)vec_xl(0,
-            w_row + i * BLOCK_BYTES + 2);
-        __vector signed char w_hi = (__vector signed char)vec_xl(0,
-            w_row + i * BLOCK_BYTES + 18);
+        __vector signed char w_lo = (__vector signed char)ppc_load(w_row + i * BLOCK_BYTES + 2);
+        __vector signed char w_hi = (__vector signed char)ppc_load(w_row + i * BLOCK_BYTES + 18);
         // Load activation quants
-        __vector signed char a_lo = (__vector signed char)vec_xl(0, act[i].qs);
-        __vector signed char a_hi = (__vector signed char)vec_xl(0, act[i].qs + 16);
+        __vector signed char a_lo = (__vector signed char)ppc_load(act[i].qs);
+        __vector signed char a_hi = (__vector signed char)ppc_load(act[i].qs + 16);
 
         int dot = vsx_dot::dot_16_signed_signed(w_lo, a_lo);
         dot += vsx_dot::dot_16_signed_signed(w_hi, a_hi);
@@ -229,8 +225,8 @@ static inline float vec_dot_q4_1_q8_0_vsx(const uint8_t* w_row,
         __vector unsigned char q0, q1;
         vsx_dot::nibbles_to_bytes_32(w_row + i * BLOCK_BYTES + 4, q0, q1);
 
-        __vector signed char q8_lo = (__vector signed char)vec_xl(0, act[i].qs);
-        __vector signed char q8_hi = (__vector signed char)vec_xl(0, act[i].qs + 16);
+        __vector signed char q8_lo = (__vector signed char)ppc_load(act[i].qs);
+        __vector signed char q8_hi = (__vector signed char)ppc_load(act[i].qs + 16);
 
         // Raw dot: nibble values [0..15] — no bias correction
         int dot_i32 = vsx_dot::dot_16_nibble_q8(q0, q8_lo);
@@ -246,7 +242,7 @@ static inline float vec_dot_q4_1_q8_0_vsx(const uint8_t* w_row,
     return acc_d + acc_m;
 }
 
-#endif // USE_VSX
+#endif // USE_ALTIVEC
 
 }  // namespace cpu
 }  // namespace forge

@@ -54,7 +54,7 @@ inline ThreadPoolPolicy arch_policy_defaults() {
     // efficiency cores.
 #elif defined(FORGE_ARCH_ARM64)
     // big.LITTLE has the same asymmetry as x86 hybrids: no hard pinning.
-#elif defined(FORGE_ARCH_PPC64)
+#elif defined(FORGE_ARCH_PPC)
     // SMT-heavy parts expose many cheap hardware threads; a shorter spin would
     // be friendlier once measured.
 #else

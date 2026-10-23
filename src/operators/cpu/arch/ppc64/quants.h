@@ -13,9 +13,7 @@
 // signed dot helper therefore computes the same result as the unsigned×signed
 // maddubs used on NEON.
 
-#ifdef USE_VSX
-#include <altivec.h>
-#endif
+#include "ppc_simd.h"
 #include <cstring>
 #include <cmath>
 #include <vector>
@@ -30,7 +28,7 @@
 namespace forge {
 namespace cpu {
 
-#ifdef USE_VSX
+#ifdef USE_ALTIVEC
 
 // ============================================================================
 // Internal helpers
@@ -80,10 +78,10 @@ static inline float dot_iq4_nl_q8_K_vsx(const uint8_t* iq4nl_row,
                 vals[16 + i]  = forge::ops::kvalues_iq4nl[(qs[i] >> 4) & 0x0F];
             }
 
-            __vector signed char v_lo = vec_xl(0, vals);
-            __vector signed char v_hi = vec_xl(0, vals + 16);
-            __vector signed char q8_lo = (__vector signed char)vec_xl(0, q8d + sb * 32);
-            __vector signed char q8_hi = (__vector signed char)vec_xl(0, q8d + sb * 32 + 16);
+            __vector signed char v_lo = ppc_load(vals);
+            __vector signed char v_hi = ppc_load(vals + 16);
+            __vector signed char q8_lo = (__vector signed char)ppc_load(q8d + sb * 32);
+            __vector signed char q8_hi = (__vector signed char)ppc_load(q8d + sb * 32 + 16);
 
             int sum = vsx_dot::dot_16_signed_signed(v_lo, q8_lo)
                     + vsx_dot::dot_16_signed_signed(v_hi, q8_hi);
@@ -175,13 +173,13 @@ static inline float dot_iq2_xs_q8_K_vsx(const uint8_t* iq2xs_row,
                         (signs_byte & forge::ops::kmask_iq2xs[j]) ? 0xFF : 0x00;
             }
 
-            __vector unsigned char grid_lo = vec_xl(0, grid_vals);
-            __vector unsigned char grid_hi = vec_xl(0, grid_vals + 16);
-            __vector unsigned char sign_lo = vec_xl(0, sign_mask);
-            __vector unsigned char sign_hi = vec_xl(0, sign_mask + 16);
+            __vector unsigned char grid_lo = ppc_load(grid_vals);
+            __vector unsigned char grid_hi = ppc_load(grid_vals + 16);
+            __vector unsigned char sign_lo = ppc_load(sign_mask);
+            __vector unsigned char sign_hi = ppc_load(sign_mask + 16);
 
-            __vector signed char q8_lo = (__vector signed char)vec_xl(0, q8d + ib32 * 32);
-            __vector signed char q8_hi = (__vector signed char)vec_xl(0, q8d + ib32 * 32 + 16);
+            __vector signed char q8_lo = (__vector signed char)ppc_load(q8d + ib32 * 32);
+            __vector signed char q8_hi = (__vector signed char)ppc_load(q8d + ib32 * 32 + 16);
 
             // Apply sign: negate q8 where sign byte = 0xFF (vec_sel selects
             // the second argument when the mask bit is 1).
@@ -285,13 +283,13 @@ static inline float dot_iq3_s_q8_K_vsx(const uint8_t* iq3s_row,
                             (s & forge::ops::kmask_iq2xs[j]) ? 0xFF : 0x00;
                 }
 
-                __vector unsigned char grid_lo = vec_xl(0, grid_vals);
-                __vector unsigned char grid_hi = vec_xl(0, grid_vals + 16);
-                __vector unsigned char sign_lo = vec_xl(0, sign_mask_arr);
-                __vector unsigned char sign_hi = vec_xl(0, sign_mask_arr + 16);
+                __vector unsigned char grid_lo = ppc_load(grid_vals);
+                __vector unsigned char grid_hi = ppc_load(grid_vals + 16);
+                __vector unsigned char sign_lo = ppc_load(sign_mask_arr);
+                __vector unsigned char sign_hi = ppc_load(sign_mask_arr + 16);
 
-                __vector signed char q8_lo = (__vector signed char)vec_xl(0, q8d + ib32 * 32 + half * 32);
-                __vector signed char q8_hi = (__vector signed char)vec_xl(0, q8d + ib32 * 32 + half * 32 + 16);
+                __vector signed char q8_lo = (__vector signed char)ppc_load(q8d + ib32 * 32 + half * 32);
+                __vector signed char q8_hi = (__vector signed char)ppc_load(q8d + ib32 * 32 + half * 32 + 16);
 
                 __vector signed char q8_signed_lo =
                     vec_sel(q8_lo, -q8_lo, sign_lo);
@@ -392,13 +390,13 @@ static inline float dot_iq2_s_q8_K_vsx(const uint8_t* iq2s_row,
                         (s & forge::ops::kmask_iq2xs[j]) ? 0xFF : 0x00;
             }
 
-            __vector unsigned char grid_lo = vec_xl(0, grid_vals);
-            __vector unsigned char grid_hi = vec_xl(0, grid_vals + 16);
-            __vector unsigned char sign_lo = vec_xl(0, sign_mask_arr);
-            __vector unsigned char sign_hi = vec_xl(0, sign_mask_arr + 16);
+            __vector unsigned char grid_lo = ppc_load(grid_vals);
+            __vector unsigned char grid_hi = ppc_load(grid_vals + 16);
+            __vector unsigned char sign_lo = ppc_load(sign_mask_arr);
+            __vector unsigned char sign_hi = ppc_load(sign_mask_arr + 16);
 
-            __vector signed char q8_lo = (__vector signed char)vec_xl(0, q8d + ib32 * 32);
-            __vector signed char q8_hi = (__vector signed char)vec_xl(0, q8d + ib32 * 32 + 16);
+            __vector signed char q8_lo = (__vector signed char)ppc_load(q8d + ib32 * 32);
+            __vector signed char q8_hi = (__vector signed char)ppc_load(q8d + ib32 * 32 + 16);
 
             __vector signed char q8_signed_lo =
                 vec_sel(q8_lo, -q8_lo, sign_lo);
@@ -497,7 +495,7 @@ FORGE_VSX_FUSED_K(q5_K, gemm_q5_K_vsx)
 FORGE_VSX_FUSED_K(q6_K, gemm_q6_K_vsx)
 #undef FORGE_VSX_FUSED_K
 
-#endif // USE_VSX
+#endif // USE_ALTIVEC
 
 }  // namespace cpu
 }  // namespace forge

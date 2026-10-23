@@ -1,11 +1,10 @@
 #pragma once
-// PPC64 VSX kernels aggregate header (FORGE_ARCH_PPC64 + USE_VSX).
-// Common CPU detection: always false on PPC64 (no AVX-512).
-// Includes all PPC64 VSX-accelerated kernel sub-headers.
+// PowerPC SIMD kernels aggregate header (FORGE_ARCH_PPC + USE_ALTIVEC).
+// Built for AltiVec (G4/G5, POWER6) and VSX (POWER7+) alike; ppc_simd.h wraps
+// the few operations that differ. The "_vsx" suffix on kernel names is
+// historical. Common CPU detection: always false on PowerPC (no AVX-512).
 
-#ifdef USE_VSX
-#    include <altivec.h>
-#endif
+#include "ppc_simd.h"
 
 #include "elementwise_kernels.h"
 #include "norm_kernels.h"
