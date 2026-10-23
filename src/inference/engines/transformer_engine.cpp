@@ -996,6 +996,8 @@ void TransformerEngine::init_kv_cache(const ModelConfig& cfg) {
         LOG_INFO("KV cache max_seq_len set to " + std::to_string(kv_max_seq) +
                  " (user --ctx-size)");
     }
+    // What the model or --ctx-size asks for, before memory caps it below.
+    const int requested_kv_seq = kv_max_seq;
 
     // Reserve one extra KV layer per MTP nextn block: the draft module reuses
     // engine attention at layer index cfg.num_layers.
@@ -1167,7 +1169,10 @@ void TransformerEngine::init_kv_cache(const ModelConfig& cfg) {
             kv_max_seq = KV_MIN_SEQ_FLOOR;
         }
 
-        if (kv_max_seq < KV_MIN_SEQ_FLOOR) {
+        // Only when memory forced it there: a model trained on a short context
+        // (or a small --ctx-size) is below the floor by choice, not because
+        // memory is tight.
+        if (kv_max_seq < KV_MIN_SEQ_FLOOR && kv_max_seq < requested_kv_seq) {
             LOG_WARN("KV context " + std::to_string(kv_max_seq) + " is below the " +
                      std::to_string(KV_MIN_SEQ_FLOOR) +
                      " floor -- memory is tight; try fewer GPU layers, a lower "

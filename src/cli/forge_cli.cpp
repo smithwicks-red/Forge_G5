@@ -664,7 +664,9 @@ int run_cli(const CliArgs& args) {
             ctx.params_mut().n_batch = args.batch_size;
         if (args.common.threads > 0) {
             std::cout << "CPU threads set to: " << args.common.threads << "\n";
-        } else if (args.common.n_gpu_layers < cfg.num_layers) {
+        } else if (!tfm_eng->uses_gpu()) {
+            std::cout << "CPU threads auto-detected: " << ctx.params().n_threads << "\n";
+        } else if (args.common.n_gpu_layers > 0 && args.common.n_gpu_layers < cfg.num_layers) {
             std::cout << "CPU threads auto-detected (hybrid offload): " << ctx.params().n_threads
                       << "\n";
         }
