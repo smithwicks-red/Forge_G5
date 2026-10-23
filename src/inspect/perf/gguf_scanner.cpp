@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cerrno>
+#include <limits>
 #include <unordered_map>
 
 #include "../core/platform.h"
@@ -207,6 +208,14 @@ GgufSnapshot load_gguf(const std::string& path, int threads, ThreadPool* pool) {
         forge_close(fd);
         snap.ok = false;
         snap.error = "cannot stat file '" + path + "': " + std::strerror(errno);
+        return snap;
+    }
+    // The whole file is mapped at once, so it must fit in size_t (a 32-bit
+    // host would otherwise silently map only st_size mod 4 GiB bytes).
+    if (static_cast<uint64_t>(sb.st_size) > std::numeric_limits<size_t>::max()) {
+        forge_close(fd);
+        snap.ok = false;
+        snap.error = "file is too large to map in this process's address space: " + path;
         return snap;
     }
     const size_t file_size = static_cast<size_t>(sb.st_size);
