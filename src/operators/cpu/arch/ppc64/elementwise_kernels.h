@@ -71,6 +71,9 @@ static inline void mul_f32_vec(const float* a, const float* b, float* out, int n
 // exp(x) = 2^(x/ln2), separate integer and fractional parts.
 // Uses 6th-order polynomial for 2^f, f in [0,1).
 // Max relative error < 1e-6 for |x| <= 20. Matches the x86 AVX2 / ARM64 NEON Cephes path.
+// x * log2(e) is clamped to [-125, 125] (|x| <~ 86.6): beyond that the
+// exponent bits built below would wrap. The bound also keeps exp(x) and
+// 1 / (1 + exp(x)) normal floats.
 static inline __vector float cephes_exp_f32_vsx(__vector float x) {
     const float log2e = 1.4426950408889634f;
     const float c1    = 0.6931471805599453f;
@@ -81,6 +84,7 @@ static inline __vector float cephes_exp_f32_vsx(__vector float x) {
     const float c6    = 0.0001540353039338152f;
 
     __vector float xl = x * vec_splats(log2e);
+    xl = vec_min(vec_max(xl, vec_splats(-125.0f)), vec_splats(125.0f));
     // floor(xl) via trunc + adjust for negative non-integers
     __vector signed int n = vec_cts(xl, 0);
     __vector float nf = vec_ctf(n, 0);

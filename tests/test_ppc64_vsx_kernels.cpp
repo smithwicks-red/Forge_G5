@@ -215,6 +215,19 @@ static void test_elementwise() {
         ref_gelu_mul_f32_vec(a, b, out_ref, n);
         check_close_f32("gelu_mul_f32_vec", out_vsx, out_ref, n, 1e-4f);
     }
+
+    // Activations far outside the exp approximation's range must saturate,
+    // not wrap the float exponent.
+    for (int n : {64, 1024}) {
+        fill_random(rng, a, n, 200.0f);
+        fill_random(rng, b, n, 5.0f);
+        forge::cpu::silu_mul_f32_vec(a, b, out_vsx, n);
+        ref_silu_mul_f32_vec(a, b, out_ref, n);
+        check_rel_f32("silu_mul_f32_vec (wide range)", out_vsx, out_ref, n, 1e-4f);
+        forge::cpu::gelu_mul_f32_vec(a, b, out_vsx, n);
+        ref_gelu_mul_f32_vec(a, b, out_ref, n);
+        check_rel_f32("gelu_mul_f32_vec (wide range)", out_vsx, out_ref, n, 1e-4f);
+    }
 }
 
 static void test_norm() {
@@ -315,6 +328,15 @@ static void test_sampling() {
         forge::cpu::scale_normalize_f32(out_vsx, n, 1.0f / st_vsx);
         ref_scale_normalize_f32(out_ref, n, 1.0f / st_ref);
         check_close_f32("scale_normalize", out_vsx, out_ref, n, 2e-2f);
+
+        // Logits spread far below the max (exp underflows to ~0) must not
+        // wrap the float exponent.
+        fill_random(rng, data, n, 300.0f);
+        mx = forge::cpu::max_f32(data, n);
+        st_vsx = forge::cpu::exp_and_sum_f32(data, out_vsx, n, mx, 1.0f);
+        st_ref = ref_exp_and_sum_f32(data, out_ref, n, mx, 1.0f);
+        check_close_f32_scalar("exp_and_sum (wide range, sum)", st_vsx, st_ref, 1e-1f);
+        check_close_f32("exp_and_sum (wide range, values)", out_vsx, out_ref, n, 2e-2f);
     }
 }
 

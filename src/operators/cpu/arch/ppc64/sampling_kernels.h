@@ -10,6 +10,7 @@
 #ifdef USE_VSX
 #include <altivec.h>
 #endif
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -164,8 +165,10 @@ static inline float exp_and_sum_f32(const float* data, float* out, int n,
     int i = 0;
     for (; i + 3 < n; i += 4) {
         __vector float d = vec_xl(0, (const float*)(data + i));
-        // x = (d - max_val) * inv_temp * log2(e)
+        // x = (d - max_val) * inv_temp * log2(e), clamped so that the
+        // exponent added below stays in range (2^-125 is ~0 here anyway)
         __vector float x = (d - v_max) * v_factor;
+        x = vec_min(vec_max(x, vec_splats(-125.0f)), vec_splats(125.0f));
         // Floor to get integer exponent
         __vector signed int x_int = vec_cts(x, 0);
         // Fractional part f = x - floor(x) in [0, 1)
@@ -195,6 +198,7 @@ static inline float exp_and_sum_f32(const float* data, float* out, int n,
 
     for (; i < n; ++i) {
         float x = (data[i] - max_val) * inv_temp * log2e;
+        x = std::min(std::max(x, -125.0f), 125.0f);
         int x_int = (int)x;
         if (x < (float)x_int) x_int--;  // floor for negative
         float f = x - (float)x_int;
