@@ -23,6 +23,7 @@
 #include "../../common/quant_tables.h"
 #include "../../common/quant_helpers.h"
 #include "../../common/scalar.h"
+#include "forge/byteorder.h"
 #include "forge/types.h"
 #include "vec_dot.h"
 
@@ -166,8 +167,8 @@ static inline float dot_iq2_xs_q8_K_vsx(const uint8_t* iq2xs_row,
             alignas(16) uint8_t sign_mask[32];
             for (int l = 0; l < 4; ++l) {
                 const uint16_t qs_u16 = qs[4 * ib32 + l];
-                memcpy(grid_vals + l * 8,
-                       &forge::ops::iq2xs_grid[qs_u16 & 511], 8);
+                // Grid tables hold one value per byte, least significant first.
+                store_le64(grid_vals + l * 8, forge::ops::iq2xs_grid[qs_u16 & 511]);
                 const uint8_t signs_byte = forge::ops::ksigns_iq2xs[qs_u16 >> 9];
                 for (int j = 0; j < 8; ++j)
                     sign_mask[l * 8 + j] =
@@ -276,10 +277,8 @@ static inline float dot_iq3_s_q8_K_vsx(const uint8_t* iq3s_row,
                     const int idx2 = qs[2 * l + 1] |
                         ((qh[half] << (7 - 2 * l)) & 256);
                     // iq3s_grid entries are 4 bytes each
-                    memcpy(grid_vals + l * 8 + 0,
-                           &forge::ops::iq3s_grid[idx1], 4);
-                    memcpy(grid_vals + l * 8 + 4,
-                           &forge::ops::iq3s_grid[idx2], 4);
+                    store_le32(grid_vals + l * 8 + 0, forge::ops::iq3s_grid[idx1]);
+                    store_le32(grid_vals + l * 8 + 4, forge::ops::iq3s_grid[idx2]);
                     const uint8_t s = signs[l];
                     for (int j = 0; j < 8; ++j)
                         sign_mask_arr[l * 8 + j] =
@@ -386,8 +385,7 @@ static inline float dot_iq2_s_q8_K_vsx(const uint8_t* iq2s_row,
                 const int grid_idx = qs[l] |
                     ((qh[ib32] << (8 - 2 * l)) & 0x300);
                 // iq2s_grid entries are 8 bytes each
-                memcpy(grid_vals + l * 8,
-                       &forge::ops::iq2s_grid[grid_idx], 8);
+                store_le64(grid_vals + l * 8, forge::ops::iq2s_grid[grid_idx]);
                 const uint8_t s = signs[l];
                 for (int j = 0; j < 8; ++j)
                     sign_mask_arr[l * 8 + j] =

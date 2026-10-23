@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "dequant.h"
+#include "forge/byteorder.h"
 #include "quant_helpers.h"
 #include "quant_tables.h"
 #include "quant_tables_iq13.h"
@@ -90,8 +91,7 @@ void dequantize_q5_0_row(const uint8_t* q_data, float* out, int K, int row) {
     for (int bi = 0; bi < blocks_per_row; ++bi) {
         const uint8_t* block_ptr = row_ptr + bi * Q5_0_BLOCK_SIZE;
         float d = fp16_to_fp32(*reinterpret_cast<const uint16_t*>(block_ptr));
-        uint32_t qh;
-        memcpy(&qh, block_ptr + 2, 4);
+        const uint32_t qh = load_le32(block_ptr + 2);  // uint8_t qh[4], little-endian
         const uint8_t* qs = block_ptr + 6;
 
         int base = bi * 32;
@@ -122,8 +122,7 @@ void dequantize_q5_1_row(const uint8_t* q_data, float* out, int K, int row) {
         const uint8_t* block_ptr = row_ptr + bi * Q5_1_BLOCK_SIZE;
         float d = fp16_to_fp32(*reinterpret_cast<const uint16_t*>(block_ptr));
         float m = fp16_to_fp32(*reinterpret_cast<const uint16_t*>(block_ptr + 2));
-        uint32_t qh;
-        memcpy(&qh, block_ptr + 4, 4);
+        const uint32_t qh = load_le32(block_ptr + 4);  // uint8_t qh[4], little-endian
         const uint8_t* qs = block_ptr + 8;
 
         int base = bi * 32;
@@ -403,7 +402,8 @@ void dequantize_iq2_s_row(const uint8_t* q_data, float* out, int K, int row) {
             for (int l = 0; l < 4; ++l) {
                 float dl = db[l / 2];
                 int grid_idx = qs[l] | ((qh[ib32] << (8 - 2 * l)) & 0x300);
-                const uint8_t* grid = reinterpret_cast<const uint8_t*>(&iq2s_grid[grid_idx]);
+                uint8_t grid[8];
+                store_le64(grid, iq2s_grid[grid_idx]);
                 for (int j = 0; j < 8; ++j) {
                     y[j] = dl * static_cast<float>(grid[j]) *
                            (signs[l] & kmask_iq2xs[j] ? -1.f : 1.f);
@@ -440,15 +440,17 @@ void dequantize_iq2_xxs_row(const uint8_t* q_data, float* out, int K, int row) {
         float* y = out + bi * QK_K;
 
         for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
-            // Each ib32 group uses 4 uint16_t from qs
+            // Each ib32 group uses 4 uint16_t from qs: the first two hold four
+            // 8-bit grid indices, the last two the signs and the scale (ggml
+            // reads them as two little-endian uint32 words).
             const uint16_t* q2 = qs + 4 * ib32;
-            uint32_t aux32[2];
-            memcpy(aux32, q2, 2 * sizeof(uint32_t));
-            const uint8_t* aux8 = reinterpret_cast<const uint8_t*>(aux32);
+            const uint32_t aux32[2] = {q2[0] | (static_cast<uint32_t>(q2[1]) << 16),
+                                       q2[2] | (static_cast<uint32_t>(q2[3]) << 16)};
             const float db = d * (0.5f + (aux32[1] >> 28)) * 0.25f;
 
             for (int l = 0; l < 4; ++l) {
-                const uint8_t* grid = reinterpret_cast<const uint8_t*>(&iq2xxs_grid[aux8[l]]);
+                uint8_t grid[8];
+                store_le64(grid, iq2xxs_grid[(aux32[0] >> (8 * l)) & 0xFF]);
                 const uint8_t signs = ksigns_iq2xs[(aux32[1] >> 7 * l) & 127];
                 for (int j = 0; j < 8; ++j) {
                     y[j] = db * static_cast<float>(grid[j]) *
@@ -535,7 +537,8 @@ void dequantize_iq2_xs_row(const uint8_t* q_data, float* out, int K, int row) {
             db[0] = d * (0.5f + (scales[ib32] & 0xf)) * 0.25f;
             db[1] = d * (0.5f + (scales[ib32] >> 4)) * 0.25f;
             for (int l = 0; l < 4; ++l) {
-                const uint8_t* grid = reinterpret_cast<const uint8_t*>(&iq2xs_grid[qs[4 * ib32 + l] & 511]);
+                uint8_t grid[8];
+                store_le64(grid, iq2xs_grid[qs[4 * ib32 + l] & 511]);
                 const uint8_t signs = ksigns_iq2xs[qs[4 * ib32 + l] >> 9];
                 for (int j = 0; j < 8; ++j) {
                     y[j] = db[l / 2] * static_cast<float>(grid[j]) *
@@ -570,8 +573,9 @@ void dequantize_iq3_s_row(const uint8_t* q_data, float* out, int K, int row) {
             const float db1 = d * (1 + 2 * (scales[ib32 / 2] & 0xf));
             const float db2 = d * (1 + 2 * (scales[ib32 / 2] >> 4));
             for (int l = 0; l < 4; ++l) {
-                const uint8_t* grid1 = reinterpret_cast<const uint8_t*>(&iq3s_grid[qs[2 * l + 0] | ((qh[0] << (8 - 2 * l)) & 256)]);
-                const uint8_t* grid2 = reinterpret_cast<const uint8_t*>(&iq3s_grid[qs[2 * l + 1] | ((qh[0] << (7 - 2 * l)) & 256)]);
+                uint8_t grid1[4], grid2[4];
+                store_le32(grid1, iq3s_grid[qs[2 * l + 0] | ((qh[0] << (8 - 2 * l)) & 256)]);
+                store_le32(grid2, iq3s_grid[qs[2 * l + 1] | ((qh[0] << (7 - 2 * l)) & 256)]);
                 for (int j = 0; j < 4; ++j) {
                     y[j + 0] = db1 * static_cast<float>(grid1[j]) * (signs[l] & kmask_iq2xs[j + 0] ? -1.f : 1.f);
                     y[j + 4] = db1 * static_cast<float>(grid2[j]) * (signs[l] & kmask_iq2xs[j + 4] ? -1.f : 1.f);
@@ -581,8 +585,9 @@ void dequantize_iq3_s_row(const uint8_t* q_data, float* out, int K, int row) {
             qs += 8;
             signs += 4;
             for (int l = 0; l < 4; ++l) {
-                const uint8_t* grid1 = reinterpret_cast<const uint8_t*>(&iq3s_grid[qs[2 * l + 0] | ((qh[1] << (8 - 2 * l)) & 256)]);
-                const uint8_t* grid2 = reinterpret_cast<const uint8_t*>(&iq3s_grid[qs[2 * l + 1] | ((qh[1] << (7 - 2 * l)) & 256)]);
+                uint8_t grid1[4], grid2[4];
+                store_le32(grid1, iq3s_grid[qs[2 * l + 0] | ((qh[1] << (8 - 2 * l)) & 256)]);
+                store_le32(grid2, iq3s_grid[qs[2 * l + 1] | ((qh[1] << (7 - 2 * l)) & 256)]);
                 for (int j = 0; j < 4; ++j) {
                     y[j + 0] = db2 * static_cast<float>(grid1[j]) * (signs[l] & kmask_iq2xs[j + 0] ? -1.f : 1.f);
                     y[j + 4] = db2 * static_cast<float>(grid2[j]) * (signs[l] & kmask_iq2xs[j + 4] ? -1.f : 1.f);
@@ -626,7 +631,8 @@ void dequantize_iq1_s_row(const uint8_t* q_data, float* out, int K, int row) {
             const float delta = (qh[sib] & 0x8000) ? -IQ1S_DELTA : IQ1S_DELTA;
             for (int l = 0; l < 4; ++l) {
                 const int grid = qs[4 * sib + l] | (((qh[sib] >> (3 * l)) & 7) << 8);
-                const int8_t* g = reinterpret_cast<const int8_t*>(iq1s_grid + grid);
+                int8_t g[8];
+                store_le64(g, iq1s_grid[grid]);
                 for (int j = 0; j < 8; ++j) y[j] = dl * (g[j] + delta);
                 y += 8;
             }
@@ -645,12 +651,13 @@ void dequantize_iq3_xxs_row(const uint8_t* q_data, float* out, int K, int row) {
         const uint8_t* scales_and_signs = qs + QK_K / 4;         // bytes 64..96 (32 bytes)
         float* y = out + bi * QK_K;
         for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
-            const uint32_t aux32 = *reinterpret_cast<const uint32_t*>(scales_and_signs + 4 * ib32);
+            const uint32_t aux32 = load_le32(scales_and_signs + 4 * ib32);
             const float db = d * (0.5f + (aux32 >> 28)) * 0.5f;
             const uint8_t* qp = qs + 8 * ib32;
             for (int l = 0; l < 4; ++l) {
-                const uint8_t* grid1 = reinterpret_cast<const uint8_t*>(iq3xxs_grid + qp[2 * l + 0]);
-                const uint8_t* grid2 = reinterpret_cast<const uint8_t*>(iq3xxs_grid + qp[2 * l + 1]);
+                uint8_t grid1[4], grid2[4];
+                store_le32(grid1, iq3xxs_grid[qp[2 * l + 0]]);
+                store_le32(grid2, iq3xxs_grid[qp[2 * l + 1]]);
                 const uint8_t signs = ksigns_iq2xs[(aux32 >> (7 * l)) & 127];
                 for (int j = 0; j < 4; ++j) {
                     y[j + 0] = db * static_cast<float>(grid1[j]) * (signs & kmask_iq2xs[j + 0] ? -1.f : 1.f);
@@ -672,7 +679,10 @@ void dequantize_iq1_m_row(const uint8_t* q_data, float* out, int K, int row) {
         const uint8_t* qh = block_ptr + 32;                // 16 bytes
         const uint8_t* scales = block_ptr + 32 + 16;       // 8 bytes
         float* y = out + bi * QK_K;
-        const uint16_t* sc = reinterpret_cast<const uint16_t*>(scales);
+        // uint8_t scales[8] read as four little-endian uint16 words.
+        uint16_t sc[4];
+        for (int i = 0; i < 4; ++i)
+            sc[i] = load_le16(scales + 2 * i);
         uint16_t scale_u16 = static_cast<uint16_t>((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) |
                                                     ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000));
         const float d = fp16_to_fp32(scale_u16);
@@ -693,7 +703,8 @@ void dequantize_iq1_m_row(const uint8_t* q_data, float* out, int K, int row) {
             delta[3] = (b2 & 0x80) ? -IQ1S_DELTA : IQ1S_DELTA;
             for (int l = 0; l < 4; ++l) {
                 const float dl = (l < 2) ? dl1 : dl2;
-                const int8_t* g = reinterpret_cast<const int8_t*>(iq1s_grid + idx[l]);
+                int8_t g[8];
+                store_le64(g, iq1s_grid[idx[l]]);
                 for (int j = 0; j < 8; ++j) y[j] = dl * (g[j] + delta[l]);
                 y += 8;
             }

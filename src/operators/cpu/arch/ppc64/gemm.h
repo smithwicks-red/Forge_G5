@@ -18,6 +18,7 @@
 #include <vector>
 #include <atomic>
 
+#include "forge/byteorder.h"
 #include "forge/types.h"
 #include "../../common/quant_helpers.h"
 #include "../../common/scalar.h"
@@ -38,8 +39,9 @@ static inline void decode_q4_k_scales_vsx(const uint8_t scales[12],
     constexpr uint32_t kmask2 = 0x0f0f0f0f;
     constexpr uint32_t kmask3 = 0x03030303;
 
-    uint32_t utmp[4] = {0, 0, 0, 0};
-    std::memcpy(utmp, scales, 12);
+    // The kmask trick treats the 12 scale bytes as little-endian words; the
+    // extraction below works on values, so only the loads need care.
+    uint32_t utmp[4] = {load_le32(scales), load_le32(scales + 4), load_le32(scales + 8), 0};
 
     utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
     const uint32_t uaux = utmp[1] & kmask1;
