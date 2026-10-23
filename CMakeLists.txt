@@ -25,6 +25,12 @@ else()
       set(CMAKE_CXX_FLAGS_RELEASE "-O3 -mcpu=apple-m1")
       set(CMAKE_CUDA_FLAGS_RELEASE "-O3 -Wno-deprecated-gpu-targets")
       message(STATUS "Native build: -mcpu=apple-m1 (macOS arm64)")
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ppc|powerpc|Power Macintosh)")
+      # GCC for PowerPC has no -march; -mcpu=native picks the host CPU
+      # (POWERn on Linux, G4/G5 via sysctl on Darwin).
+      set(CMAKE_CXX_FLAGS_RELEASE "-O3 -mcpu=native")
+      set(CMAKE_CUDA_FLAGS_RELEASE "-O3 -Wno-deprecated-gpu-targets")
+      message(STATUS "Native build: -mcpu=native (PowerPC)")
     else()
       set(CMAKE_CXX_FLAGS_RELEASE "-O3 -march=native")
       set(CMAKE_CUDA_FLAGS_RELEASE "-O3 -Wno-deprecated-gpu-targets")
