@@ -18,6 +18,8 @@
 #include <vector>
 #include <limits>
 
+#include "forge/byteorder.h"
+
 #include "quant_tables.h"
 
 static uint16_t to_fp16(float v) {
@@ -62,7 +64,8 @@ static float ref_dot_iq2_s_q8_K(const uint8_t* blk, const forge::cpu::block_q8_K
             int base = ib32 * 32;
             for (int l = 0; l < 4; ++l) {
                 int grid_idx = qs[l] | ((qh[ib32] << (8 - 2 * l)) & 0x300);
-                const uint8_t* g = reinterpret_cast<const uint8_t*>(&forge::ops::iq2s_grid[grid_idx]);
+                uint8_t g[8];  // grid values, least significant byte first
+                forge::store_le64(g, forge::ops::iq2s_grid[grid_idx]);
                 float db = (l < 2) ? db0 : db1;
                 for (int j = 0; j < 8; ++j) {
                     float s = (signs[l] & kmask_iq2[j]) ? -1.f : 1.f;
@@ -91,7 +94,8 @@ static float ref_dot_iq2_xs_q8_K(const uint8_t* blk, const forge::cpu::block_q8_
             int base = ib32 * 32;
             for (int l = 0; l < 4; ++l) {
                 const uint16_t v = q2[4 * ib32 + l];
-                const uint8_t* g = reinterpret_cast<const uint8_t*>(&forge::ops::iq2xs_grid[v & 511]);
+                uint8_t g[8];
+                forge::store_le64(g, forge::ops::iq2xs_grid[v & 511]);
                 const uint8_t sb = forge::ops::ksigns_iq2xs[v >> 9];
                 float db = (l < 2) ? db0 : db1;
                 for (int j = 0; j < 8; ++j) {

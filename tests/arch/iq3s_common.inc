@@ -17,6 +17,8 @@
 #include <vector>
 #include <limits>
 
+#include "forge/byteorder.h"
+
 #include "quant_tables.h"
 
 static uint16_t to_fp16(float v) {
@@ -63,10 +65,9 @@ static float ref_dot_iq3_s_q8_K(const uint8_t* blk, const forge::cpu::block_q8_K
             int base = ib32 * 32;
             // group ib32 -> qh[0], group ib32+1 -> qh[1]
             for (int l = 0; l < 4; ++l) {
-                const uint8_t* g1a = reinterpret_cast<const uint8_t*>(
-                    &forge::ops::iq3s_grid[qs[2*l]     | ((qh[0] << (8 - 2*l)) & 256)]);
-                const uint8_t* g2a = reinterpret_cast<const uint8_t*>(
-                    &forge::ops::iq3s_grid[qs[2*l + 1] | ((qh[0] << (7 - 2*l)) & 256)]);
+                uint8_t g1a[4], g2a[4];  // grid values, least significant byte first
+                forge::store_le32(g1a, forge::ops::iq3s_grid[qs[2*l]     | ((qh[0] << (8 - 2*l)) & 256)]);
+                forge::store_le32(g2a, forge::ops::iq3s_grid[qs[2*l + 1] | ((qh[0] << (7 - 2*l)) & 256)]);
                 for (int j = 0; j < 4; ++j) {
                     float s1 = (signs[l] & kmask[j]) ? -1.f : 1.f;
                     float s2 = (signs[l] & kmask[j+4]) ? -1.f : 1.f;
@@ -76,10 +77,9 @@ static float ref_dot_iq3_s_q8_K(const uint8_t* blk, const forge::cpu::block_q8_K
             }
             qs += 8; signs += 4;
             for (int l = 0; l < 4; ++l) {
-                const uint8_t* g1b = reinterpret_cast<const uint8_t*>(
-                    &forge::ops::iq3s_grid[qs[2*l]     | ((qh[1] << (8 - 2*l)) & 256)]);
-                const uint8_t* g2b = reinterpret_cast<const uint8_t*>(
-                    &forge::ops::iq3s_grid[qs[2*l + 1] | ((qh[1] << (7 - 2*l)) & 256)]);
+                uint8_t g1b[4], g2b[4];  // grid values, least significant byte first
+                forge::store_le32(g1b, forge::ops::iq3s_grid[qs[2*l]     | ((qh[1] << (8 - 2*l)) & 256)]);
+                forge::store_le32(g2b, forge::ops::iq3s_grid[qs[2*l + 1] | ((qh[1] << (7 - 2*l)) & 256)]);
                 for (int j = 0; j < 4; ++j) {
                     float s1 = (signs[l] & kmask[j]) ? -1.f : 1.f;
                     float s2 = (signs[l] & kmask[j+4]) ? -1.f : 1.f;
