@@ -16,18 +16,19 @@ namespace host_mem {
 namespace {
 
 // 64 bytes covers AVX-512, NEON (16) and VSX (16) alignment requirements.
-// std::aligned_alloc also requires size to be a multiple of alignment, which
-// align_up() guarantees.
+// Sizes are rounded up to a multiple of it by align_up().
 constexpr size_t kAlignment = 64;
 
-// MSVC's <cstdlib> does not provide std::aligned_alloc (C11 aligned_alloc is
-// unimplemented there), so fall back to _aligned_malloc/_aligned_free. Note the
-// argument order differs: _aligned_malloc(size, alignment).
+// MSVC has no C11 aligned_alloc, so use _aligned_malloc/_aligned_free there
+// (note the argument order: _aligned_malloc(size, alignment)). Elsewhere use
+// POSIX posix_memalign rather than std::aligned_alloc: the latter needs C11
+// aligned_alloc in the C library, which e.g. macOS only gained in 10.15.
 void* raw_aligned_alloc(size_t alignment, size_t size) {
 #if defined(_MSC_VER)
     return _aligned_malloc(size, alignment);
 #else
-    return std::aligned_alloc(alignment, size);
+    void* ptr = nullptr;
+    return posix_memalign(&ptr, alignment, size) == 0 ? ptr : nullptr;
 #endif
 }
 
