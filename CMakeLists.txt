@@ -216,6 +216,26 @@ if(CUDAToolkit_FOUND)
 endif()
 target_link_libraries(forge_core PUBLIC forge_cpu_features)
 
+# std::atomic<uint64_t> (metrics and memory counters) is not lock-free on
+# 32-bit targets such as powerpc, where GCC emits __atomic_*_8 calls that
+# live in libatomic. Link it only when the plain build cannot resolve them.
+include(CheckCXXSourceCompiles)
+set(_forge_atomic64_src
+    "#include <atomic>\n#include <cstdint>\nstd::atomic<uint64_t> v{0};\nint main() { return static_cast<int>(v.fetch_add(1)); }\n")
+check_cxx_source_compiles("${_forge_atomic64_src}" FORGE_ATOMIC64_BUILTIN)
+if(NOT FORGE_ATOMIC64_BUILTIN)
+  set(CMAKE_REQUIRED_LIBRARIES atomic)
+  check_cxx_source_compiles("${_forge_atomic64_src}" FORGE_ATOMIC64_LIBATOMIC)
+  unset(CMAKE_REQUIRED_LIBRARIES)
+  if(FORGE_ATOMIC64_LIBATOMIC)
+    target_link_libraries(forge_core PUBLIC atomic)
+    message(STATUS "64-bit atomics: libatomic")
+  else()
+    message(WARNING "64-bit std::atomic does not link, with or without libatomic")
+  endif()
+endif()
+unset(_forge_atomic64_src)
+
 # ---- Operators library (static) ----
 # Defined in src/operators/CMakeLists.txt
 add_subdirectory(src/operators)
