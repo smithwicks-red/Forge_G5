@@ -125,10 +125,10 @@ void KVMemory::set_working_set(std::unique_ptr<KVWorkingSetManager> ws) {
 }
 
 // FNV-1a 64-bit hash (same as RequestScheduler's hash_prompt)
-size_t KVMemory::hash_tokens(const std::vector<int32_t>& tokens) {
-    size_t h = 14695981039346656037ULL;
+uint64_t KVMemory::hash_tokens(const std::vector<int32_t>& tokens) {
+    uint64_t h = 14695981039346656037ULL;
     for (int32_t t : tokens) {
-        h ^= static_cast<size_t>(t);
+        h ^= static_cast<uint32_t>(t);
         h *= 1099511628211ULL;
     }
     return h;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -163,7 +164,7 @@ private:
     void update_swap_stats();
 
     // Prefix cache helpers (contiguous mode: legacy prompt_cache_)
-    static size_t hash_prompt(const std::vector<int32_t>& tokens);
+    static uint64_t hash_prompt(const std::vector<int32_t>& tokens);
     bool try_prefix_cache(GenerateRequest& req);
     void evict_prefix_cache(int seq_id);
     void preserve_prefix_cache(int seq_id, int prompt_len);
@@ -185,9 +186,10 @@ private:
     int next_request_id_ = 0;
     int max_num_seqs_ = 4;
 
-    // Prefix cache: keyed by hash of prompt tokens
+    // Prefix cache: keyed by hash of prompt tokens. A hash match is only a
+    // candidate; the stored tokens are compared before the cache is used.
     static constexpr int MIN_CACHE_PROMPT_LEN = 16;
-    std::unordered_map<size_t, CachedPrompt> prompt_cache_;
+    std::unordered_map<uint64_t, CachedPrompt> prompt_cache_;
     int prefix_cache_hits_ = 0;
     int prefix_cache_misses_ = 0;
 

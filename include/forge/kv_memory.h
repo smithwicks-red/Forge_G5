@@ -132,7 +132,7 @@ public:
     // ---- Prefix cache ----
     // Returns the hash of the given tokens for prefix cache lookup.
     // The caller (RequestScheduler) uses this to manage its own prefix cache.
-    static size_t hash_tokens(const std::vector<int32_t>& tokens);
+    static uint64_t hash_tokens(const std::vector<int32_t>& tokens);
 
     // ---- KVMem tiered working set ----
     // Tiered KV (bounded GPU working set + host-archived history + query-based

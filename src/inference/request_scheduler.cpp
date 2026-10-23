@@ -22,11 +22,12 @@ namespace forge {
 
 // ---- Prompt hash (FNV-1a) ----
 
-size_t RequestScheduler::hash_prompt(const std::vector<int32_t>& tokens) {
-    // FNV-1a 64-bit hash
-    size_t h = 14695981039346656037ULL;
+uint64_t RequestScheduler::hash_prompt(const std::vector<int32_t>& tokens) {
+    // FNV-1a 64-bit hash. Kept in uint64_t: in a 32-bit size_t the offset basis
+    // and prime are truncated and the multiplier degenerates to 0x1B3.
+    uint64_t h = 14695981039346656037ULL;
     for (int32_t t : tokens) {
-        h ^= static_cast<size_t>(t);
+        h ^= static_cast<uint32_t>(t);
         h *= 1099511628211ULL;
     }
     return h;
@@ -47,10 +48,13 @@ bool RequestScheduler::try_prefix_cache(GenerateRequest& req) {
     if (!memory)
         return false;
 
-    size_t h = hash_prompt(req.prompt_tokens);
+    uint64_t h = hash_prompt(req.prompt_tokens);
     auto it = prompt_cache_.find(h);
 
-    if (it != prompt_cache_.end() && it->second.valid) {
+    // Compare the tokens too: a hash collision must not hand this request
+    // another prompt's KV cache.
+    if (it != prompt_cache_.end() && it->second.valid &&
+        it->second.tokens == req.prompt_tokens) {
         auto& cached = it->second;
 
         // Verify the cached seq_id still has cells in the KV cache
@@ -529,7 +533,7 @@ bool RequestScheduler::step() {
             // Paged mode registers on request finish via finish_request_paged().
             if (!paged_mode_ && prefix_cache_enabled_ && !req.from_cache &&
                 static_cast<int>(req.prompt_tokens.size()) >= MIN_CACHE_PROMPT_LEN && memory) {
-                size_t h = hash_prompt(req.prompt_tokens);
+                uint64_t h = hash_prompt(req.prompt_tokens);
                 // Only register if not already cached
                 if (prompt_cache_.find(h) == prompt_cache_.end()) {
                     prompt_cache_[h] = {req.prompt_tokens, rid, true};
