@@ -100,6 +100,15 @@ cmake -B build -DFORGE_NATIVE_BUILD=OFF -DFORGE_CPU_FEATURES=ALTIVEC -DFORGE_BUI
 cmake --build build
 ```
 
+The web dashboard and chat UI (`-DFORGE_BUILD_DASHBOARD=ON`) are normally built
+with Vite, whose esbuild and Rollup 4 binaries do not exist for every platform
+(PowerPC Macs among them). `-DFORGE_DASHBOARD_BUILDER=portable` builds them with
+`tools/web-build` instead: plain JavaScript (Rollup 3, the Vue SFC compiler,
+TypeScript's transpiler, terser) that needs only Node.js 18 or later. TypeScript
+may come from `NODE_PATH` (it is an optional dependency there), and
+`FORGE_NPM_CACHE` / `FORGE_NPM_CI_ARGS` (e.g. `--offline;--omit=optional`)
+allow an offline install from a pre-filled npm cache.
+
 Big-endian hosts load ordinary (little-endian) GGUF files: the tensor data is
 converted to host byte order once at load time, in private copy-on-write pages,
 so memory use matches a fully resident model. Big-endian GGUF files load without

@@ -454,6 +454,19 @@ option(
   OFF)
 find_program(FORGE_NPM_EXECUTABLE NAMES npm)
 
+# How the frontends are built when FORGE_BUILD_DASHBOARD is ON:
+#   vite      their own Vite toolchain (web/, web-chat/ package.json; Node >= 20.19)
+#   portable  tools/web-build: plain JavaScript (Rollup 3, the Vue SFC compiler,
+#             TypeScript's transpiler, terser) for hosts where Vite's esbuild and
+#             Rollup 4 native binaries do not exist (e.g. PowerPC Macs); Node >= 18
+# FORGE_NPM_CACHE / FORGE_NPM_CI_ARGS let packagers point npm at a pre-filled
+# cache and install offline (e.g. "--offline;--omit=optional").
+set(FORGE_DASHBOARD_BUILDER "vite" CACHE STRING "Frontend builder: vite or portable")
+set_property(CACHE FORGE_DASHBOARD_BUILDER PROPERTY STRINGS vite portable)
+set(FORGE_NPM_CACHE "${CMAKE_CURRENT_BINARY_DIR}/npm-cache" CACHE PATH
+    "npm cache directory used by the frontend builds")
+set(FORGE_NPM_CI_ARGS "" CACHE STRING "Extra arguments for npm ci in the frontend builds")
+
 # ---- Standalone chat UI (web-chat/) ----------------------------------------
 # A Vue 3 + Vite project mirroring web/ (the dashboard), built by the same npm
 # pipeline and embedded with FUNC_PREFIX=chat so the accessors become
@@ -473,19 +486,40 @@ if(FORGE_BUILD_DASHBOARD AND FORGE_NPM_EXECUTABLE)
   # per lockfile change instead of on every `cmake --build`, which removes that
   # race in practice and stops every incremental build from spending a minute
   # reinstalling ~200 packages it already has.
-  set(_forge_npm_stamp ${CMAKE_CURRENT_BINARY_DIR}/forge-dashboard-npm.stamp)
-  add_custom_command(
-    OUTPUT ${_forge_npm_stamp}
-    # --cache pins the store inside the build tree so a dashboard build never
-    # writes to ~/.npm (read-only CI containers) and never pollutes the repo.
-    COMMAND ${CMAKE_COMMAND} -E env npm ci --prefix ${_forge_web_dir} -- --cache
-            ${CMAKE_CURRENT_BINARY_DIR}/npm-cache
-    COMMAND ${CMAKE_COMMAND} -E touch ${_forge_npm_stamp}
-    WORKING_DIRECTORY ${_forge_web_dir}
-    DEPENDS ${_forge_web_dir}/package.json ${_forge_web_dir}/package-lock.json
-    COMMENT "npm ci (web dashboard dependencies)"
-    VERBATIM)
-  add_custom_target(forge-dashboard-deps DEPENDS ${_forge_npm_stamp})
+  if(FORGE_DASHBOARD_BUILDER STREQUAL "portable")
+    # One dependency set (tools/web-build) serves both frontends.
+    find_program(FORGE_NODE_EXECUTABLE NAMES node nodejs REQUIRED)
+    set(_forge_webbuild_dir ${CMAKE_CURRENT_SOURCE_DIR}/tools/web-build)
+    set(_forge_npm_stamp ${CMAKE_CURRENT_BINARY_DIR}/forge-web-build-npm.stamp)
+    add_custom_command(
+      OUTPUT ${_forge_npm_stamp}
+      COMMAND npm ci --prefix ${_forge_webbuild_dir} --cache ${FORGE_NPM_CACHE}
+              --no-audit --no-fund ${FORGE_NPM_CI_ARGS}
+      COMMAND ${CMAKE_COMMAND} -E touch ${_forge_npm_stamp}
+      WORKING_DIRECTORY ${_forge_webbuild_dir}
+      DEPENDS ${_forge_webbuild_dir}/package.json
+              ${_forge_webbuild_dir}/package-lock.json
+      COMMENT "npm ci (tools/web-build dependencies)"
+      VERBATIM)
+    set(_forge_chat_npm_stamp ${_forge_npm_stamp})
+    add_custom_target(forge-dashboard-deps DEPENDS ${_forge_npm_stamp})
+    add_custom_target(forge-chat-deps)
+    add_dependencies(forge-chat-deps forge-dashboard-deps)
+  else()
+    set(_forge_npm_stamp ${CMAKE_CURRENT_BINARY_DIR}/forge-dashboard-npm.stamp)
+    add_custom_command(
+      OUTPUT ${_forge_npm_stamp}
+      # --cache pins the store inside the build tree so a dashboard build never
+      # writes to ~/.npm (read-only CI containers) and never pollutes the repo.
+      COMMAND ${CMAKE_COMMAND} -E env npm ci --prefix ${_forge_web_dir} -- --cache
+              ${FORGE_NPM_CACHE} ${FORGE_NPM_CI_ARGS}
+      COMMAND ${CMAKE_COMMAND} -E touch ${_forge_npm_stamp}
+      WORKING_DIRECTORY ${_forge_web_dir}
+      DEPENDS ${_forge_web_dir}/package.json ${_forge_web_dir}/package-lock.json
+      COMMENT "npm ci (web dashboard dependencies)"
+      VERBATIM)
+    add_custom_target(forge-dashboard-deps DEPENDS ${_forge_npm_stamp})
+  endif()
   # Every frontend source file is an explicit build dependency.
   #
   # An explicit list, not file(GLOB_RECURSE ... CONFIGURE_DEPENDS). The
@@ -528,20 +562,33 @@ if(FORGE_BUILD_DASHBOARD AND FORGE_NPM_EXECUTABLE)
       ${_forge_web_dir}/src/components/StatTile.vue
       ${_forge_web_dir}/src/components/ThemeSlider.vue
       ${_forge_web_dir}/src/components/TimeSeriesChart.vue)
-  add_custom_command(
-    OUTPUT ${_forge_web_dist}/index.html
-    # --outDir sends the bundle into the build tree so a `npm run build` never
-    # leaves generated files in the source checkout. --emptyOutDir is what
-    # suppresses Vite's interactive confirmation for an outDir outside the
-    # project root, which would otherwise hang a non-interactive build.
-    COMMAND ${CMAKE_COMMAND} -E env npm run build -- --outDir ${_forge_web_dist}
-            --emptyOutDir
-    WORKING_DIRECTORY ${_forge_web_dir}
-    DEPENDS ${_forge_npm_stamp} ${_forge_web_sources}
-    COMMENT "npm run build (web dashboard)"
-    VERBATIM)
+  if(FORGE_DASHBOARD_BUILDER STREQUAL "portable")
+    add_custom_command(
+      OUTPUT ${_forge_web_dist}/index.html
+      COMMAND ${FORGE_NODE_EXECUTABLE} ${_forge_webbuild_dir}/build.mjs
+              ${_forge_web_dir} ${_forge_web_dist}
+      WORKING_DIRECTORY ${_forge_webbuild_dir}
+      DEPENDS ${_forge_npm_stamp} ${_forge_web_sources}
+              ${_forge_webbuild_dir}/build.mjs
+      COMMENT "tools/web-build (web dashboard)"
+      VERBATIM)
+  else()
+    add_custom_command(
+      OUTPUT ${_forge_web_dist}/index.html
+      # --outDir sends the bundle into the build tree so a `npm run build` never
+      # leaves generated files in the source checkout. --emptyOutDir is what
+      # suppresses Vite's interactive confirmation for an outDir outside the
+      # project root, which would otherwise hang a non-interactive build.
+      COMMAND ${CMAKE_COMMAND} -E env npm run build -- --outDir ${_forge_web_dist}
+              --emptyOutDir
+      WORKING_DIRECTORY ${_forge_web_dir}
+      DEPENDS ${_forge_npm_stamp} ${_forge_web_sources}
+      COMMENT "npm run build (web dashboard)"
+      VERBATIM)
+  endif()
   add_custom_target(forge-dashboard-assets ALL
                     DEPENDS ${_forge_web_dist}/index.html)
+  add_dependencies(forge-dashboard-assets forge-dashboard-deps)
 
   set(_forge_dashboard_assets_src
       ${CMAKE_CURRENT_BINARY_DIR}/dashboard_assets.cpp)
@@ -563,17 +610,19 @@ if(FORGE_BUILD_DASHBOARD AND FORGE_NPM_EXECUTABLE)
     VERBATIM)
 
   # ---- chat UI: npm ci + build + embed (mirrors the dashboard pipeline) ----
-  set(_forge_chat_npm_stamp ${CMAKE_CURRENT_BINARY_DIR}/forge-chat-npm.stamp)
-  add_custom_command(
-    OUTPUT ${_forge_chat_npm_stamp}
-    COMMAND ${CMAKE_COMMAND} -E env npm ci --prefix ${_forge_chat_dir} --
-            --cache ${CMAKE_CURRENT_BINARY_DIR}/npm-cache
-    COMMAND ${CMAKE_COMMAND} -E touch ${_forge_chat_npm_stamp}
-    WORKING_DIRECTORY ${_forge_chat_dir}
-    DEPENDS ${_forge_chat_dir}/package.json ${_forge_chat_dir}/package-lock.json
-    COMMENT "npm ci (web chat UI dependencies)"
-    VERBATIM)
-  add_custom_target(forge-chat-deps DEPENDS ${_forge_chat_npm_stamp})
+  if(NOT FORGE_DASHBOARD_BUILDER STREQUAL "portable")
+    set(_forge_chat_npm_stamp ${CMAKE_CURRENT_BINARY_DIR}/forge-chat-npm.stamp)
+    add_custom_command(
+      OUTPUT ${_forge_chat_npm_stamp}
+      COMMAND ${CMAKE_COMMAND} -E env npm ci --prefix ${_forge_chat_dir} --
+              --cache ${FORGE_NPM_CACHE} ${FORGE_NPM_CI_ARGS}
+      COMMAND ${CMAKE_COMMAND} -E touch ${_forge_chat_npm_stamp}
+      WORKING_DIRECTORY ${_forge_chat_dir}
+      DEPENDS ${_forge_chat_dir}/package.json ${_forge_chat_dir}/package-lock.json
+      COMMENT "npm ci (web chat UI dependencies)"
+      VERBATIM)
+    add_custom_target(forge-chat-deps DEPENDS ${_forge_chat_npm_stamp})
+  endif()
 
   set(_forge_chat_sources
       ${_forge_chat_dir}/index.html
@@ -600,16 +649,29 @@ if(FORGE_BUILD_DASHBOARD AND FORGE_NPM_EXECUTABLE)
       ${_forge_chat_dir}/src/components/SettingsPanel.vue
       ${_forge_chat_dir}/src/components/ThinkingIndicator.vue
       ${_forge_chat_dir}/src/components/TopBar.vue)
-  add_custom_command(
-    OUTPUT ${_forge_chat_dist}/index.html
-    COMMAND ${CMAKE_COMMAND} -E env npm run build -- --outDir
-            ${_forge_chat_dist} --emptyOutDir
-    WORKING_DIRECTORY ${_forge_chat_dir}
-    DEPENDS ${_forge_chat_npm_stamp} ${_forge_chat_sources}
-    COMMENT "npm run build (web chat UI)"
-    VERBATIM)
+  if(FORGE_DASHBOARD_BUILDER STREQUAL "portable")
+    add_custom_command(
+      OUTPUT ${_forge_chat_dist}/index.html
+      COMMAND ${FORGE_NODE_EXECUTABLE} ${_forge_webbuild_dir}/build.mjs
+              ${_forge_chat_dir} ${_forge_chat_dist}
+      WORKING_DIRECTORY ${_forge_webbuild_dir}
+      DEPENDS ${_forge_chat_npm_stamp} ${_forge_chat_sources}
+              ${_forge_webbuild_dir}/build.mjs
+      COMMENT "tools/web-build (web chat UI)"
+      VERBATIM)
+  else()
+    add_custom_command(
+      OUTPUT ${_forge_chat_dist}/index.html
+      COMMAND ${CMAKE_COMMAND} -E env npm run build -- --outDir
+              ${_forge_chat_dist} --emptyOutDir
+      WORKING_DIRECTORY ${_forge_chat_dir}
+      DEPENDS ${_forge_chat_npm_stamp} ${_forge_chat_sources}
+      COMMENT "npm run build (web chat UI)"
+      VERBATIM)
+  endif()
   add_custom_target(forge-chat-assets ALL
                     DEPENDS ${_forge_chat_dist}/index.html)
+  add_dependencies(forge-chat-assets forge-chat-deps)
 
   add_custom_command(
     OUTPUT ${_forge_chat_assets_src}
@@ -635,7 +697,8 @@ else()
       WARNING
         "FORGE_BUILD_DASHBOARD=ON but npm was not found. Building without the "
         "web frontend: /api/metrics will still work, /dashboard/ will explain "
-        "how to rebuild. Install Node.js >= 18 and reconfigure.")
+        "how to rebuild. Install Node.js (>= 20.19 for the vite builder, >= 18 for "
+        "-DFORGE_DASHBOARD_BUILDER=portable) and reconfigure.")
   else()
     message(
       STATUS
