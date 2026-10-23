@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <thread>
@@ -142,6 +143,13 @@ bool GgufModel::load(const std::string& path) {
         close();
         return false;
     }
+    // The whole file is mapped at once, so it must fit in size_t (a 32-bit
+    // host would otherwise silently map only st_size mod 4 GiB bytes).
+    if (static_cast<uint64_t>(sb.st_size) > std::numeric_limits<size_t>::max()) {
+        LOG_ERROR("GGUF file is too large to map in this process's address space: " + path);
+        close();
+        return false;
+    }
     mapped_size_ = static_cast<size_t>(sb.st_size);
 
     mapped_data_ = forge_mmap(nullptr, mapped_size_, PROT_READ, MAP_PRIVATE, fd_, 0);
@@ -178,6 +186,16 @@ bool GgufModel::load(const std::string& path) {
         offset += 4;
         tensor_count = tc;
         metadata_kv_count = mc;
+    }
+
+    // Every tensor and KV entry takes at least one byte of the file, so larger
+    // counts are corrupt. Checking here also keeps them from being truncated
+    // when used as container sizes on 32-bit hosts.
+    if (tensor_count > mapped_size_ || metadata_kv_count > mapped_size_) {
+        LOG_ERROR("GGUF header has implausible counts: tensors=" + std::to_string(tensor_count) +
+                  " kv=" + std::to_string(metadata_kv_count));
+        close();
+        return false;
     }
 
     LOG_INFO("GGUF version=" + std::to_string(version) +
@@ -279,6 +297,13 @@ bool GgufModel::load(const std::string& path) {
             uint64_t arr_len;
             std::memcpy(&arr_len, data + offset, 8);
             offset += 8;
+            // Each element takes at least one byte; a longer array is corrupt
+            // (and would be truncated by std::vector's size_t on 32-bit).
+            if (offset > mapped_size_ || arr_len > mapped_size_ - offset) {
+                LOG_ERROR("GGUF array length out of range for key: " + key);
+                close();
+                return false;
+            }
 
             // Store INT32 arrays for MRoPE sections etc.
             if (arr_type == 5) {  // INT32 array
