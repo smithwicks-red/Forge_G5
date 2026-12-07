@@ -1,0 +1,70 @@
+// Host-side check (big-endian ppc64 under qemu): vector-epilogue K-quant GEMMs
+// (Q4_K, Q5_K, Q6_K; decode and tiled prefill) against the original
+// scalar-epilogue block dots.
+#include "operators/cpu/arch/ppc64/gemm.h"
+#include <cstdio>
+#include <random>
+#include <cmath>
+using namespace forge::cpu;
+
+static uint16_t f2h(float f) {
+    uint32_t x; std::memcpy(&x, &f, 4);
+    uint32_t sign = (x >> 16) & 0x8000; int e = ((x >> 23) & 0xff) - 127 + 15; uint32_t m = x & 0x7fffff;
+    if (e >= 31) return sign | 0x7bff;
+    if (e <= 0) { if (e < -10) return sign; m |= 0x800000; int sh = 14 - e; uint32_t r = m >> sh; if ((m >> (sh - 1)) & 1) r++; return sign | r; }
+    uint32_t r = (e << 10) | (m >> 13); if (m & 0x1000) r++; return sign | r;
+}
+static void put_half(uint8_t* p, float f) { uint16_t h = f2h(f); std::memcpy(p, &h, 2); }
+std::mt19937 rng(777);
+static float urand(float a, float b) { return std::uniform_real_distribution<float>(a, b)(rng); }
+
+struct Fmt { const char* name; int BB; int d_off; int dmin_off; KQuantBlockDot ref; KQuantBlockVec vec; };
+
+template <KQuantBlockDot R> static void ref_gemm(const float* a, const uint8_t* w, float* o, int M, int K, int N, int bb) {
+    gemm_kquant_ppc<R>(a, w, o, M, K, N, bb);
+}
+
+int main() {
+    int fails = 0;
+    struct Case { const char* name; int BB; int d_off; int dmin_off;
+                  void (*ref)(const float*, const uint8_t*, float*, int, int, int, int);
+                  void (*vec)(const float*, const uint8_t*, float*, int, int, int, int); };
+    Case cases[] = {
+        {"q4_K", 144, 0, 2, ref_gemm<dot_q4_K_block_ppc>, gemm_kquant_vepi<q4_K_block_vepi>},
+        {"q5_K", 176, 0, 2, ref_gemm<dot_q5_K_block_ppc>, gemm_kquant_vepi<q5_K_block_vepi>},
+        {"q6_K", 210, 208, -1, ref_gemm<dot_q6_K_block_ppc>, gemm_kquant_vepi<q6_K_block_vepi>},
+    };
+    for (const Case& c : cases) {
+        double worst = 0;
+        for (int K : {256, 512, 2560, 4864 / 256 * 256}) {
+            for (int M : {1, 2, 33, 40}) {
+                int N = 37, nb = K / 256;
+                std::vector<uint8_t> w((size_t)N * nb * c.BB + 64);
+                uint8_t* wp = w.data() + ((K / 256) & 1) * 2;   // 2-byte misalignment on some
+                for (size_t i = 0; i < (size_t)N * nb * c.BB; ++i) wp[i] = rng() & 0xff;
+                for (int b = 0; b < N * nb; ++b) {
+                    uint8_t* x = wp + (size_t)b * c.BB;
+                    put_half(x + c.d_off, (b % 9 == 0) ? urand(-1e-6f, 1e-6f) : urand(-0.02f, 0.02f));
+                    if (c.dmin_off >= 0) put_half(x + c.dmin_off, urand(-0.02f, 0.02f));
+                }
+                std::vector<float> a((size_t)M * K), r((size_t)M * N), v((size_t)M * N);
+                for (auto& x : a) x = urand(-3.f, 3.f);
+                c.ref(a.data(), wp, r.data(), M, K, N, c.BB);
+                c.vec(a.data(), wp, v.data(), M, K, N, c.BB);
+                // scale for the relative error: sum of |terms| is unknown; use row RMS
+                double rms = 1e-6;
+                for (float x : r) rms += (double)x * x;
+                rms = std::sqrt(rms / r.size());
+                for (size_t i = 0; i < r.size(); ++i) {
+                    double e = std::fabs((double)r[i] - v[i]) / rms;
+                    if (e > worst) worst = e;
+                }
+            }
+        }
+        bool ok = worst < 2e-5;
+        printf("%s: max err / rms %.2e  %s\n", c.name, worst, ok ? "OK" : "FAIL");
+        if (!ok) fails++;
+    }
+    printf(fails ? "FAILED\n" : "ALL OK\n");
+    return fails != 0;
+}

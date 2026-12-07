@@ -251,6 +251,212 @@ static inline float dot_q6_K_block_ppc(const uint8_t* x, const int8_t* q8, const
     return ppc_half_at(x + 208) * (float)acc;
 }
 
+// ============================================================================
+// Vector-epilogue K-quant blocks (big-endian AltiVec: G4/G5).
+//
+// The block dots above reduce every 16- or 32-element sub-block to a GPR
+// (vsumsws + vec_extract), decode the scales in GPRs and convert to float
+// through memory: 8-16 store/load round trips per block, each a load-hit-
+// store on the PowerPC 970. These keep the sub-block partials in vector
+// registers (transpose-reduced four at a time), decode scales/minimums with
+// vperm/shift/mask, apply the bsums corrections as vectors and return the
+// block's contribution as a float vector (summed across lanes once per row).
+// ============================================================================
+#if !defined(__LITTLE_ENDIAN__)
+#    define FORGE_PPC_KQ_VEPI 1
+
+// *p broadcast to all four lanes (lvewx + lvsl/vperm + vspltw; no GPR).
+static inline __vector float ppc_splat_f32_at(const float* p) {
+    __vector float v = vec_lde(0, p);
+    v = vec_perm(v, v, vec_lvsl(0, p));
+    return vec_splat(v, 0);
+}
+
+static inline __vector float ppc_u32_to_f32(__vector unsigned int v) {
+    return vec_ctf((__vector signed int)v, 0);
+}
+
+// d, dmin (fp16 at x, x + 2) and the 8 + 8 six-bit scales/mins of Q4_K/Q5_K
+// (12 bytes at x + 4), all from the block's first 16 bytes.
+struct kq4_scales {
+    __vector float d, dmin, sc_a, sc_b, mn_a, mn_b;
+};
+static inline kq4_scales decode_kq4_head(const uint8_t* x) {
+    const __vector unsigned char v = ppc_load(x);
+    const __vector unsigned char z8 = vec_splats((unsigned char)0);
+    // sc0..3 = b0..3 & 63, sc4..7 = (b8..11 & 15) | (b0..3 >> 6) << 4,
+    // mn0..3 = b4..7 & 63, mn4..7 = (b8..11 >> 4) | (b4..7 >> 6) << 4,
+    // with b_i = scales[i] = v[4 + i]. Lanes 0-7: sc, lanes 8-15: mn.
+    const __vector unsigned char pl = {4, 5, 6, 7, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15};
+    const __vector unsigned char ph = {16, 16, 16, 16, 4, 5, 6, 7, 16, 16, 16, 16, 8, 9, 10, 11};
+    const __vector unsigned char sh = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4};
+    const __vector unsigned char mk = {63, 63, 63, 63, 15, 15, 15, 15, 63, 63, 63, 63, 15, 15, 15, 15};
+    const __vector unsigned char lo = vec_and(vec_sr(vec_perm(v, z8, pl), sh), mk);
+    const __vector unsigned char hi =
+        vec_sl(vec_sr(vec_perm(v, z8, ph), vec_splats((unsigned char)6)), vec_splats((unsigned char)4));
+    const __vector unsigned char scm = vec_or(lo, hi);
+    const __vector unsigned short z16 = vec_splats((unsigned short)0);
+    const __vector unsigned short sc16 = (__vector unsigned short)vec_mergeh(z8, scm);
+    const __vector unsigned short mn16 = (__vector unsigned short)vec_mergel(z8, scm);
+    kq4_scales r;
+    r.sc_a = ppc_u32_to_f32((__vector unsigned int)vec_mergeh(z16, sc16));
+    r.sc_b = ppc_u32_to_f32((__vector unsigned int)vec_mergel(z16, sc16));
+    r.mn_a = ppc_u32_to_f32((__vector unsigned int)vec_mergeh(z16, mn16));
+    r.mn_b = ppc_u32_to_f32((__vector unsigned int)vec_mergel(z16, mn16));
+    const __vector unsigned int w = (__vector unsigned int)v;
+    const __vector float f = ppc_half_bits_to_f32(
+        vec_mergeh(vec_sr(w, vec_splats(16u)), vec_and(w, vec_splats(0xFFFFu))));
+    r.d = vec_splat(f, 0);
+    r.dmin = vec_splat(f, 1);
+    return r;
+}
+
+// d * sum_j sc_j * S_j - dmin * sum_j mn_j * (bsums[2j] + bsums[2j + 1]).
+static inline __vector float kq4_finish(const kq4_scales& h, __vector signed int s_lo,
+                                        __vector signed int s_hi, const int16_t* bsums) {
+    const __vector float nzero = vec_splats(-0.0f);
+    const __vector signed int zero = vec_splats(0);
+    const __vector signed int p_lo = vec_sum4s(vec_ld(0, bsums), zero);
+    const __vector signed int p_hi = vec_sum4s(vec_ld(16, bsums), zero);
+    const __vector float sc = vec_madd(vec_ctf(s_hi, 0), h.sc_b, vec_madd(vec_ctf(s_lo, 0), h.sc_a, nzero));
+    const __vector float mn = vec_madd(vec_ctf(p_hi, 0), h.mn_b, vec_madd(vec_ctf(p_lo, 0), h.mn_a, nzero));
+    return vec_nmsub(h.dmin, mn, vec_madd(h.d, sc, nzero));
+}
+
+static inline __vector signed int msum32_u8(__vector unsigned char u0, __vector unsigned char u1,
+                                            const int8_t* q8) {
+    return ppc_msum_u8s8(u1, ppc_load_aligned(q8 + 16),
+                         ppc_msum_u8s8(u0, ppc_load_aligned(q8), vec_splats(0)));
+}
+
+static inline __vector float q4_K_block_vepi(const uint8_t* x, const int8_t* q8, const int16_t* bsums) {
+    const kq4_scales h = decode_kq4_head(x);
+    const __vector unsigned char m4 = vec_splats((unsigned char)0x0F);
+    const __vector unsigned char s4 = vec_splats((unsigned char)4);
+    __vector signed int s[8];
+    for (int j = 0; j < 4; ++j) {
+        const __vector unsigned char b0 = ppc_load(x + 16 + 32 * j);
+        const __vector unsigned char b1 = ppc_load(x + 16 + 32 * j + 16);
+        s[2 * j] = msum32_u8(vec_and(b0, m4), vec_and(b1, m4), q8 + 64 * j);
+        s[2 * j + 1] = msum32_u8(vec_sr(b0, s4), vec_sr(b1, s4), q8 + 64 * j + 32);
+    }
+    return kq4_finish(h, ppc_reduce4_i32(s[0], s[1], s[2], s[3]),
+                      ppc_reduce4_i32(s[4], s[5], s[6], s[7]), bsums);
+}
+
+static inline __vector float q5_K_block_vepi(const uint8_t* x, const int8_t* q8, const int16_t* bsums) {
+    const kq4_scales h = decode_kq4_head(x);
+    const __vector unsigned char m4 = vec_splats((unsigned char)0x0F);
+    const __vector unsigned char s4 = vec_splats((unsigned char)4);
+    const __vector unsigned char one = vec_splats((unsigned char)1);
+    const __vector unsigned char h0 = ppc_load(x + 16);
+    const __vector unsigned char h1 = ppc_load(x + 32);
+    __vector signed int s[8];
+    for (int j = 0; j < 4; ++j) {
+        const __vector unsigned char sl = vec_splats((unsigned char)(2 * j));
+        const __vector unsigned char sh = vec_splats((unsigned char)(2 * j + 1));
+        const __vector unsigned char b0 = ppc_load(x + 48 + 32 * j);
+        const __vector unsigned char b1 = ppc_load(x + 48 + 32 * j + 16);
+        const __vector unsigned char lo0 = vec_or(vec_and(b0, m4), vec_sl(vec_and(vec_sr(h0, sl), one), s4));
+        const __vector unsigned char lo1 = vec_or(vec_and(b1, m4), vec_sl(vec_and(vec_sr(h1, sl), one), s4));
+        const __vector unsigned char hi0 = vec_or(vec_sr(b0, s4), vec_sl(vec_and(vec_sr(h0, sh), one), s4));
+        const __vector unsigned char hi1 = vec_or(vec_sr(b1, s4), vec_sl(vec_and(vec_sr(h1, sh), one), s4));
+        s[2 * j] = msum32_u8(lo0, lo1, q8 + 64 * j);
+        s[2 * j + 1] = msum32_u8(hi0, hi1, q8 + 64 * j + 32);
+    }
+    return kq4_finish(h, ppc_reduce4_i32(s[0], s[1], s[2], s[3]),
+                      ppc_reduce4_i32(s[4], s[5], s[6], s[7]), bsums);
+}
+
+// Q6_K: 16 sub-blocks of 16; t[k] = partials of sub-block k (scale sc[k]).
+static inline __vector float q6_K_block_vepi(const uint8_t* x, const int8_t* q8, const int16_t* bsums) {
+    const __vector unsigned char m4 = vec_splats((unsigned char)0x0F);
+    const __vector unsigned char m3 = vec_splats((unsigned char)3);
+    const __vector unsigned char s2 = vec_splats((unsigned char)2);
+    const __vector unsigned char s4 = vec_splats((unsigned char)4);
+    const __vector unsigned char s6 = vec_splats((unsigned char)6);
+    const __vector signed int zero = vec_splats(0);
+    const __vector float nzero = vec_splats(-0.0f);
+    __vector signed int t[16];
+    for (int half = 0; half < 2; ++half) {
+        const uint8_t* ql = x + 64 * half;
+        const uint8_t* qh = x + 128 + 32 * half;
+        const int8_t* q = q8 + 128 * half;
+        for (int g = 0; g < 2; ++g) {
+            const int l0 = 16 * g;
+            const __vector unsigned char a = ppc_load(ql + l0);
+            const __vector unsigned char b = ppc_load(ql + 32 + l0);
+            const __vector unsigned char hb = ppc_load(qh + l0);
+            const __vector unsigned char u1 = vec_or(vec_and(a, m4), vec_sl(vec_and(hb, m3), s4));
+            const __vector unsigned char u2 = vec_or(vec_and(b, m4), vec_sl(vec_and(vec_sr(hb, s2), m3), s4));
+            const __vector unsigned char u3 = vec_or(vec_sr(a, s4), vec_sl(vec_and(vec_sr(hb, s4), m3), s4));
+            const __vector unsigned char u4 = vec_or(vec_sr(b, s4), vec_sl(vec_sr(hb, s6), s4));
+            const int k = 8 * half + g;
+            t[k + 0] = ppc_msum_u8s8(u1, ppc_load_aligned(q + l0), zero);
+            t[k + 2] = ppc_msum_u8s8(u2, ppc_load_aligned(q + 32 + l0), zero);
+            t[k + 4] = ppc_msum_u8s8(u3, ppc_load_aligned(q + 64 + l0), zero);
+            t[k + 6] = ppc_msum_u8s8(u4, ppc_load_aligned(q + 96 + l0), zero);
+        }
+    }
+    const __vector signed short bs_a = vec_ld(0, bsums);
+    const __vector signed short bs_b = vec_ld(16, bsums);
+    const __vector signed char sc8 = ppc_load(reinterpret_cast<const int8_t*>(x + 192));
+    const __vector signed short sc_a = vec_unpackh(sc8);
+    const __vector signed short sc_b = vec_unpackl(sc8);
+    const __vector unsigned int five = vec_splats(5u);
+    const __vector signed int bsq[4] = {vec_unpackh(bs_a), vec_unpackl(bs_a), vec_unpackh(bs_b),
+                                        vec_unpackl(bs_b)};
+    const __vector signed int scq[4] = {vec_unpackh(sc_a), vec_unpackl(sc_a), vec_unpackh(sc_b),
+                                        vec_unpackl(sc_b)};
+    __vector float acc = nzero;
+    for (int qd = 0; qd < 4; ++qd) {
+        const __vector signed int sq =
+            ppc_reduce4_i32(t[4 * qd], t[4 * qd + 1], t[4 * qd + 2], t[4 * qd + 3]);
+        // unsigned 6-bit values: the -32 comes off through the bsums
+        const __vector signed int dq = vec_sub(sq, vec_sl(bsq[qd], five));
+        acc = vec_madd(vec_ctf(dq, 0), vec_ctf(scq[qd], 0), acc);
+    }
+    const __vector unsigned short hd = ppc_lde_half_lane0(x + 208);
+    const __vector float d = vec_splat(ppc_half_bits_to_f32((__vector unsigned int)vec_mergeh(
+                                           vec_splats((unsigned short)0), hd)), 0);
+    return vec_madd(d, acc, nzero);
+}
+
+using KQuantBlockVec = __vector float (*)(const uint8_t*, const int8_t*, const int16_t*);
+
+// Same contract as gemm_kquant_ppc. Rows of weights and activations are
+// tiled (32 x 32) so a weight tile is reused across a tile of prompt rows
+// while both stay in L2.
+template <KQuantBlockVec BlockVec>
+static void gemm_kquant_vepi(const float* a, const uint8_t* w, float* out, int M, int K, int N,
+                             int block_bytes) {
+    const activations_q8_K q8(a, M, K);
+    const int nb = q8.nb;
+    const size_t row_bytes = (size_t)nb * block_bytes;
+    const int MT = 32, NT = 32;
+    cpu::parallel_for_chunks(N, M == 1 ? 4 : NT, [&](int n0, int n1) {
+        for (int nt = n0; nt < n1; nt += NT) {
+            const int nt1 = nt + NT < n1 ? nt + NT : n1;
+            for (int mt = 0; mt < M; mt += MT) {
+                const int mt1 = mt + MT < M ? mt + MT : M;
+                for (int n = nt; n < nt1; ++n) {
+                    const uint8_t* row = w + (size_t)n * row_bytes;
+                    for (int m = mt; m < mt1; ++m) {
+                        const float* dm = q8.d.data() + (size_t)m * nb;
+                        __vector float acc = vec_splats(0.0f);
+                        for (int i = 0; i < nb; ++i)
+                            acc = vec_madd(BlockVec(row + (size_t)i * block_bytes, q8.q(m, i),
+                                                    q8.bs(m, i)),
+                                           ppc_splat_f32_at(dm + i), acc);
+                        out[(size_t)m * N + n] = ppc_hsum_f32(acc);
+                    }
+                }
+            }
+        }
+    });
+}
+#endif  // !__LITTLE_ENDIAN__
+
 using KQuantBlockDot = float (*)(const uint8_t*, const int8_t*, const int16_t*);
 
 template <KQuantBlockDot BlockDot>
@@ -280,13 +486,25 @@ static void gemm_q3_K_vsx(const float* a, const uint8_t* w, float* o, int M, int
     gemm_kquant_ppc<dot_q3_K_block_ppc>(a, w, o, M, K, N, 110);
 }
 static void gemm_q4_K_vsx(const float* a, const uint8_t* w, float* o, int M, int K, int N) {
+#ifdef FORGE_PPC_KQ_VEPI
+    gemm_kquant_vepi<q4_K_block_vepi>(a, w, o, M, K, N, 144);
+#else
     gemm_kquant_ppc<dot_q4_K_block_ppc>(a, w, o, M, K, N, 144);
+#endif
 }
 static void gemm_q5_K_vsx(const float* a, const uint8_t* w, float* o, int M, int K, int N) {
+#ifdef FORGE_PPC_KQ_VEPI
+    gemm_kquant_vepi<q5_K_block_vepi>(a, w, o, M, K, N, 176);
+#else
     gemm_kquant_ppc<dot_q5_K_block_ppc>(a, w, o, M, K, N, 176);
+#endif
 }
 static void gemm_q6_K_vsx(const float* a, const uint8_t* w, float* o, int M, int K, int N) {
+#ifdef FORGE_PPC_KQ_VEPI
+    gemm_kquant_vepi<q6_K_block_vepi>(a, w, o, M, K, N, 210);
+#else
     gemm_kquant_ppc<dot_q6_K_block_ppc>(a, w, o, M, K, N, 210);
+#endif
 }
 
 #endif // USE_ALTIVEC
