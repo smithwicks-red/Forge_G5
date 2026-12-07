@@ -8,8 +8,11 @@ M=${1:?model path}; shift
 mkdir -p g5/results
 OUT=g5/results/$(date +%Y%m%d-%H%M%S)-$(basename "$M" .gguf).txt
 {
-  echo "commit: $(git rev-parse --short HEAD) $(git log -1 --format=%s)"
-  echo "dirty:  $(git status --porcelain | grep -v '^??' | wc -l | tr -d ' ') files"
+  if command -v git >/dev/null 2>&1 && [ -d .git ]; then
+    echo "commit: $(git rev-parse --short HEAD) $(git log -1 --format=%s)"
+  else
+    echo "commit: $(sed 's/.*"sha": *"\([0-9a-f]\{10\}\).*/\1/' .commit 2>/dev/null)"
+  fi
   echo "build:  $(cat $BUILD/.g5stamp 2>/dev/null)"
   echo "model:  $M"
   echo "date:   $(date)"
