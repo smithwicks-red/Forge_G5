@@ -75,36 +75,68 @@ void Qwen35LinearAttention::gated_delta_net_step(const float* q, const float* k,
         const float* v_h = v + hv * head_v_dim;
         float g = std::exp(gate[hv]);
         float b = beta[hv];
-
-        for (int i = 0; i < head_v_dim * head_v_dim; ++i) {
-            S[i] *= g;
-        }
-
-        // delta = (v - S^T @ k) * beta, 采用 llama.cpp 的 sk[i] = sum_j(S[j,i] * k[j]) 约定
-        std::vector<float> delta(head_v_dim);
-        for (int i = 0; i < head_v_dim; ++i) {
-            float sum = 0.0f;
-            for (int j = 0; j < head_k_dim; ++j) {
-                sum += S[j * head_v_dim + i] * k_h[j];
-            }
-            delta[i] = (v_h[i] - sum) * b;
-        }
-
-        // S[j,i] += k[j] * delta[i]
-        for (int j = 0; j < head_v_dim; ++j) {
-            for (int i = 0; i < head_k_dim; ++i) {
-                S[j * head_v_dim + i] += k_h[j] * delta[i];
-            }
-        }
-
-        // o[i] = sum_j(S[j,i] * q[j]) * scale
         float* o = output + hv * head_v_dim;
-        for (int i = 0; i < head_v_dim; ++i) {
-            float sum = 0.0f;
-            for (int j = 0; j < head_k_dim; ++j) {
-                sum += S[j * head_v_dim + i] * q_h[j];
+
+        if (head_k_dim != head_v_dim || head_v_dim > 512) {
+            // Reference form (kept for unusual head shapes).
+            for (int i = 0; i < head_v_dim * head_v_dim; ++i)
+                S[i] *= g;
+            std::vector<float> delta(head_v_dim);
+            for (int i = 0; i < head_v_dim; ++i) {
+                float sum = 0.0f;
+                for (int j = 0; j < head_k_dim; ++j)
+                    sum += S[j * head_v_dim + i] * k_h[j];
+                delta[i] = (v_h[i] - sum) * b;
             }
-            o[i] = sum * scale;
+            for (int j = 0; j < head_v_dim; ++j)
+                for (int i = 0; i < head_k_dim; ++i)
+                    S[j * head_v_dim + i] += k_h[j] * delta[i];
+            for (int i = 0; i < head_v_dim; ++i) {
+                float sum = 0.0f;
+                for (int j = 0; j < head_k_dim; ++j)
+                    sum += S[j * head_v_dim + i] * q_h[j];
+                o[i] = sum * scale;
+            }
+            return;
+        }
+
+        // Row-wise, two passes over the state instead of four, no
+        // column-strided reductions and no per-head allocation. With
+        // S' = g*S + k delta^T (the updated state):
+        //   sk    = (g*S)^T k,   delta = (v - sk) * beta
+        //   o     = S'^T q * scale = ((g*S)^T q + delta * (k . q)) * scale
+        // Every inner loop runs along a contiguous state row, so it
+        // vectorizes (AltiVec on G4/G5) without reassociating any sum: each
+        // sk[i]/sq[i] still accumulates over j in the original order.
+        const int n = head_v_dim;
+        alignas(16) float sk[512];
+        alignas(16) float sq[512];
+        alignas(16) float delta[512];
+        for (int i = 0; i < n; ++i) {
+            sk[i] = 0.0f;
+            sq[i] = 0.0f;
+        }
+        float kq = 0.0f;
+        for (int j = 0; j < n; ++j) {
+            float* row = S + (size_t)j * n;
+            const float kj = k_h[j], qj = q_h[j];
+            kq += kj * qj;
+            for (int i = 0; i < n; ++i) {
+                const float sji = row[i] * g;
+                row[i] = sji;
+                sk[i] += sji * kj;
+                sq[i] += sji * qj;
+            }
+        }
+        for (int i = 0; i < n; ++i) {
+            delta[i] = (v_h[i] - sk[i]) * b;
+            o[i] = (sq[i] + delta[i] * kq) * scale;
+        }
+        for (int j = 0; j < n; ++j) {
+            float* row = S + (size_t)j * n;
+            const float kj = k_h[j];
+            for (int i = 0; i < n; ++i)
+                row[i] += kj * delta[i];
         }
         });
 }
