@@ -147,6 +147,66 @@ static inline float ppc_half_at(const uint8_t* p) {
     return ppc_half_to_float(h);
 }
 
+// ---------------------------------------------------------------------------
+// Register-file-friendly helpers for the PowerPC 970 (G5).
+//
+// The 970 has no direct moves between the GPR, FPR and vector register files:
+// vec_extract, int->float casts and memcpy-based bit casts all go through a
+// store and a dependent load, and a load that hits a store still in the store
+// queue is rejected and its dispatch group flushed (Apple TN2087, "load-hit-
+// store"). The helpers below keep per-block epilogues entirely in vector
+// registers so the inner loops never cross register files.
+// ---------------------------------------------------------------------------
+
+// Lane j = sum of the four lanes of s_j.
+static inline __vector signed int ppc_reduce4_i32(__vector signed int s0, __vector signed int s1,
+                                                  __vector signed int s2, __vector signed int s3) {
+    const __vector signed int a = vec_add(vec_mergeh(s0, s2), vec_mergel(s0, s2));
+    const __vector signed int b = vec_add(vec_mergeh(s1, s3), vec_mergel(s1, s3));
+    return vec_add(vec_mergeh(a, b), vec_mergel(a, b));
+}
+
+// Sum of the four float lanes (once per output, not per block).
+static inline float ppc_hsum_f32(__vector float v) {
+    v = vec_add(v, vec_sld(v, v, 8));
+    v = vec_add(v, vec_sld(v, v, 4));
+    return vec_extract(v, 0);
+}
+
+// The host-order fp16 at p (2-byte aligned) in halfword lane 0, via lvehx +
+// lvsl/vperm: memory -> vector register without touching a GPR.
+static inline __vector unsigned short ppc_lde_half_lane0(const uint8_t* p) {
+    const unsigned short* q = reinterpret_cast<const unsigned short*>(p);
+    const __vector unsigned short v = vec_lde(0, q);
+    return vec_perm(v, v, vec_lvsl(0, q));
+}
+
+// Four fp16 bit patterns (one per 32-bit lane, low half) -> float. Exact for
+// zero, subnormal and normal inputs; Inf/NaN are not handled (block scales
+// are always finite).
+static inline __vector float ppc_half_bits_to_f32(__vector unsigned int h) {
+    const __vector unsigned int em = vec_and(h, vec_splats(0x7FFFu));
+    const __vector unsigned int sign = vec_sl(vec_and(h, vec_splats(0x8000u)), vec_splats(16u));
+    // Normal: move exponent/mantissa into place and rebias 15 -> 127.
+    const __vector unsigned int norm = vec_add(vec_sl(em, vec_splats(13u)), vec_splats(112u << 23));
+    // Zero/subnormal: value = em * 2^-24, exact as a float (em < 2^10).
+    const __vector float sub = vec_ctf((__vector signed int)em, 24);
+    const __vector __bool int small = vec_cmplt(em, vec_splats(0x400u));
+    const __vector float mag = vec_sel((__vector float)norm, sub, small);
+    return (__vector float)vec_or((__vector unsigned int)mag, sign);
+}
+
+// The fp16 values at p0..p3 (host order, 2-byte aligned) as one float vector.
+static inline __vector float ppc_half4_to_f32(const uint8_t* p0, const uint8_t* p1,
+                                              const uint8_t* p2, const uint8_t* p3) {
+    const __vector unsigned short ab = vec_mergeh(ppc_lde_half_lane0(p0), ppc_lde_half_lane0(p1));
+    const __vector unsigned short cd = vec_mergeh(ppc_lde_half_lane0(p2), ppc_lde_half_lane0(p3));
+    const __vector unsigned short abcd =
+        (__vector unsigned short)vec_mergeh((__vector unsigned int)ab, (__vector unsigned int)cd);
+    return ppc_half_bits_to_f32(
+        (__vector unsigned int)vec_mergeh(vec_splats((unsigned short)0), abcd));
+}
+
 }  // namespace cpu
 }  // namespace forge
 

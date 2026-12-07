@@ -7,6 +7,7 @@
 #include <cstring>
 #include <cmath>
 #include <vector>
+#include <memory>
 
 #include "cpu/common/thread_pool.h"
 #include "../../common/quant_helpers.h"
@@ -213,48 +214,186 @@ static inline float dot_q8_0_row_ppc(const uint8_t* blk, const activations_q8_32
     return acc;
 }
 
+// ---------------------------------------------------------------------------
+// Vector-epilogue row dots (big-endian AltiVec: G4/G5).
+//
+// The row dots above finish every 32-element block in scalar code: vsumsws +
+// vec_extract (VR -> GPR), an fp16 bit cast and an int -> float conversion,
+// each a store/load round trip that the 970 punishes as a load-hit-store.
+// These process four blocks at a time and keep everything in vector
+// registers: the four blocks' int32 partials are transposed into one vector
+// of block sums, the activation-sum correction is applied as a vector, the
+// four fp16 scales are gathered with lvehx and converted in-register, and
+// the products accumulate in a float vector reduced once per row.
+//
+// BB = block bytes; Body(blk, a) returns the block's int32 partials;
+// SHIFT >= 0: value offset 2^SHIFT subtracted via the activation sums
+// (Q8_0 as u8: 128, Q4_0: 8, Q5_0: 16); SHIFT < 0: fp16 minimum at blk + 2
+// (Q4_1, Q5_1).
+// ---------------------------------------------------------------------------
+#if !defined(__LITTLE_ENDIAN__)
+#    define FORGE_PPC_VEC_EPILOGUE 1
+
+template <int BB, int SHIFT, typename Body>
+static inline float dot_q32_row_vepi(const uint8_t* blk, const activations_q8_32& q8, Body body) {
+    const int nb = q8.nb;
+    const int8_t* qa = q8.qs.data();
+    __vector float acc0 = vec_splats(0.0f);
+    __vector float acc1 = vec_splats(0.0f);
+    const __vector float nzero = vec_splats(-0.0f);
+    int i = 0;
+    for (; i + 4 <= nb; i += 4, blk += 4 * BB, qa += 128) {
+        const __vector signed int t = ppc_reduce4_i32(body(blk, qa), body(blk + BB, qa + 32),
+                                                      body(blk + 2 * BB, qa + 64),
+                                                      body(blk + 3 * BB, qa + 96));
+        const __vector signed int sums = vec_ld(0, q8.sum.data() + i);
+        const __vector float da = vec_ld(0, q8.d.data() + i);
+        const __vector float dw = ppc_half4_to_f32(blk, blk + BB, blk + 2 * BB, blk + 3 * BB);
+        if (SHIFT >= 0) {
+            const __vector signed int dot =
+                vec_sub(t, vec_sl(sums, vec_splats((unsigned int)(SHIFT < 0 ? 0 : SHIFT))));
+            acc0 = vec_madd(vec_ctf(dot, 0), vec_madd(dw, da, nzero), acc0);
+        } else {
+            const __vector float mw =
+                ppc_half4_to_f32(blk + 2, blk + BB + 2, blk + 2 * BB + 2, blk + 3 * BB + 2);
+            acc0 = vec_madd(vec_ctf(t, 0), vec_madd(dw, da, nzero), acc0);
+            acc1 = vec_madd(vec_ctf(sums, 0), vec_madd(mw, da, nzero), acc1);
+        }
+    }
+    float r = ppc_hsum_f32(vec_add(acc0, acc1));
+    for (; i < nb; ++i, blk += BB, qa += 32) {
+        const int dot = ppc_hsum_i32(body(blk, qa));
+        if (SHIFT >= 0)
+            r += ppc_half_at(blk) * q8.d[i] * (float)(dot - (q8.sum[i] << (SHIFT < 0 ? 0 : SHIFT)));
+        else
+            r += q8.d[i] * (ppc_half_at(blk) * (float)dot + ppc_half_at(blk + 2) * (float)q8.sum[i]);
+    }
+    return r;
+}
+
+static inline float dot_q8_0_row_vepi(const uint8_t* blk, const activations_q8_32& q8) {
+    return dot_q32_row_vepi<34, 7>(blk, q8, [](const uint8_t* b, const int8_t* a) {
+        // w + 128 as unsigned bytes: one vmsummbm per 16 values instead of
+        // vmulesb/vmulosb + two vsum4sbs; the 128 * sum(a) is removed per block.
+        const __vector unsigned char bias = vec_splats((unsigned char)0x80);
+        __vector signed int s =
+            ppc_msum_u8s8(vec_xor(ppc_load(b + 2), bias), ppc_load_aligned(a), vec_splats(0));
+        return ppc_msum_u8s8(vec_xor(ppc_load(b + 18), bias), ppc_load_aligned(a + 16), s);
+    });
+}
+
+static inline float dot_q4_0_row_vepi(const uint8_t* blk, const activations_q8_32& q8) {
+    return dot_q32_row_vepi<18, 3>(blk, q8, [](const uint8_t* b, const int8_t* a) {
+        const __vector unsigned char m4 = vec_splats((unsigned char)0x0F);
+        const __vector unsigned char v = ppc_load(b + 2);
+        __vector signed int s = ppc_msum_u8s8(vec_and(v, m4), ppc_load_aligned(a), vec_splats(0));
+        return ppc_msum_u8s8(vec_sr(v, vec_splats((unsigned char)4)), ppc_load_aligned(a + 16), s);
+    });
+}
+
+static inline float dot_q4_1_row_vepi(const uint8_t* blk, const activations_q8_32& q8) {
+    return dot_q32_row_vepi<20, -1>(blk, q8, [](const uint8_t* b, const int8_t* a) {
+        const __vector unsigned char m4 = vec_splats((unsigned char)0x0F);
+        const __vector unsigned char v = ppc_load(b + 4);
+        __vector signed int s = ppc_msum_u8s8(vec_and(v, m4), ppc_load_aligned(a), vec_splats(0));
+        return ppc_msum_u8s8(vec_sr(v, vec_splats((unsigned char)4)), ppc_load_aligned(a + 16), s);
+    });
+}
+
+template <int QH_OFF>
+static inline __vector signed int q5_partials_ppc(const uint8_t* b, const int8_t* a) {
+    const __vector unsigned char m4 = vec_splats((unsigned char)0x0F);
+    const __vector unsigned char h = ppc_load(b + QH_OFF);
+    const __vector unsigned char v = ppc_load(b + QH_OFF + 4);
+    __vector signed int s = ppc_msum_u8s8(vec_or(vec_and(v, m4), q5_high_bits(h, 0)),
+                                          ppc_load_aligned(a), vec_splats(0));
+    return ppc_msum_u8s8(vec_or(vec_sr(v, vec_splats((unsigned char)4)), q5_high_bits(h, 1)),
+                         ppc_load_aligned(a + 16), s);
+}
+
+static inline float dot_q5_0_row_vepi(const uint8_t* blk, const activations_q8_32& q8) {
+    return dot_q32_row_vepi<22, 4>(blk, q8, q5_partials_ppc<2>);
+}
+
+static inline float dot_q5_1_row_vepi(const uint8_t* blk, const activations_q8_32& q8) {
+    return dot_q32_row_vepi<24, -1>(blk, q8, q5_partials_ppc<4>);
+}
+
+#    define FORGE_PPC_ROWDOT(fmt) dot_##fmt##_row_vepi
+#else
+#    define FORGE_PPC_ROWDOT(fmt) dot_##fmt##_row_ppc
+#endif  // !__LITTLE_ENDIAN__
+
+// out[M, N] = a[M, K] * w[N, K]^T for the 32-element block formats.
+//
+// M == 1 (decode): split the N weight rows across the pool.
+// M > 1 (prefill): quantize every activation row once, then tile the work so
+// a tile of weight rows is reused against a tile of activation rows while
+// both are cache-resident. The old order (all of N for each m) streamed the
+// whole weight matrix from RAM once per prompt token, i.e. prefill cost the
+// same per token as decode.
 template <float (*RowDot)(const uint8_t*, const activations_q8_32&)>
 static inline void gemv_q32_transB_ppc(const float* a, const uint8_t* w, float* out, int M,
                                        int K, int N, int block_bytes) {
     const size_t row_bytes = (size_t)(K / 32) * block_bytes;
-    for (int m = 0; m < M; ++m) {
-        const activations_q8_32 q8(a + (size_t)m * K, K);
-        float* o_row = out + (size_t)m * N;
+    if (M == 1) {
+        const activations_q8_32 q8(a, K);
         cpu::parallel_for_chunks(N, 4, [&](int n0, int n1) {
             for (int n = n0; n < n1; ++n)
-                o_row[n] = RowDot(w + (size_t)n * row_bytes, q8);
+                out[n] = RowDot(w + (size_t)n * row_bytes, q8);
         });
+        return;
     }
+    std::vector<std::unique_ptr<activations_q8_32>> q8(M);
+    cpu::parallel_for(M, [&](int m) {
+        q8[m].reset(new activations_q8_32(a + (size_t)m * K, K));
+    });
+    // Tile sizes: ~32 rows of each side (K = 4864 -> ~170 KB of Q8_0 weights and
+    // ~160 KB of activations), well inside the 970's 512 KB - 1 MB L2.
+    const int MT = 32, NT = 32;
+    cpu::parallel_for_chunks(N, NT, [&](int n0, int n1) {
+        for (int nt = n0; nt < n1; nt += NT) {
+            const int nt1 = nt + NT < n1 ? nt + NT : n1;
+            for (int mt = 0; mt < M; mt += MT) {
+                const int mt1 = mt + MT < M ? mt + MT : M;
+                for (int n = nt; n < nt1; ++n) {
+                    const uint8_t* wr = w + (size_t)n * row_bytes;
+                    for (int m = mt; m < mt1; ++m)
+                        out[(size_t)m * N + n] = RowDot(wr, *q8[m]);
+                }
+            }
+        }
+    });
 }
 
 // Q4_0 block = 18 bytes: d[2](fp16) + qs[16](32 nibbles).
 static inline void gemv_q4_0_transB_vsx(const float* a, const uint8_t* w,
                                          float* out, int M, int K, int N) {
-    gemv_q32_transB_ppc<dot_q4_0_row_ppc>(a, w, out, M, K, N, 18);
+    gemv_q32_transB_ppc<FORGE_PPC_ROWDOT(q4_0)>(a, w, out, M, K, N, 18);
 }
 
 // Q8_0 block = 34 bytes: d[2](fp16) + qs[32](signed int8)
 static inline void gemv_q8_0_transB_vsx(const float* a, const uint8_t* w,
                                          float* out, int M, int K, int N) {
-    gemv_q32_transB_ppc<dot_q8_0_row_ppc>(a, w, out, M, K, N, 34);
+    gemv_q32_transB_ppc<FORGE_PPC_ROWDOT(q8_0)>(a, w, out, M, K, N, 34);
 }
 
 // Q4_1 block = 20 bytes: d[2] + m[2] (fp16) + qs[16]; q = d * nibble + m
 static inline void gemv_q4_1_transB_vsx(const float* a, const uint8_t* w,
                                          float* out, int M, int K, int N) {
-    gemv_q32_transB_ppc<dot_q4_1_row_ppc>(a, w, out, M, K, N, 20);
+    gemv_q32_transB_ppc<FORGE_PPC_ROWDOT(q4_1)>(a, w, out, M, K, N, 20);
 }
 
 // Q5_0 block = 22 bytes: d[2](fp16) + qh[4](bit5) + qs[16](nibbles); value = 5bit - 16
 static inline void gemv_q5_0_transB_vsx(const float* a, const uint8_t* w,
                                         float* out, int M, int K, int N) {
-    gemv_q32_transB_ppc<dot_q5_0_row_ppc>(a, w, out, M, K, N, 22);
+    gemv_q32_transB_ppc<FORGE_PPC_ROWDOT(q5_0)>(a, w, out, M, K, N, 22);
 }
 
 // Q5_1 block = 24 bytes: d[2](fp16) + m[2](fp16) + qh[4](bit5) + qs[16](nibbles)
 static inline void gemv_q5_1_transB_vsx(const float* a, const uint8_t* w,
                                         float* out, int M, int K, int N) {
-    gemv_q32_transB_ppc<dot_q5_1_row_ppc>(a, w, out, M, K, N, 24);
+    gemv_q32_transB_ppc<FORGE_PPC_ROWDOT(q5_1)>(a, w, out, M, K, N, 24);
 }
 
 #endif // USE_ALTIVEC
