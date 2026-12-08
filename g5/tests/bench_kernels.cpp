@@ -168,6 +168,33 @@ int main() {
             sink = s;
         };
         report("q8_0 w2a2i range (interleaved)", f22, NR * nb / 8.0);
+        size_t rr = 0;
+        const uint8_t* wr = q8_0_q32r_get(w.data(), KQ, NR, &rr);
+        if (wr) {
+            auto fr = [&]() {
+                float r[4], s = 0;
+                for (int n = 0; n < NR; ++n) {
+                    __vector float a0[4] = {vec_splats(0.f), vec_splats(0.f), vec_splats(0.f), vec_splats(0.f)};
+                    __vector float a1[4] = {a0[0], a0[1], a0[2], a0[3]};
+                    dot_q8_0_x4r_range(wr + (size_t)n * rr, qq, 0, nb, a0, a1);
+                    dot_q8_0_x4_finish(w.data() + (size_t)n * nb * BB, qq, a0, a1, r);
+                    s += r[0];
+                }
+                sink = s;
+            };
+            report("q8_0 x4r range (repacked)", fr, NR * nb / 8.0);
+            auto f24 = [&]() {
+                float s = 0;
+                for (int n = 0; n + 1 < NR; n += 2) {
+                    __vector float a0[8], a1[8];
+                    for (int k = 0; k < 8; ++k) a0[k] = a1[k] = vec_splats(0.f);
+                    dot_q32_w2x4r_range<34, 7>(wr + (size_t)n * rr, wr + (size_t)(n + 1) * rr, qq, 0, nb, a0, a1);
+                    s += lane0(a0[0] + a0[7]);
+                }
+                sink = s;
+            };
+            report("q8_0 w2x4r range (repacked, 2 rows)", f24, NR * nb / 8.0);
+        }
     }
     return 0;
 }

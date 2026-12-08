@@ -149,6 +149,61 @@ int main() {
         printf("q8_0 interleaved kernels (x4i, w2a2i) vs x4 range: %d mismatches  %s\n", bad2, bad2 ? "FAIL" : "OK");
         if (bad2) fails++;
     }
+    // repacked weights (dot_q32_x4r_range) vs the interleaved kernel, every format
+    {
+        int bad3 = 0;
+        auto chk = [&](const char* name, int BB, bool has_min, auto get, auto x4i, auto x4r) {
+            for (int K : {128, 896, 928, 4864}) {
+                const int nb = K / 32, nb4 = nb & ~3, N = 5;
+                std::vector<uint8_t> w((size_t)N * nb * BB + 16);
+                uint8_t* wp = w.data() + 2;
+                fill_blocks(wp, N * nb, BB, has_min, true);
+                std::vector<float> a((size_t)4 * K);
+                for (auto& x : a) x = urand(-2.f, 2.f);
+                activations_q8_32 r0(a.data(), K), r1(a.data() + K, K), r2(a.data() + 2 * K, K), r3(a.data() + 3 * K, K);
+                r0.interleave(); r1.interleave(); r2.interleave(); r3.interleave();
+                const activations_q8_32* qq[4] = {&r0, &r1, &r2, &r3};
+                size_t rr = 0;
+                const uint8_t* wr = get(wp, K, N, &rr);
+                if (!wr || ((uintptr_t)wr & 15)) { printf("%s K=%d: no repack\n", name, K); bad3++; continue; }
+                for (int n = 0; n < N; ++n) {
+                    __vector float x0[4], x1[4], y0[4], y1[4];
+                    for (int k = 0; k < 4; ++k) x0[k] = x1[k] = y0[k] = y1[k] = vec_splats(0.0f);
+                    // two ranges, as the L1-blocked loop runs them
+                    const int mid = (nb4 / 2) & ~3;
+                    x4i(wp + (size_t)n * nb * BB, qq, 0, mid, x0, x1);
+                    x4i(wp + (size_t)n * nb * BB, qq, mid, nb4, x0, x1);
+                    x4r(wr + (size_t)n * rr, qq, 0, mid, y0, y1);
+                    x4r(wr + (size_t)n * rr, qq, mid, nb4, y0, y1);
+                    if (std::memcmp(x0, y0, sizeof x0) || std::memcmp(x1, y1, sizeof x1)) bad3++;
+                }
+                if (BB == 34) {   // 2-weight-row variant (microbench candidate)
+                    __vector float z0[8], z1[8];
+                    for (int k = 0; k < 8; ++k) z0[k] = z1[k] = vec_splats(0.0f);
+                    dot_q32_w2x4r_range<34, 7>(wr, wr + rr, qq, 0, nb4, z0, z1);
+                    for (int r = 0; r < 2; ++r) {
+                        __vector float y0[4], y1[4];
+                        for (int k = 0; k < 4; ++k) y0[k] = y1[k] = vec_splats(0.0f);
+                        x4r(wr + (size_t)r * rr, qq, 0, nb4, y0, y1);
+                        if (std::memcmp(y0, z0 + 4 * r, sizeof y0)) bad3++;
+                    }
+                }
+                // second lookup hits the cache
+                size_t rr2 = 0;
+                if (get(wp, K, N, &rr2) != wr || rr2 != rr) bad3++;
+            }
+        };
+        if (g_ppc_q32r == 2) {
+            chk("q4_0", 18, false, q4_0_q32r_get, dot_q4_0_x4i_range, dot_q4_0_x4r_range);
+            chk("q4_1", 20, true, q4_1_q32r_get, dot_q4_1_x4i_range, dot_q4_1_x4r_range);
+            chk("q5_0", 22, false, q5_0_q32r_get, dot_q5_0_x4i_range, dot_q5_0_x4r_range);
+            chk("q5_1", 24, true, q5_1_q32r_get, dot_q5_1_x4i_range, dot_q5_1_x4r_range);
+        }
+        if (g_ppc_q32r >= 1) chk("q8_0", 34, false, q8_0_q32r_get, dot_q8_0_x4i_range, dot_q8_0_x4r_range);
+        printf("repacked kernels (x4r) vs x4i: %d mismatches  %s\n", bad3, bad3 ? "FAIL" : "OK");
+        if (bad3) fails++;
+    }
+    printf("Q32R=%d\n", g_ppc_q32r);
     printf("Q32I=%d\n", g_ppc_q32i);
     printf(fails ? "FAILED\n" : "ALL OK\n");
     return fails != 0;

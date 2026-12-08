@@ -8,6 +8,11 @@
 #include <cmath>
 #include <vector>
 #include <memory>
+#include <map>
+#include <mutex>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 
 #include "cpu/common/thread_pool.h"
 #include "../../common/quant_helpers.h"
@@ -551,6 +556,157 @@ static FORGE_PPC_INLINE void dot_q32_w2a2i_range(const uint8_t* row0, const uint
     }
 }
 
+// Repacked prefill weights (FORGE_PPC_Q32R). Each group of 4 blocks of a row
+// becomes one 16-byte-aligned record: the 8 block-interleaved quant vectors
+// exactly as q32_w_interleave builds them, then the 4 scales as fp32 (as
+// ppc_half4_to_f32 converts them), then for SHIFT < 0 the 4 minimums. The
+// tail blocks (nb % 4) stay in the original row. Same values, same
+// arithmetic: dot_q32_x4r_range is bit-identical to dot_q32_x4i_range.
+template <int SHIFT>
+constexpr int q32r_group_bytes() { return 128 + 16 + (SHIFT < 0 ? 16 : 0); }
+
+template <int BB, int SHIFT, typename Body>
+static FORGE_PPC_INLINE void q32r_pack_row(const uint8_t* row, int nb4, uint8_t* dst) {
+    for (int i = 0; i < nb4; i += 4, row += 4 * BB, dst += q32r_group_bytes<SHIFT>()) {
+        __vector unsigned char o[8];
+        q32_w_interleave<BB, Body>(row, o);
+        for (int j = 0; j < 8; ++j) vec_st(o[j], 16 * j, dst);
+        vec_st(ppc_half4_to_f32(row, row + BB, row + 2 * BB, row + 3 * BB), 128, (float*)dst);
+        if (SHIFT < 0) vec_st(q32_mw<BB, SHIFT>(row), 144, (float*)dst);
+    }
+}
+
+template <int BB, int SHIFT>
+static FORGE_PPC_INLINE void dot_q32_x4r_range(const uint8_t* rrow, const activations_q8_32* const* q,
+                                               int i0, int i1, __vector float* acc0,
+                                               __vector float* acc1) {
+    const int GB = q32r_group_bytes<SHIFT>();
+    const uint8_t* g = rrow + (size_t)(i0 / 4) * GB;
+    const __vector signed int zero = vec_splats(0);
+    for (int i = i0; i < i1; i += 4, g += GB) {
+        __vector unsigned char o[8];
+        for (int j = 0; j < 8; ++j) o[j] = vec_ld(16 * j, g);
+        const __vector float dw = vec_ld(128, (const float*)g);
+        const __vector float mw = SHIFT < 0 ? vec_ld(144, (const float*)g) : vec_splats(0.0f);
+        for (int k = 0; k < 4; ++k) {
+            const int8_t* qa = q[k]->qsi.data() + (size_t)i * 32;
+            __vector signed int te = ppc_msum_u8s8(o[0], ppc_load_aligned(qa), zero);
+            __vector signed int to = ppc_msum_u8s8(o[1], ppc_load_aligned(qa + 16), zero);
+            te = ppc_msum_u8s8(o[2], ppc_load_aligned(qa + 32), te);
+            to = ppc_msum_u8s8(o[3], ppc_load_aligned(qa + 48), to);
+            te = ppc_msum_u8s8(o[4], ppc_load_aligned(qa + 64), te);
+            to = ppc_msum_u8s8(o[5], ppc_load_aligned(qa + 80), to);
+            te = ppc_msum_u8s8(o[6], ppc_load_aligned(qa + 96), te);
+            to = ppc_msum_u8s8(o[7], ppc_load_aligned(qa + 112), to);
+            q32_epi4_dw<SHIFT>(vec_add(te, to), vec_ld(0, q[k]->sum.data() + i),
+                               vec_ld(0, q[k]->d.data() + i), dw, mw, acc0[k], acc1[k]);
+        }
+    }
+}
+
+// Two repacked weight rows against four activation rows (each activation
+// load serves two weight rows). acc[4 * r + k]: weight row r, activation row
+// k. Same exact sums and epilogue as dot_q32_x4r_range per (r, k).
+template <int BB, int SHIFT>
+static FORGE_PPC_INLINE void dot_q32_w2x4r_range(const uint8_t* rrow0, const uint8_t* rrow1,
+                                                 const activations_q8_32* const* q, int i0, int i1,
+                                                 __vector float* acc0, __vector float* acc1) {
+    const int GB = q32r_group_bytes<SHIFT>();
+    const uint8_t* g0 = rrow0 + (size_t)(i0 / 4) * GB;
+    const uint8_t* g1 = rrow1 + (size_t)(i0 / 4) * GB;
+    const __vector signed int zero = vec_splats(0);
+    for (int i = i0; i < i1; i += 4, g0 += GB, g1 += GB) {
+        __vector unsigned char o0[8], o1[8];
+        for (int j = 0; j < 8; ++j) { o0[j] = vec_ld(16 * j, g0); o1[j] = vec_ld(16 * j, g1); }
+        const __vector float dw0 = vec_ld(128, (const float*)g0), dw1 = vec_ld(128, (const float*)g1);
+        const __vector float mw0 = SHIFT < 0 ? vec_ld(144, (const float*)g0) : vec_splats(0.0f);
+        const __vector float mw1 = SHIFT < 0 ? vec_ld(144, (const float*)g1) : vec_splats(0.0f);
+        for (int k = 0; k < 4; ++k) {
+            const int8_t* qa = q[k]->qsi.data() + (size_t)i * 32;
+            __vector signed int te0 = zero, to0 = zero, te1 = zero, to1 = zero;
+#pragma GCC unroll 4
+            for (int j = 0; j < 8; j += 2) {
+                const __vector signed char ae = ppc_load_aligned(qa + 16 * j);
+                const __vector signed char ao = ppc_load_aligned(qa + 16 * j + 16);
+                te0 = ppc_msum_u8s8(o0[j], ae, te0);
+                te1 = ppc_msum_u8s8(o1[j], ae, te1);
+                to0 = ppc_msum_u8s8(o0[j + 1], ao, to0);
+                to1 = ppc_msum_u8s8(o1[j + 1], ao, to1);
+            }
+            const __vector signed int s = vec_ld(0, q[k]->sum.data() + i);
+            const __vector float d = vec_ld(0, q[k]->d.data() + i);
+            q32_epi4_dw<SHIFT>(vec_add(te0, to0), s, d, dw0, mw0, acc0[k], acc1[k]);
+            q32_epi4_dw<SHIFT>(vec_add(te1, to1), s, d, dw1, mw1, acc0[4 + k], acc1[4 + k]);
+        }
+    }
+}
+
+// Process-wide cache of repacked weights, keyed by the original weight
+// pointer and shape (the weights stay mapped for the life of the model).
+struct q32r_cache_t {
+    struct entry { int K, N, BB; uint64_t fp; size_t rrow; uint8_t* data; void* base; };
+    std::mutex mu;
+    std::map<const void*, entry> map;
+    double secs = 0; size_t bytes = 0; int count = 0;
+    ~q32r_cache_t() {
+        if (g_ppc_q32r_log && count)
+            std::fprintf(stderr, "[ppc] q32 repack: %d matrices, %.1f MB, %.2f s\n", count,
+                         bytes / 1048576.0, secs);
+        for (auto& e : map) std::free(e.second.base);
+    }
+};
+inline q32r_cache_t& q32r_cache() { static q32r_cache_t c; return c; }
+
+// Fingerprint of a few blocks spread over the matrix, so a cache hit on a
+// reused address (another model loaded where the old one was) is rejected.
+inline uint64_t q32r_fingerprint(const uint8_t* w, size_t row_bytes, int N) {
+    uint64_t h = 1469598103934665603ull;
+    const size_t span = row_bytes < 128 ? row_bytes : 128;
+    const uint8_t* rows[4] = {w, w + (size_t)(N / 3) * row_bytes, w + (size_t)(2 * N / 3) * row_bytes,
+                              w + (size_t)N * row_bytes - span};
+    for (const uint8_t* p : rows)
+        for (size_t j = 0; j < span; ++j) h = (h ^ p[j]) * 1099511628211ull;
+    return h;
+}
+
+// The repacked rows of w (row stride *rrow bytes), built on first use; nullptr
+// when FORGE_PPC_Q32R does not cover this format or the allocation fails.
+template <int BB, int SHIFT, typename Body>
+static inline const uint8_t* q32r_get(const uint8_t* w, int K, int N, size_t* rrow) {
+    if (g_ppc_q32r == 0 || (g_ppc_q32r == 1 && BB != 34)) return nullptr;
+    const int nb4 = (K / 32) & ~3;
+    if (nb4 == 0) return nullptr;
+    q32r_cache_t& c = q32r_cache();
+    std::lock_guard<std::mutex> lock(c.mu);
+    const size_t row_bytes = (size_t)(K / 32) * BB;
+    const uint64_t fp = q32r_fingerprint(w, row_bytes, N);
+    auto it = c.map.find(w);
+    if (it != c.map.end()) {
+        if (it->second.K == K && it->second.N == N && it->second.BB == BB && it->second.fp == fp) {
+            *rrow = it->second.rrow;
+            return it->second.data;
+        }
+        std::free(it->second.base);
+        c.map.erase(it);
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const size_t rb = (size_t)(nb4 / 4) * q32r_group_bytes<SHIFT>();
+    // malloc + manual 128-byte alignment (posix_memalign is 10.6+ on Darwin)
+    void* base = std::malloc(rb * N + 127);
+    if (base == nullptr) return nullptr;
+    uint8_t* data = reinterpret_cast<uint8_t*>(((uintptr_t)base + 127) & ~(uintptr_t)127);
+    cpu::parallel_for_chunks(N, 16, [&](int n0, int n1) {
+        for (int n = n0; n < n1; ++n)
+            q32r_pack_row<BB, SHIFT, Body>(w + (size_t)n * row_bytes, nb4, data + (size_t)n * rb);
+    });
+    c.map[w] = {K, N, BB, fp, rb, data, base};
+    c.secs += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    c.bytes += rb * N;
+    c.count++;
+    *rrow = rb;
+    return data;
+}
+
 template <int BB, int SHIFT, typename Body>
 static FORGE_PPC_INLINE void q32_x4_finish(const uint8_t* row, const activations_q8_32* const* q,
                                            const __vector float* acc0, const __vector float* acc1,
@@ -585,6 +741,14 @@ static FORGE_PPC_INLINE void q32_x4_finish(const uint8_t* row, const activations
             __vector float* a0, __vector float* a1) {                                           \
             dot_q32_x4i_range<BB, SHIFT, BODY>(row, q, i0, i1, a0, a1);                         \
         }                                                                                       \
+        static FORGE_PPC_INLINE void dot_##fmt##_x4r_range(                                     \
+            const uint8_t* rrow, const activations_q8_32* const* q, int i0, int i1,             \
+            __vector float* a0, __vector float* a1) {                                           \
+            dot_q32_x4r_range<BB, SHIFT>(rrow, q, i0, i1, a0, a1);                              \
+        }                                                                                       \
+        static inline const uint8_t* fmt##_q32r_get(const uint8_t* w, int K, int N, size_t* rr) { \
+            return q32r_get<BB, SHIFT, BODY>(w, K, N, rr);                                      \
+        }                                                                                       \
         static FORGE_PPC_INLINE void dot_##fmt##_x4_finish(                                     \
             const uint8_t* row, const activations_q8_32* const* q, const __vector float* a0,    \
             const __vector float* a1, float* r) {                                               \
@@ -603,6 +767,8 @@ FORGE_PPC_Q32_VEPI(q5_1, 24, -1, q5_body<4>)
 #    define FORGE_PPC_X4RANGE(fmt) dot_##fmt##_x4_range
 #    define FORGE_PPC_X4FINISH(fmt) dot_##fmt##_x4_finish
 #    define FORGE_PPC_X4IRANGE(fmt) dot_##fmt##_x4i_range
+#    define FORGE_PPC_X4RRANGE(fmt) dot_##fmt##_x4r_range
+#    define FORGE_PPC_Q32RGET(fmt) fmt##_q32r_get
 #else
 #    define FORGE_PPC_ROWDOT(fmt) dot_##fmt##_row_ppc
 #    define FORGE_PPC_ROWDOT2(fmt) nullptr
@@ -610,6 +776,8 @@ FORGE_PPC_Q32_VEPI(q5_1, 24, -1, q5_body<4>)
 #    define FORGE_PPC_X4RANGE(fmt) nullptr
 #    define FORGE_PPC_X4FINISH(fmt) nullptr
 #    define FORGE_PPC_X4IRANGE(fmt) nullptr
+#    define FORGE_PPC_X4RRANGE(fmt) nullptr
+#    define FORGE_PPC_Q32RGET(fmt) nullptr
 #endif  // !__LITTLE_ENDIAN__
 
 // out[M, N] = a[M, K] * w[N, K]^T for the 32-element block formats.
@@ -628,10 +796,12 @@ using Q32X4Range = void (*)(const uint8_t*, const activations_q8_32* const*, int
                             __vector float*, __vector float*);
 using Q32X4Finish = void (*)(const uint8_t*, const activations_q8_32* const*,
                              const __vector float*, const __vector float*, float*);
+using Q32RGet = const uint8_t* (*)(const uint8_t*, int, int, size_t*);
 
 template <float (*RowDot)(const uint8_t*, const activations_q8_32&), Q32RowDot2 RowDot2 = nullptr,
           Q32RowDotX4 RowDotX4 = nullptr, Q32X4Range X4Range = nullptr,
-          Q32X4Finish X4Finish = nullptr, Q32X4Range X4iRange = nullptr>
+          Q32X4Finish X4Finish = nullptr, Q32X4Range X4iRange = nullptr,
+          Q32X4Range X4rRange = nullptr, Q32RGet RGet = nullptr>
 static inline void gemv_q32_transB_ppc(const float* a, const uint8_t* w, float* out, int M,
                                        int K, int N, int block_bytes) {
     const size_t row_bytes = (size_t)(K / 32) * block_bytes;
@@ -658,6 +828,10 @@ static inline void gemv_q32_transB_ppc(const float* a, const uint8_t* w, float* 
         q8[m].reset(new activations_q8_32(a + (size_t)m * K, K));
         if (inter) q8[m]->interleave();
     });
+    // FORGE_PPC_Q32R: repacked weights (built on first use) for the
+    // interleaved kernel; bit-identical to it.
+    size_t rrow = 0;
+    const uint8_t* wr = (inter && X4rRange != nullptr && RGet != nullptr) ? RGet(w, K, N, &rrow) : nullptr;
     if (X4Range != nullptr && g_ppc_prefill_x4 && g_ppc_q32_order == 1) {
         // L1-blocked order (FORGE_PPC_Q32ORD=1), as in gemm_kquant_vepi: K
         // chunks of 4 * FORGE_PPC_KB blocks (1024 elements at KB = 8),
@@ -686,7 +860,9 @@ static inline void gemv_q32_transB_ppc(const float* a, const uint8_t* w, float* 
                                 const size_t o = (size_t)(m - mt) * nw + (n - nt);
                                 __vector float a0[4] = {A0[o], A0[o + nw], A0[o + 2 * nw], A0[o + 3 * nw]};
                                 __vector float a1[4] = {A1[o], A1[o + nw], A1[o + 2 * nw], A1[o + 3 * nw]};
-                                if (inter)
+                                if (wr)
+                                    X4rRange(wr + (size_t)n * rrow, qq, i0, i1, a0, a1);
+                                else if (inter)
                                     X4iRange(w + (size_t)n * row_bytes, qq, i0, i1, a0, a1);
                                 else
                                     X4Range(w + (size_t)n * row_bytes, qq, i0, i1, a0, a1);
@@ -749,7 +925,8 @@ static inline void gemv_q4_0_transB_vsx(const float* a, const uint8_t* w,
                                          float* out, int M, int K, int N) {
     gemv_q32_transB_ppc<FORGE_PPC_ROWDOT(q4_0), FORGE_PPC_ROWDOT2(q4_0),
                         FORGE_PPC_ROWDOTX4(q4_0), FORGE_PPC_X4RANGE(q4_0),
-                        FORGE_PPC_X4FINISH(q4_0), FORGE_PPC_X4IRANGE(q4_0)>(a, w, out, M, K, N, 18);
+                        FORGE_PPC_X4FINISH(q4_0), FORGE_PPC_X4IRANGE(q4_0),
+                        FORGE_PPC_X4RRANGE(q4_0), FORGE_PPC_Q32RGET(q4_0)>(a, w, out, M, K, N, 18);
 }
 
 // Q8_0 block = 34 bytes: d[2](fp16) + qs[32](signed int8)
@@ -757,7 +934,8 @@ static inline void gemv_q8_0_transB_vsx(const float* a, const uint8_t* w,
                                          float* out, int M, int K, int N) {
     gemv_q32_transB_ppc<FORGE_PPC_ROWDOT(q8_0), FORGE_PPC_ROWDOT2(q8_0),
                         FORGE_PPC_ROWDOTX4(q8_0), FORGE_PPC_X4RANGE(q8_0),
-                        FORGE_PPC_X4FINISH(q8_0), FORGE_PPC_X4IRANGE(q8_0)>(a, w, out, M, K, N, 34);
+                        FORGE_PPC_X4FINISH(q8_0), FORGE_PPC_X4IRANGE(q8_0),
+                        FORGE_PPC_X4RRANGE(q8_0), FORGE_PPC_Q32RGET(q8_0)>(a, w, out, M, K, N, 34);
 }
 
 // Q4_1 block = 20 bytes: d[2] + m[2] (fp16) + qs[16]; q = d * nibble + m
@@ -765,7 +943,8 @@ static inline void gemv_q4_1_transB_vsx(const float* a, const uint8_t* w,
                                          float* out, int M, int K, int N) {
     gemv_q32_transB_ppc<FORGE_PPC_ROWDOT(q4_1), FORGE_PPC_ROWDOT2(q4_1),
                         FORGE_PPC_ROWDOTX4(q4_1), FORGE_PPC_X4RANGE(q4_1),
-                        FORGE_PPC_X4FINISH(q4_1), FORGE_PPC_X4IRANGE(q4_1)>(a, w, out, M, K, N, 20);
+                        FORGE_PPC_X4FINISH(q4_1), FORGE_PPC_X4IRANGE(q4_1),
+                        FORGE_PPC_X4RRANGE(q4_1), FORGE_PPC_Q32RGET(q4_1)>(a, w, out, M, K, N, 20);
 }
 
 // Q5_0 block = 22 bytes: d[2](fp16) + qh[4](bit5) + qs[16](nibbles); value = 5bit - 16
@@ -773,7 +952,8 @@ static inline void gemv_q5_0_transB_vsx(const float* a, const uint8_t* w,
                                         float* out, int M, int K, int N) {
     gemv_q32_transB_ppc<FORGE_PPC_ROWDOT(q5_0), FORGE_PPC_ROWDOT2(q5_0),
                         FORGE_PPC_ROWDOTX4(q5_0), FORGE_PPC_X4RANGE(q5_0),
-                        FORGE_PPC_X4FINISH(q5_0), FORGE_PPC_X4IRANGE(q5_0)>(a, w, out, M, K, N, 22);
+                        FORGE_PPC_X4FINISH(q5_0), FORGE_PPC_X4IRANGE(q5_0),
+                        FORGE_PPC_X4RRANGE(q5_0), FORGE_PPC_Q32RGET(q5_0)>(a, w, out, M, K, N, 22);
 }
 
 // Q5_1 block = 24 bytes: d[2](fp16) + m[2](fp16) + qh[4](bit5) + qs[16](nibbles)
@@ -781,7 +961,8 @@ static inline void gemv_q5_1_transB_vsx(const float* a, const uint8_t* w,
                                         float* out, int M, int K, int N) {
     gemv_q32_transB_ppc<FORGE_PPC_ROWDOT(q5_1), FORGE_PPC_ROWDOT2(q5_1),
                         FORGE_PPC_ROWDOTX4(q5_1), FORGE_PPC_X4RANGE(q5_1),
-                        FORGE_PPC_X4FINISH(q5_1), FORGE_PPC_X4IRANGE(q5_1)>(a, w, out, M, K, N, 24);
+                        FORGE_PPC_X4FINISH(q5_1), FORGE_PPC_X4IRANGE(q5_1),
+                        FORGE_PPC_X4RRANGE(q5_1), FORGE_PPC_Q32RGET(q5_1)>(a, w, out, M, K, N, 24);
 }
 
 #endif // USE_ALTIVEC

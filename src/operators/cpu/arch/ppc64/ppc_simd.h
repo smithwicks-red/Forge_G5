@@ -268,6 +268,13 @@ inline const int g_ppc_kqx4i = ppc_env_int("FORGE_PPC_KQX4", 1, 0, 1);
 // FORGE_PPC_Q32I=0 uses the per-block lane reduction in the 32-element-block
 // prefill kernels instead of block-interleaved quants (A/B only).
 inline const int g_ppc_q32i = ppc_env_int("FORGE_PPC_Q32I", 1, 0, 1);
+// FORGE_PPC_Q32R: prefill weights of the 32-element-block formats repacked on
+// first use into the block-interleaved, 16-byte-aligned layout with fp32
+// scales (dot_q32_x4r_range). 0 = off, 1 = Q8_0 only (default; ~6% extra
+// weight memory), 2 = every 32-element-block format (Q4_x/Q5_x roughly
+// double their memory). FORGE_PPC_Q32R_LOG=1 prints the repack totals at exit.
+inline const int g_ppc_q32r = ppc_env_int("FORGE_PPC_Q32R", 1, 0, 2);
+inline const int g_ppc_q32r_log = ppc_env_int("FORGE_PPC_Q32R_LOG", 0, 0, 1);
 inline const int g_ppc_mt = ppc_env_int("FORGE_PPC_MT", 32, 4, 64);
 inline const int g_ppc_nt = ppc_env_int("FORGE_PPC_NT", 32, 1, 64);
 static inline int ppc_pf_bytes() { return g_ppc_pf_bytes; }
