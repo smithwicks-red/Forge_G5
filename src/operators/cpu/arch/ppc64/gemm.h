@@ -68,12 +68,14 @@ struct activations_q8_K {
     scratch_vec<int8_t> qs;      // [M * nb][256]
     scratch_vec<int16_t> bsums;  // [M * nb][16]: sums of 16-element groups
     scratch_vec<float> d;        // [M * nb]
+    scratch_vec<float> d4;       // [M * nb][4]: d replicated (16-byte aligned vector loads)
 
     activations_q8_K(const float* a, int M, int K)
         : nb((K + 255) / 256),
           qs((size_t)M * ((K + 255) / 256) * 256),
           bsums((size_t)M * ((K + 255) / 256) * 16),
-          d((size_t)M * ((K + 255) / 256)) {
+          d((size_t)M * ((K + 255) / 256)),
+          d4(M > 1 ? (size_t)M * ((K + 255) / 256) * 4 : 0) {
         auto row = [&](int m, block_q8_K* blocks) {
             quantize_row_q8_K(a + (size_t)m * K, blocks, K);
             for (int i = 0; i < nb; ++i) {
@@ -81,6 +83,7 @@ struct activations_q8_K {
                 std::memcpy(qs.data() + b * 256, blocks[i].qs, 256);
                 std::memcpy(bsums.data() + b * 16, blocks[i].bsums, 32);
                 d[b] = blocks[i].d;
+                if (M > 1) for (int l = 0; l < 4; ++l) d4[b * 4 + l] = blocks[i].d;
             }
         };
         if (M == 1) {
