@@ -518,6 +518,17 @@ TensorPtr scaled_dot_product_attention_2d(const TensorPtr& q, const TensorPtr& k
                 for (int h = h0; h < h1; ++h) {
                 const float* q_row = q_data + h * head_dim;
                 float* out_row = host_out.data() + h * head_dim;
+#ifdef USE_ALTIVEC
+                if (forge::cpu::g_ppc_attn && (head_dim & 3) == 0) {
+                    float m_v, l_v;
+                    forge::cpu::attn_decode_chunk_ppc(
+                        q_row, k_data + h * head_dim, v_data + h * head_dim,
+                        (int64_t)num_heads * head_dim, (int64_t)num_heads * head_dim, 0, kv_len,
+                        head_dim, scale, mask_data, &m_v, &l_v, out_row);
+                    forge::cpu::scale_f32(out_row, head_dim, 1.0f / (l_v + 1e-30f));
+                    continue;
+                }
+#endif
                 float max_val = -1e30f, sum_exp = 0.0f;
                 std::memset(out_row, 0, head_dim * sizeof(float));
                 for (int j = 0; j < kv_len; ++j) {
@@ -556,6 +567,16 @@ TensorPtr scaled_dot_product_attention_2d(const TensorPtr& q, const TensorPtr& k
                 const int j1 = std::min(j0 + KV_CHUNK, kv_len);
                 const int64_t base = (int64_t)hc * pstride;
 
+#ifdef USE_ALTIVEC
+                if (forge::cpu::g_ppc_attn && (head_dim & 3) == 0) {
+                    forge::cpu::attn_decode_chunk_ppc(
+                        q_row, k_data + h * head_dim, v_data + h * head_dim,
+                        (int64_t)num_heads * head_dim, (int64_t)num_heads * head_dim, j0, j1,
+                        head_dim, scale, mask_data, &partials[base], &partials[base + 1],
+                        partials.data() + base + 2);
+                    continue;
+                }
+#endif
                 float m_c = -1e30f;
                 float l_c = 0.0f;
                 float* acc = partials.data() + base + 2;
@@ -799,6 +820,17 @@ TensorPtr scaled_dot_product_attention_2d_gqa(const TensorPtr& q, const TensorPt
                 const int kv_h = h / kv_group_size;
                 const float* q_row = q_data + h * head_dim;
                 float* out_row = host_out.data() + h * head_dim;
+#ifdef USE_ALTIVEC
+                if (forge::cpu::g_ppc_attn && (head_dim & 3) == 0) {
+                    float m_v, l_v;
+                    forge::cpu::attn_decode_chunk_ppc(
+                        q_row, k_data + kv_h * head_dim, v_data + kv_h * head_dim,
+                        (int64_t)num_kv_heads * head_dim, (int64_t)num_kv_heads * head_dim, 0,
+                        kv_len, head_dim, scale, mask_data, &m_v, &l_v, out_row);
+                    forge::cpu::scale_f32(out_row, head_dim, 1.0f / (l_v + 1e-30f));
+                    continue;
+                }
+#endif
                 float max_val = -1e30f, sum_exp = 0.0f;
                 std::memset(out_row, 0, head_dim * sizeof(float));
                 for (int j = 0; j < kv_len; ++j) {
@@ -840,6 +872,17 @@ TensorPtr scaled_dot_product_attention_2d_gqa(const TensorPtr& q, const TensorPt
                 const int j1 = std::min(j0 + KV_CHUNK, kv_len);
                 const int64_t base = (int64_t)hc * pstride;
 
+#ifdef USE_ALTIVEC
+                if (forge::cpu::g_ppc_attn && (head_dim & 3) == 0) {
+                    forge::cpu::attn_decode_chunk_ppc(
+                        q_row, k_data + kv_h * head_dim, v_data + kv_h * head_dim,
+                        (int64_t)num_kv_heads * head_dim, (int64_t)num_kv_heads * head_dim, j0,
+                        j1,
+                        head_dim, scale, mask_data, &partials[base], &partials[base + 1],
+                        partials.data() + base + 2);
+                    continue;
+                }
+#endif
                 float m_c = -1e30f;
                 float l_c = 0.0f;
                 float* acc = partials.data() + base + 2;

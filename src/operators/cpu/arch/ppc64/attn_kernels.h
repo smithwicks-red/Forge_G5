@@ -136,6 +136,160 @@ static inline void simd_gemm(float* C, const float* A, const float* B, int M, in
     }
 }
 
+// ---- attn_decode_chunk_ppc: one (head, KV-chunk) unit of decode attention ----
+// Computes the unnormalized split-KV state for keys j0..j1-1:
+//   m = max_j s_j,  l = sum_j exp(s_j - m),  acc[d] = sum_j exp(s_j - m) * v_j[d]
+// with s_j = (q . k_j) * scale + mask[j]; positions with mask < -1e20 are skipped
+// (p_j = 0), as in the scalar path. Replaces the per-key online softmax, which
+// on the 970 paid two libm expf calls, a vector->scalar store/reload for the
+// dot, a scalar->vector splat for the weight and an acc[] load/store per key.
+// Here: 4 keys per pass with a 4x4 transpose reduce (scores are bit-identical
+// to dot_f32 * scale), one vector max, vector Cephes expf (ppc_exp_f32), and acc[] kept in
+// registers over 32-float column blocks. Requires head_dim % 4 == 0 and
+// j1 - j0 <= ATTN_DECODE_MAX_KEYS. kstride/vstride are in floats.
+constexpr int ATTN_DECODE_MAX_KEYS = 256;
+
+template <bool A>
+static FORGE_PPC_INLINE __vector float attn_ld(const float* p) {
+    if constexpr (A) return ppc_load_aligned(p);
+    else return ppc_load(p);
+}
+
+template <bool A>
+static FORGE_PPC_INLINE __vector float attn_dot_partial(const float* q, const float* k, int n) {
+    // Same accumulation order as dot_f32, up to (but not including) the hsum.
+    __vector float s0 = vec_splats(0.0f), s1 = s0, s2 = s0, s3 = s0;
+    int i = 0;
+    for (; i + 15 < n; i += 16) {
+        s0 = vec_madd(attn_ld<A>(q + i), attn_ld<A>(k + i), s0);
+        s1 = vec_madd(attn_ld<A>(q + i + 4), attn_ld<A>(k + i + 4), s1);
+        s2 = vec_madd(attn_ld<A>(q + i + 8), attn_ld<A>(k + i + 8), s2);
+        s3 = vec_madd(attn_ld<A>(q + i + 12), attn_ld<A>(k + i + 12), s3);
+    }
+    for (; i + 3 < n; i += 4) s0 = vec_madd(attn_ld<A>(q + i), attn_ld<A>(k + i), s0);
+    return (s0 + s1) + (s2 + s3);
+}
+
+template <bool A>
+static FORGE_PPC_INLINE void attn_pv_row(__vector float* a, const float* vr, int nv,
+                                         __vector float w) {
+    if (nv == 8) {
+        for (int c = 0; c < 8; ++c) a[c] = vec_madd(attn_ld<A>(vr + 4 * c), w, a[c]);
+    } else {
+        for (int c = 0; c < nv; ++c) a[c] = vec_madd(attn_ld<A>(vr + 4 * c), w, a[c]);
+    }
+}
+
+template <bool A>
+static inline void attn_decode_chunk_impl(const float* q, const float* k, const float* v,
+                                          int64_t kstride, int64_t vstride, int j0, int j1,
+                                          int head_dim, float scale, const float* mask,
+                                          float* m_out, float* l_out, float* acc) {
+    const int nk = j1 - j0;
+    const int nk4 = (nk + 3) & ~3;
+    const int nkf = nk & ~3;
+    float s_buf[ATTN_DECODE_MAX_KEYS] __attribute__((aligned(16)));
+    const __vector float vscale = vec_splats(scale);
+    const __vector float vneg = vec_splats(-1e30f);
+    const __vector float vzero = vec_splats(0.0f);
+    const __vector float nzero = vec_splats(-0.0f);
+
+    // Pass 1: scores, 4 keys at a time. Masked and tail keys get -1e30, so
+    // they are never the max unless the whole chunk is dead (caller: empty).
+    __vector float vmax = vneg;
+    for (int t = 0; t < nk4; t += 4) {
+        __vector float d0, d1, d2, d3;
+        const float* kr = k + (int64_t)(j0 + t) * kstride;
+        if (t + 4 <= nk) {
+            d0 = attn_dot_partial<A>(q, kr, head_dim);
+            d1 = attn_dot_partial<A>(q, kr + kstride, head_dim);
+            d2 = attn_dot_partial<A>(q, kr + 2 * kstride, head_dim);
+            d3 = attn_dot_partial<A>(q, kr + 3 * kstride, head_dim);
+        } else {
+            const int r = nk - t;
+            d0 = attn_dot_partial<A>(q, kr, head_dim);
+            d1 = r > 1 ? attn_dot_partial<A>(q, kr + kstride, head_dim) : vzero;
+            d2 = r > 2 ? attn_dot_partial<A>(q, kr + 2 * kstride, head_dim) : vzero;
+            d3 = vzero;
+        }
+        // 4x4 transpose, then ((l0+l1)+l2)+l3 per key == hsum_f32's order, so
+        // each score is bit-identical to dot_f32(q, k) * scale.
+        const __vector float t0 = vec_mergeh(d0, d2), t1 = vec_mergeh(d1, d3);
+        const __vector float t2 = vec_mergel(d0, d2), t3 = vec_mergel(d1, d3);
+        const __vector float r0 = vec_mergeh(t0, t1), r1 = vec_mergel(t0, t1);
+        const __vector float r2 = vec_mergeh(t2, t3), r3 = vec_mergel(t2, t3);
+        __vector float sc = vec_madd(((r0 + r1) + r2) + r3, vscale, nzero);
+        float mb[4] __attribute__((aligned(16)));
+        for (int u = 0; u < 4; ++u)
+            mb[u] = (t + u < nk) ? (mask ? mask[j0 + t + u] : 0.0f) : -1e30f;
+        const __vector float mv = vec_ld(0, mb);
+        const __vector unsigned int dead =
+            (__vector unsigned int)vec_cmplt(mv, vec_splats(-1e20f));
+        if (mask) sc = sc + mv;
+        sc = vec_sel(sc, vneg, dead);
+        vec_st(sc, 0, s_buf + t);
+        vmax = vec_max(vmax, sc);
+    }
+    {
+        const __vector float a = vec_max(vmax, vec_sld(vmax, vmax, 8));
+        vmax = vec_max(a, vec_sld(a, a, 4));  // every lane = max
+    }
+    float st[4] __attribute__((aligned(16)));
+    vec_st(vmax, 0, st);
+    const float m = st[0];
+
+    // Pass 2: p_j = exp(s_j - m), dead keys -> 0.
+    __vector float vl = vzero;
+    if (m > -1e30f) {
+        for (int t = 0; t < nk4; t += 4) {
+            const __vector float sc = vec_ld(0, s_buf + t);
+            const __vector unsigned int dead = (__vector unsigned int)vec_cmple(sc, vneg);
+            const __vector float p = vec_sel(ppc_exp_f32(sc - vmax), vzero, dead);
+            vec_st(p, 0, s_buf + t);
+            vl = vl + p;
+        }
+    } else {
+        for (int t = 0; t < nk4; t += 4) vec_st(vzero, 0, s_buf + t);
+    }
+    vec_st(vl, 0, st);
+    *m_out = m;
+    *l_out = ((st[0] + st[1]) + st[2]) + st[3];
+
+    // Pass 3: acc = sum_j p_j * v_j, 32 columns at a time held in registers.
+    for (int c0 = 0; c0 < head_dim; c0 += 32) {
+        const int nv = (head_dim - c0) >= 32 ? 8 : (head_dim - c0) / 4;
+        __vector float a[8];
+        for (int c = 0; c < 8; ++c) a[c] = vzero;
+        const float* vb = v + c0;
+        int t = 0;
+        for (; t < nkf; t += 4) {
+            const __vector float pv = vec_ld(0, s_buf + t);
+            const float* vr = vb + (int64_t)(j0 + t) * vstride;
+            attn_pv_row<A>(a, vr, nv, vec_splat(pv, 0));
+            attn_pv_row<A>(a, vr + vstride, nv, vec_splat(pv, 1));
+            attn_pv_row<A>(a, vr + 2 * vstride, nv, vec_splat(pv, 2));
+            attn_pv_row<A>(a, vr + 3 * vstride, nv, vec_splat(pv, 3));
+        }
+        for (; t < nk; ++t)
+            attn_pv_row<A>(a, vb + (int64_t)(j0 + t) * vstride, nv, vec_splats(s_buf[t]));
+        for (int c = 0; c < nv; ++c) ppc_store(a[c], acc + c0 + 4 * c);
+    }
+}
+
+static inline void attn_decode_chunk_ppc(const float* q, const float* k, const float* v,
+                                         int64_t kstride, int64_t vstride, int j0, int j1,
+                                         int head_dim, float scale, const float* mask,
+                                         float* m_out, float* l_out, float* acc) {
+    const bool aligned = (((uintptr_t)q | (uintptr_t)k | (uintptr_t)v) & 15) == 0 &&
+                         (kstride & 3) == 0 && (vstride & 3) == 0;
+    if (aligned)
+        attn_decode_chunk_impl<true>(q, k, v, kstride, vstride, j0, j1, head_dim, scale, mask,
+                                     m_out, l_out, acc);
+    else
+        attn_decode_chunk_impl<false>(q, k, v, kstride, vstride, j0, j1, head_dim, scale, mask,
+                                      m_out, l_out, acc);
+}
+
 #endif // USE_ALTIVEC
 
 }  // namespace cpu
