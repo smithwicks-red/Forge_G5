@@ -189,7 +189,8 @@ int main() {
                     __vector float a0[8], a1[8];
                     for (int k = 0; k < 8; ++k) a0[k] = a1[k] = vec_splats(0.f);
                     dot_q32_w2x4r_range<34, 7>(wr + (size_t)n * rr, wr + (size_t)(n + 1) * rr, qq, 0, nb, a0, a1);
-                    s += lane0(a0[0] + a0[7]);
+                    // sink every accumulator, or the compiler drops the unused rows' work
+                    s += lane0((a0[0] + a0[1]) + (a0[2] + a0[3]) + (a0[4] + a0[5]) + (a0[6] + a0[7]));
                 }
                 sink = s;
             };

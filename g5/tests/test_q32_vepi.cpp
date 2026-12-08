@@ -152,7 +152,7 @@ int main() {
     // repacked weights (dot_q32_x4r_range) vs the interleaved kernel, every format
     {
         int bad3 = 0;
-        auto chk = [&](const char* name, int BB, bool has_min, auto get, auto x4i, auto x4r) {
+        auto chk = [&](const char* name, int BB, bool has_min, auto get, auto x4i, auto x4r, auto w2x4r) {
             for (int K : {128, 896, 928, 4864}) {
                 const int nb = K / 32, nb4 = nb & ~3, N = 5;
                 std::vector<uint8_t> w((size_t)N * nb * BB + 16);
@@ -177,15 +177,15 @@ int main() {
                     x4r(wr + (size_t)n * rr, qq, mid, nb4, y0, y1);
                     if (std::memcmp(x0, y0, sizeof x0) || std::memcmp(x1, y1, sizeof x1)) bad3++;
                 }
-                if (BB == 34) {   // 2-weight-row variant (microbench candidate)
+                {   // 2-weight-row variant
                     __vector float z0[8], z1[8];
                     for (int k = 0; k < 8; ++k) z0[k] = z1[k] = vec_splats(0.0f);
-                    dot_q32_w2x4r_range<34, 7>(wr, wr + rr, qq, 0, nb4, z0, z1);
+                    w2x4r(wr, wr + rr, qq, 0, nb4, z0, z1);
                     for (int r = 0; r < 2; ++r) {
                         __vector float y0[4], y1[4];
                         for (int k = 0; k < 4; ++k) y0[k] = y1[k] = vec_splats(0.0f);
                         x4r(wr + (size_t)r * rr, qq, 0, nb4, y0, y1);
-                        if (std::memcmp(y0, z0 + 4 * r, sizeof y0)) bad3++;
+                        if (std::memcmp(y0, z0 + 4 * r, sizeof y0) || std::memcmp(y1, z1 + 4 * r, sizeof y1)) bad3++;
                     }
                 }
                 // second lookup hits the cache
@@ -194,12 +194,12 @@ int main() {
             }
         };
         if (g_ppc_q32r == 2) {
-            chk("q4_0", 18, false, q4_0_q32r_get, dot_q4_0_x4i_range, dot_q4_0_x4r_range);
-            chk("q4_1", 20, true, q4_1_q32r_get, dot_q4_1_x4i_range, dot_q4_1_x4r_range);
-            chk("q5_0", 22, false, q5_0_q32r_get, dot_q5_0_x4i_range, dot_q5_0_x4r_range);
-            chk("q5_1", 24, true, q5_1_q32r_get, dot_q5_1_x4i_range, dot_q5_1_x4r_range);
+            chk("q4_0", 18, false, q4_0_q32r_get, dot_q4_0_x4i_range, dot_q4_0_x4r_range, dot_q4_0_w2x4r_range);
+            chk("q4_1", 20, true, q4_1_q32r_get, dot_q4_1_x4i_range, dot_q4_1_x4r_range, dot_q4_1_w2x4r_range);
+            chk("q5_0", 22, false, q5_0_q32r_get, dot_q5_0_x4i_range, dot_q5_0_x4r_range, dot_q5_0_w2x4r_range);
+            chk("q5_1", 24, true, q5_1_q32r_get, dot_q5_1_x4i_range, dot_q5_1_x4r_range, dot_q5_1_w2x4r_range);
         }
-        if (g_ppc_q32r >= 1) chk("q8_0", 34, false, q8_0_q32r_get, dot_q8_0_x4i_range, dot_q8_0_x4r_range);
+        if (g_ppc_q32r >= 1) chk("q8_0", 34, false, q8_0_q32r_get, dot_q8_0_x4i_range, dot_q8_0_x4r_range, dot_q8_0_w2x4r_range);
         printf("repacked kernels (x4r) vs x4i: %d mismatches  %s\n", bad3, bad3 ? "FAIL" : "OK");
         if (bad3) fails++;
     }

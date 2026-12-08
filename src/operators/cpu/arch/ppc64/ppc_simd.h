@@ -275,6 +275,10 @@ inline const int g_ppc_q32i = ppc_env_int("FORGE_PPC_Q32I", 1, 0, 1);
 // double their memory). FORGE_PPC_Q32R_LOG=1 prints the repack totals at exit.
 inline const int g_ppc_q32r = ppc_env_int("FORGE_PPC_Q32R", 1, 0, 2);
 inline const int g_ppc_q32r_log = ppc_env_int("FORGE_PPC_Q32R_LOG", 0, 0, 1);
+// FORGE_PPC_Q32W2=1: with repacked weights, two weight rows per pass over the
+// four activation rows (dot_q32_w2x4r_range), so each activation load feeds
+// two weight rows. Bit-identical; 0 = one row per pass (A/B only).
+inline const int g_ppc_q32w2 = ppc_env_int("FORGE_PPC_Q32W2", 1, 0, 1);
 inline const int g_ppc_mt = ppc_env_int("FORGE_PPC_MT", 32, 4, 64);
 inline const int g_ppc_nt = ppc_env_int("FORGE_PPC_NT", 32, 1, 64);
 static inline int ppc_pf_bytes() { return g_ppc_pf_bytes; }

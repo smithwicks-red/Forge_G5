@@ -746,6 +746,11 @@ static FORGE_PPC_INLINE void q32_x4_finish(const uint8_t* row, const activations
             __vector float* a0, __vector float* a1) {                                           \
             dot_q32_x4r_range<BB, SHIFT>(rrow, q, i0, i1, a0, a1);                              \
         }                                                                                       \
+        static FORGE_PPC_INLINE void dot_##fmt##_w2x4r_range(                                   \
+            const uint8_t* r0, const uint8_t* r1, const activations_q8_32* const* q, int i0,    \
+            int i1, __vector float* a0, __vector float* a1) {                                   \
+            dot_q32_w2x4r_range<BB, SHIFT>(r0, r1, q, i0, i1, a0, a1);                          \
+        }                                                                                       \
         static inline const uint8_t* fmt##_q32r_get(const uint8_t* w, int K, int N, size_t* rr) { \
             return q32r_get<BB, SHIFT, BODY>(w, K, N, rr);                                      \
         }                                                                                       \
@@ -769,6 +774,7 @@ FORGE_PPC_Q32_VEPI(q5_1, 24, -1, q5_body<4>)
 #    define FORGE_PPC_X4IRANGE(fmt) dot_##fmt##_x4i_range
 #    define FORGE_PPC_X4RRANGE(fmt) dot_##fmt##_x4r_range
 #    define FORGE_PPC_Q32RGET(fmt) fmt##_q32r_get
+#    define FORGE_PPC_W2X4R(fmt) dot_##fmt##_w2x4r_range
 #else
 #    define FORGE_PPC_ROWDOT(fmt) dot_##fmt##_row_ppc
 #    define FORGE_PPC_ROWDOT2(fmt) nullptr
@@ -778,6 +784,7 @@ FORGE_PPC_Q32_VEPI(q5_1, 24, -1, q5_body<4>)
 #    define FORGE_PPC_X4IRANGE(fmt) nullptr
 #    define FORGE_PPC_X4RRANGE(fmt) nullptr
 #    define FORGE_PPC_Q32RGET(fmt) nullptr
+#    define FORGE_PPC_W2X4R(fmt) nullptr
 #endif  // !__LITTLE_ENDIAN__
 
 // out[M, N] = a[M, K] * w[N, K]^T for the 32-element block formats.
@@ -797,11 +804,13 @@ using Q32X4Range = void (*)(const uint8_t*, const activations_q8_32* const*, int
 using Q32X4Finish = void (*)(const uint8_t*, const activations_q8_32* const*,
                              const __vector float*, const __vector float*, float*);
 using Q32RGet = const uint8_t* (*)(const uint8_t*, int, int, size_t*);
+using Q32W2X4R = void (*)(const uint8_t*, const uint8_t*, const activations_q8_32* const*, int, int,
+                          __vector float*, __vector float*);
 
 template <float (*RowDot)(const uint8_t*, const activations_q8_32&), Q32RowDot2 RowDot2 = nullptr,
           Q32RowDotX4 RowDotX4 = nullptr, Q32X4Range X4Range = nullptr,
           Q32X4Finish X4Finish = nullptr, Q32X4Range X4iRange = nullptr,
-          Q32X4Range X4rRange = nullptr, Q32RGet RGet = nullptr>
+          Q32X4Range X4rRange = nullptr, Q32RGet RGet = nullptr, Q32W2X4R W2X4r = nullptr>
 static inline void gemv_q32_transB_ppc(const float* a, const uint8_t* w, float* out, int M,
                                        int K, int N, int block_bytes) {
     const size_t row_bytes = (size_t)(K / 32) * block_bytes;
@@ -832,6 +841,7 @@ static inline void gemv_q32_transB_ppc(const float* a, const uint8_t* w, float* 
     // interleaved kernel; bit-identical to it.
     size_t rrow = 0;
     const uint8_t* wr = (inter && X4rRange != nullptr && RGet != nullptr) ? RGet(w, K, N, &rrow) : nullptr;
+    const bool w2 = wr != nullptr && W2X4r != nullptr && g_ppc_q32w2;
     if (X4Range != nullptr && g_ppc_prefill_x4 && g_ppc_q32_order == 1) {
         // L1-blocked order (FORGE_PPC_Q32ORD=1), as in gemm_kquant_vepi: K
         // chunks of 4 * FORGE_PPC_KB blocks (1024 elements at KB = 8),
@@ -856,7 +866,26 @@ static inline void gemv_q32_transB_ppc(const float* a, const uint8_t* w, float* 
                         for (int m = mt; m < mx4; m += 4) {
                             const activations_q8_32* qq[4] = {q8[m].get(), q8[m + 1].get(),
                                                               q8[m + 2].get(), q8[m + 3].get()};
-                            for (int n = nt; n < nt1; ++n) {
+                            int n = nt;
+                            if (w2)
+                                for (; n + 2 <= nt1; n += 2) {
+                                    const size_t o = (size_t)(m - mt) * nw + (n - nt);
+                                    __vector float a0[8], a1[8];
+                                    for (int r = 0; r < 4; ++r) {
+                                        a0[r] = A0[o + r * nw];
+                                        a1[r] = A1[o + r * nw];
+                                        a0[4 + r] = A0[o + 1 + r * nw];
+                                        a1[4 + r] = A1[o + 1 + r * nw];
+                                    }
+                                    W2X4r(wr + (size_t)n * rrow, wr + (size_t)(n + 1) * rrow, qq, i0, i1, a0, a1);
+                                    for (int r = 0; r < 4; ++r) {
+                                        A0[o + r * nw] = a0[r];
+                                        A1[o + r * nw] = a1[r];
+                                        A0[o + 1 + r * nw] = a0[4 + r];
+                                        A1[o + 1 + r * nw] = a1[4 + r];
+                                    }
+                                }
+                            for (; n < nt1; ++n) {
                                 const size_t o = (size_t)(m - mt) * nw + (n - nt);
                                 __vector float a0[4] = {A0[o], A0[o + nw], A0[o + 2 * nw], A0[o + 3 * nw]};
                                 __vector float a1[4] = {A1[o], A1[o + nw], A1[o + 2 * nw], A1[o + 3 * nw]};
@@ -926,7 +955,8 @@ static inline void gemv_q4_0_transB_vsx(const float* a, const uint8_t* w,
     gemv_q32_transB_ppc<FORGE_PPC_ROWDOT(q4_0), FORGE_PPC_ROWDOT2(q4_0),
                         FORGE_PPC_ROWDOTX4(q4_0), FORGE_PPC_X4RANGE(q4_0),
                         FORGE_PPC_X4FINISH(q4_0), FORGE_PPC_X4IRANGE(q4_0),
-                        FORGE_PPC_X4RRANGE(q4_0), FORGE_PPC_Q32RGET(q4_0)>(a, w, out, M, K, N, 18);
+                        FORGE_PPC_X4RRANGE(q4_0), FORGE_PPC_Q32RGET(q4_0),
+                        FORGE_PPC_W2X4R(q4_0)>(a, w, out, M, K, N, 18);
 }
 
 // Q8_0 block = 34 bytes: d[2](fp16) + qs[32](signed int8)
@@ -935,7 +965,8 @@ static inline void gemv_q8_0_transB_vsx(const float* a, const uint8_t* w,
     gemv_q32_transB_ppc<FORGE_PPC_ROWDOT(q8_0), FORGE_PPC_ROWDOT2(q8_0),
                         FORGE_PPC_ROWDOTX4(q8_0), FORGE_PPC_X4RANGE(q8_0),
                         FORGE_PPC_X4FINISH(q8_0), FORGE_PPC_X4IRANGE(q8_0),
-                        FORGE_PPC_X4RRANGE(q8_0), FORGE_PPC_Q32RGET(q8_0)>(a, w, out, M, K, N, 34);
+                        FORGE_PPC_X4RRANGE(q8_0), FORGE_PPC_Q32RGET(q8_0),
+                        FORGE_PPC_W2X4R(q8_0)>(a, w, out, M, K, N, 34);
 }
 
 // Q4_1 block = 20 bytes: d[2] + m[2] (fp16) + qs[16]; q = d * nibble + m
@@ -944,7 +975,8 @@ static inline void gemv_q4_1_transB_vsx(const float* a, const uint8_t* w,
     gemv_q32_transB_ppc<FORGE_PPC_ROWDOT(q4_1), FORGE_PPC_ROWDOT2(q4_1),
                         FORGE_PPC_ROWDOTX4(q4_1), FORGE_PPC_X4RANGE(q4_1),
                         FORGE_PPC_X4FINISH(q4_1), FORGE_PPC_X4IRANGE(q4_1),
-                        FORGE_PPC_X4RRANGE(q4_1), FORGE_PPC_Q32RGET(q4_1)>(a, w, out, M, K, N, 20);
+                        FORGE_PPC_X4RRANGE(q4_1), FORGE_PPC_Q32RGET(q4_1),
+                        FORGE_PPC_W2X4R(q4_1)>(a, w, out, M, K, N, 20);
 }
 
 // Q5_0 block = 22 bytes: d[2](fp16) + qh[4](bit5) + qs[16](nibbles); value = 5bit - 16
@@ -953,7 +985,8 @@ static inline void gemv_q5_0_transB_vsx(const float* a, const uint8_t* w,
     gemv_q32_transB_ppc<FORGE_PPC_ROWDOT(q5_0), FORGE_PPC_ROWDOT2(q5_0),
                         FORGE_PPC_ROWDOTX4(q5_0), FORGE_PPC_X4RANGE(q5_0),
                         FORGE_PPC_X4FINISH(q5_0), FORGE_PPC_X4IRANGE(q5_0),
-                        FORGE_PPC_X4RRANGE(q5_0), FORGE_PPC_Q32RGET(q5_0)>(a, w, out, M, K, N, 22);
+                        FORGE_PPC_X4RRANGE(q5_0), FORGE_PPC_Q32RGET(q5_0),
+                        FORGE_PPC_W2X4R(q5_0)>(a, w, out, M, K, N, 22);
 }
 
 // Q5_1 block = 24 bytes: d[2](fp16) + m[2](fp16) + qh[4](bit5) + qs[16](nibbles)
@@ -962,7 +995,8 @@ static inline void gemv_q5_1_transB_vsx(const float* a, const uint8_t* w,
     gemv_q32_transB_ppc<FORGE_PPC_ROWDOT(q5_1), FORGE_PPC_ROWDOT2(q5_1),
                         FORGE_PPC_ROWDOTX4(q5_1), FORGE_PPC_X4RANGE(q5_1),
                         FORGE_PPC_X4FINISH(q5_1), FORGE_PPC_X4IRANGE(q5_1),
-                        FORGE_PPC_X4RRANGE(q5_1), FORGE_PPC_Q32RGET(q5_1)>(a, w, out, M, K, N, 24);
+                        FORGE_PPC_X4RRANGE(q5_1), FORGE_PPC_Q32RGET(q5_1),
+                        FORGE_PPC_W2X4R(q5_1)>(a, w, out, M, K, N, 24);
 }
 
 #endif // USE_ALTIVEC
