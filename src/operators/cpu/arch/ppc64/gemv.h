@@ -110,6 +110,17 @@ struct activations_q8_32 {
 
     activations_q8_32(const float* a, int K)
         : nb(K / 32), qs((size_t)(K / 32) * 32), d(K / 32), sum(K / 32) {
+#if !defined(__LITTLE_ENDIAN__)
+        if (g_ppc_qact) {
+            quantize_vec(a);
+            return;
+        }
+#endif
+        quantize_scalar(a);
+    }
+
+    // quantize_row_q8_0_act (scalar), then the per-block sums.
+    void quantize_scalar(const float* a) {
         scratch_vec<block_q8_0_act> blocks(nb);
         quantize_row_q8_0_act(a, blocks.data(), nb * 32);
         for (int i = 0; i < nb; ++i) {
@@ -122,6 +133,68 @@ struct activations_q8_32 {
         }
     }
 
+#if !defined(__LITTLE_ENDIAN__)
+    // FORGE_PPC_QACT=1: the same quantization in AltiVec, bit-identical to
+    // quantize_scalar for finite inputs. |x|max by vec_max; d = amax / 127 and
+    // its reciprocal stay scalar (one IEEE divide each, as before); x * id is
+    // vmaddfp with a -0 addend (one rounding = the scalar product); the
+    // +-0.5, the clamp and the truncation (vctsxs) match the scalar steps.
+    // Blocks with amax < 2^-60 take the scalar code (denormal inputs); above
+    // that, a flushed denormal input or product rounds to 0 either way.
+    void quantize_vec(const float* a) {
+        typedef __vector float vf;
+        const vf nzero = vec_splats(-0.0f), zero = vec_splats(0.0f);
+        const vf half = vec_splats(0.5f), nhalf = vec_splats(-0.5f);
+        const vf hi = vec_splats(127.0f), lo = vec_splats(-128.0f);
+        const __vector signed int izero = vec_splats(0);
+        for (int i = 0; i < nb; ++i) {
+            const float* p = a + (size_t)i * 32;
+            vf x[8];
+            for (int j = 0; j < 8; ++j) x[j] = ppc_load(p + 4 * j);
+            vf m = vec_max(vec_max(vec_max(vec_abs(x[0]), vec_abs(x[1])), vec_max(vec_abs(x[2]), vec_abs(x[3]))),
+                           vec_max(vec_max(vec_abs(x[4]), vec_abs(x[5])), vec_max(vec_abs(x[6]), vec_abs(x[7]))));
+            m = vec_max(m, vec_sld(m, m, 8));
+            m = vec_max(m, vec_sld(m, m, 4));
+            alignas(16) float mm[4];
+            vec_st(m, 0, mm);
+            const float amax = mm[0];
+            if (amax > 0.0f && amax < 0x1p-60f) {
+                // Tiny block: AltiVec may flush denormal inputs (VSCR[NJ]) where the
+                // scalar code multiplies them by a huge or infinite 1/d. Keep the
+                // scalar result exactly.
+                block_q8_0_act blk;
+                quantize_row_q8_0_act(p, &blk, 32);
+                std::memcpy(qs.data() + (size_t)i * 32, blk.qs, 32);
+                d[i] = blk.d;
+                int s = 0;
+                for (int j = 0; j < 32; ++j) s += blk.qs[j];
+                sum[i] = s;
+                continue;
+            }
+            const float dd = amax / 127.0f;
+            const float id = (amax > 0.0f) ? (1.0f / dd) : 0.0f;
+            d[i] = dd;
+            const vf idv = vec_splats(id);
+            __vector signed int q[8];
+            for (int j = 0; j < 8; ++j) {
+                vf y = vec_madd(x[j], idv, nzero);
+                y = vec_add(y, vec_sel(nhalf, half, (__vector __bool int)vec_cmpge(y, zero)));
+                y = vec_max(vec_min(y, hi), lo);
+                q[j] = vec_cts(y, 0);
+            }
+            const __vector signed char b0 = vec_packs(vec_packs(q[0], q[1]), vec_packs(q[2], q[3]));
+            const __vector signed char b1 = vec_packs(vec_packs(q[4], q[5]), vec_packs(q[6], q[7]));
+            int8_t* o = qs.data() + (size_t)i * 32;
+            vec_st(b0, 0, o);
+            vec_st(b1, 16, o);
+            const __vector signed int s4 = vec_sums(vec_sum4s(b1, vec_sum4s(b0, izero)), izero);
+            alignas(16) int ss[4];
+            vec_st(s4, 0, ss);
+            sum[i] = ss[3];
+        }
+    }
+#endif
+
     // Prefill only: the quants of each group of 4 blocks re-laid so that
     // 16-byte vector j holds bytes [4j, 4j + 4) of the 4 blocks in turn
     // (block-interleaved words). Paired with the same interleave of the weight
@@ -131,6 +204,27 @@ struct activations_q8_32 {
     void interleave() {
         const int nb4 = nb & ~3;
         qsi.resize((size_t)nb4 * 32);
+#if !defined(__LITTLE_ENDIAN__)
+        if (g_ppc_qact) {
+            // Same word transpose as q32_w_interleave, on aligned vectors.
+            typedef __vector unsigned int vui;
+            for (int g = 0; g < nb4; g += 4) {
+                const int8_t* src = qs.data() + (size_t)g * 32;
+                int8_t* dst = qsi.data() + (size_t)g * 32;
+                for (int half = 0; half < 2; ++half) {
+                    const vui w0 = (vui)vec_ld(16 * half, src), w1 = (vui)vec_ld(32 + 16 * half, src);
+                    const vui w2 = (vui)vec_ld(64 + 16 * half, src), w3 = (vui)vec_ld(96 + 16 * half, src);
+                    const vui m0 = vec_mergeh(w0, w2), m1 = vec_mergeh(w1, w3);
+                    const vui m2 = vec_mergel(w0, w2), m3 = vec_mergel(w1, w3);
+                    vec_st(vec_mergeh(m0, m1), 64 * half, (unsigned int*)dst);
+                    vec_st(vec_mergel(m0, m1), 64 * half + 16, (unsigned int*)dst);
+                    vec_st(vec_mergeh(m2, m3), 64 * half + 32, (unsigned int*)dst);
+                    vec_st(vec_mergel(m2, m3), 64 * half + 48, (unsigned int*)dst);
+                }
+            }
+            return;
+        }
+#endif
         for (int g = 0; g < nb4; g += 4)
             for (int j = 0; j < 8; ++j)
                 for (int b = 0; b < 4; ++b)

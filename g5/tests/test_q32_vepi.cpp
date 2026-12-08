@@ -203,6 +203,47 @@ int main() {
         printf("repacked kernels (x4r) vs x4i: %d mismatches  %s\n", bad3, bad3 ? "FAIL" : "OK");
         if (bad3) fails++;
     }
+    // vector activation quantization + interleave vs the scalar code
+    {
+        int bad4 = 0;
+        long checked = 0;
+        for (int rep = 0; rep < 400; ++rep) {
+            const int K = 32 * (1 + rep % 40);
+            std::vector<float> a(K + 1);
+            float* ap = a.data() + (rep & 1);   // unaligned rows too
+            for (int j = 0; j < K; ++j) {
+                switch (rep % 8) {
+                case 0: ap[j] = urand(-2.f, 2.f); break;
+                case 1: ap[j] = urand(-1e-30f, 1e-30f); break;                // tiny
+                case 2: ap[j] = (j % 3) ? 0.0f : -0.0f; break;                   // all zero blocks
+                case 3: ap[j] = urand(-3e4f, 3e4f); break;                       // large
+                case 4: ap[j] = (float)((int)(rng() % 255) - 127) * 0.5f; break; // ties at +-0.5
+                case 5: ap[j] = (j % 32 == 0) ? 127.0f : (float)((int)(rng() % 255) - 127); break;
+                case 6: ap[j] = (j % 32 == 5) ? -1e-38f : urand(-1e-37f, 1e-37f); break; // denormals
+                default: ap[j] = urand(-1.f, 1.f) * (float)(1 << (rng() % 20)); break;
+                }
+            }
+            activations_q8_32 x(ap, K), y(ap, K);
+            x.quantize_scalar(ap);
+            y.quantize_vec(ap);
+            if (std::memcmp(x.qs.data(), y.qs.data(), K) || std::memcmp(x.d.data(), y.d.data(), 4 * (K / 32)) ||
+                std::memcmp(x.sum.data(), y.sum.data(), 4 * (K / 32))) {
+                if (bad4++ < 5) printf("quantize mismatch rep %d K %d\n", rep, K);
+            }
+            // interleave: vector (g_ppc_qact) vs scalar reference
+            y.interleave();
+            const int nb4 = (K / 32) & ~3;
+            for (int g = 0; g < nb4; g += 4)
+                for (int j = 0; j < 8; ++j)
+                    for (int b = 0; b < 4; ++b)
+                        if (std::memcmp(y.qsi.data() + (size_t)g * 32 + j * 16 + b * 4,
+                                        y.qs.data() + (size_t)(g + b) * 32 + j * 4, 4)) bad4++;
+            checked += K;
+        }
+        printf("vector activation quantize/interleave vs scalar: %ld values, %d mismatches  %s\n", checked, bad4, bad4 ? "FAIL" : "OK");
+        if (bad4) fails++;
+    }
+    printf("QACT=%d\n", g_ppc_qact);
     printf("Q32R=%d\n", g_ppc_q32r);
     printf("Q32I=%d\n", g_ppc_q32i);
     printf(fails ? "FAILED\n" : "ALL OK\n");

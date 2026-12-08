@@ -98,6 +98,12 @@ static void flash_attn_prefill_head(
             // Pack K tile transposed: K_f32[d*tile_kv + tk] = k[kv_h][ic+tk][d]
             // Stride is tile_kv (NOT BLOCK_KV): simd_gemm reads B with stride N
             // == tile_kv, and KQ rows below are indexed with the same stride.
+#ifdef USE_ALTIVEC
+            if (ppc_pattn() && (tile_kv & 3) == 0 && (head_dim & 3) == 0)
+                forge::cpu::attn_pack_kT_ppc(K_f32.data(), k_head + (size_t)ic * kv_stride, tile_kv,
+                                             head_dim, kv_stride);
+            else
+#endif
             for (int tk = 0; tk < tile_kv; ++tk) {
                 const float* kr = k_head + (size_t)(ic + tk) * kv_stride;
                 for (int d = 0; d < head_dim; ++d) K_f32[(size_t)d * tile_kv + tk] = kr[d];
@@ -106,6 +112,15 @@ static void flash_attn_prefill_head(
             forge::cpu::simd_gemm(KQ.data(), Q_q.data(), K_f32.data(), tile_q, head_dim, tile_kv);
 
             // scale + apply mask / causal
+#ifdef USE_ALTIVEC
+            if (ppc_pattn() && !mask_data) {
+                for (int tq = 0; tq < tile_q; ++tq) {
+                    const int q_abs = kv_len - q_len + (i + tq);
+                    forge::cpu::attn_scale_row_ppc(KQ.data() + (size_t)tq * tile_kv, tile_kv, scale,
+                                                   causal ? q_abs - ic : tile_kv);
+                }
+            } else
+#endif
             for (int tq = 0; tq < tile_q; ++tq) {
                 const int q_abs = kv_len - q_len + (i + tq);
                 float* row = KQ.data() + (size_t)tq * tile_kv;
@@ -230,6 +245,12 @@ static void flash_attn_prefill_head_partial(
                 prefill_tile_dead(i, tile_q, ic, tile_kv, q_len, kv_len, mask_data, causal))
                 continue;
 
+#ifdef USE_ALTIVEC
+            if (ppc_pattn() && (tile_kv & 3) == 0 && (head_dim & 3) == 0)
+                forge::cpu::attn_pack_kT_ppc(K_f32.data(), k_head + (size_t)ic * kv_stride, tile_kv,
+                                             head_dim, kv_stride);
+            else
+#endif
             for (int tk = 0; tk < tile_kv; ++tk) {
                 const float* kr = k_head + (size_t)(ic + tk) * kv_stride;
                 for (int d = 0; d < head_dim; ++d) K_f32[(size_t)d * tile_kv + tk] = kr[d];
@@ -237,6 +258,15 @@ static void flash_attn_prefill_head_partial(
             std::memset(KQ.data(), 0, (size_t)BLOCK_Q * BLOCK_KV * sizeof(float));
             forge::cpu::simd_gemm(KQ.data(), Q_q.data(), K_f32.data(), tile_q, head_dim, tile_kv);
 
+#ifdef USE_ALTIVEC
+            if (ppc_pattn() && !mask_data) {
+                for (int tq = 0; tq < tile_q; ++tq) {
+                    const int q_abs = kv_len - q_len + (i + tq);
+                    forge::cpu::attn_scale_row_ppc(KQ.data() + (size_t)tq * tile_kv, tile_kv, scale,
+                                                   causal ? q_abs - ic : tile_kv);
+                }
+            } else
+#endif
             for (int tq = 0; tq < tile_q; ++tq) {
                 const int q_abs = kv_len - q_len + (i + tq);
                 float* row = KQ.data() + (size_t)tq * tile_kv;

@@ -279,6 +279,9 @@ inline const int g_ppc_q32r_log = ppc_env_int("FORGE_PPC_Q32R_LOG", 0, 0, 1);
 // four activation rows (dot_q32_w2x4r_range), so each activation load feeds
 // two weight rows. Bit-identical; 0 = one row per pass (A/B only).
 inline const int g_ppc_q32w2 = ppc_env_int("FORGE_PPC_Q32W2", 1, 0, 1);
+// FORGE_PPC_QACT=1: AltiVec activation quantization and interleave for the
+// 32-element-block GEMVs (bit-identical); 0 = the scalar code (A/B only).
+inline const int g_ppc_qact = ppc_env_int("FORGE_PPC_QACT", 1, 0, 1);
 inline const int g_ppc_mt = ppc_env_int("FORGE_PPC_MT", 32, 4, 64);
 inline const int g_ppc_nt = ppc_env_int("FORGE_PPC_NT", 32, 1, 64);
 static inline int ppc_pf_bytes() { return g_ppc_pf_bytes; }

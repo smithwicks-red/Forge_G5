@@ -72,6 +72,11 @@ bool swap_layout(DataType dtype, SwapLayout& l) {
 
 }  // namespace
 
+size_t byteswap_block_bytes(DataType dtype) {
+    SwapLayout l;
+    return swap_layout(dtype, l) ? l.block_bytes : 0;
+}
+
 bool byteswap_tensor_data(DataType dtype, void* data, size_t nbytes) {
     SwapLayout l;
     if (!swap_layout(dtype, l) || nbytes % l.block_bytes != 0)

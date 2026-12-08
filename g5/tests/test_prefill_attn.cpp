@@ -56,6 +56,32 @@ int main() {
         }
         wexp = std::max(wexp, std::fabs(s - sref) / sref);
     }
+    // K-tile transpose pack and the scale/causal row helper vs the scalar loops
+    {
+        int bad = 0;
+        for (int t = 0; t < 400; ++t) {
+            const int tile_kv = 4 * (1 + rng() % 16), head_dim = 4 * (1 + rng() % 32), kvs = head_dim * (1 + rng() % 3);
+            std::vector<float> k((size_t)tile_kv * kvs + 8), kt1((size_t)tile_kv * head_dim), kt2(kt1.size());
+            for (auto& x : k) x = ur(-3, 3);
+            const float* kr = k.data() + (t & 3);
+            attn_pack_kT_ppc(kt1.data(), kr, tile_kv, head_dim, kvs);
+            for (int tk = 0; tk < tile_kv; ++tk)
+                for (int d = 0; d < head_dim; ++d) kt2[(size_t)d * tile_kv + tk] = kr[(size_t)tk * kvs + d];
+            if (std::memcmp(kt1.data(), kt2.data(), kt1.size() * 4)) ++bad;
+            const int n = 1 + rng() % 64;
+            const int limit = (t % 3 == 0) ? n : (int)(rng() % (n + 8)) - 4;
+            const float scale = ur(0.05f, 0.2f);
+            std::vector<float> r1(n + 1), r2(n + 1);
+            for (int j = 0; j <= n; ++j) r1[j] = r2[j] = ur(-50, 50);
+            float* a = r1.data() + (t & 1);
+            float* b = r2.data() + (t & 1);
+            attn_scale_row_ppc(a, n, scale, limit);
+            for (int j = 0; j < n; ++j) b[j] = j > limit ? -1e30f : b[j] * scale;
+            if (std::memcmp(a, b, n * 4)) ++bad;
+        }
+        printf("pack/scale helpers vs scalar: %d mismatches  %s\n", bad, bad ? "FAIL" : "OK");
+        fails += bad;
+    }
     printf("softmax-row worst sum rel err %.3g\n", wexp);
     printf(fails ? "FAILED %d\n" : "ALL OK\n", fails);
     return fails != 0;

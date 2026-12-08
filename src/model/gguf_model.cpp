@@ -484,19 +484,39 @@ bool GgufModel::load(const std::string& path) {
         }
         uint8_t* base = static_cast<uint8_t*>(mapped_data_);
         uint64_t converted = 0;
+        // Validate every tensor first (nothing is touched on failure), then
+        // convert in block-aligned pieces of ~4 MB spread over the cores: the
+        // work is mostly copy-on-write page faults, which overlap well.
+        struct Piece { DataType dtype; uint8_t* p; size_t n; };
+        std::vector<Piece> pieces;
         for (const auto& lt : tensors_) {
             const bool in_bounds = lt.file_offset >= 0 && lt.data_size >= 0 &&
                                    static_cast<uint64_t>(lt.file_offset) +
                                            static_cast<uint64_t>(lt.data_size) <= mapped_size_;
-            if (!in_bounds || !byteswap_tensor_data(lt.dtype, base + lt.file_offset,
-                                                    static_cast<size_t>(lt.data_size))) {
+            const size_t bb = byteswap_block_bytes(lt.dtype);
+            const size_t n = static_cast<size_t>(lt.data_size);
+            if (!in_bounds || bb == 0 || n % bb != 0) {
                 LOG_ERROR("GGUF: cannot convert tensor '" + lt.name + "' (" +
                           dtype_name(lt.dtype) + ") to host byte order");
                 close();
                 return false;
             }
+            const size_t step = std::max<size_t>(1, (4u << 20) / bb) * bb;
+            for (size_t off = 0; off < n; off += step)
+                pieces.push_back({lt.dtype, base + lt.file_offset + off, std::min(step, n - off)});
             converted += static_cast<uint64_t>(lt.data_size);
         }
+        int nthreads = static_cast<int>(std::thread::hardware_concurrency());
+        nthreads = std::max(1, std::min(nthreads, 8));
+        std::atomic<size_t> next{0};
+        auto work = [&]() {
+            for (size_t k; (k = next.fetch_add(1)) < pieces.size();)
+                byteswap_tensor_data(pieces[k].dtype, pieces[k].p, pieces[k].n);
+        };
+        std::vector<std::thread> workers;
+        for (int t = 1; t < nthreads; ++t) workers.emplace_back(work);
+        work();
+        for (auto& w : workers) w.join();
         LOG_INFO("GGUF: converted " + std::to_string(converted / (1024 * 1024)) + " MB of " +
                  (kHostBigEndian ? "little" : "big") + "-endian tensor data to host order");
     }

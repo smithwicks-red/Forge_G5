@@ -238,6 +238,46 @@ static inline float attn_tile_max_ppc(const float* row, int n) {
     return m;
 }
 
+// Prefill tile helpers (FORGE_PPC_PATTN=1), exact rearrangements of the
+// scalar loops in flash_attn_prefill_head.
+// attn_pack_kT_ppc: K_f32[d * tile_kv + tk] = k_head[(ic + tk) * kv_stride + d],
+// by 4x4 word transposes. Requires tile_kv % 4 == 0 and head_dim % 4 == 0.
+static inline void attn_pack_kT_ppc(float* kt, const float* k_rows, int tile_kv, int head_dim,
+                                    int kv_stride) {
+    typedef __vector float vf;
+    for (int tk = 0; tk < tile_kv; tk += 4) {
+        const float* r0 = k_rows + (size_t)tk * kv_stride;
+        const float* r1 = r0 + kv_stride;
+        const float* r2 = r1 + kv_stride;
+        const float* r3 = r2 + kv_stride;
+        for (int d = 0; d < head_dim; d += 4) {
+            const vf a = ppc_load(r0 + d), b = ppc_load(r1 + d), c = ppc_load(r2 + d), e = ppc_load(r3 + d);
+            const vf m0 = vec_mergeh(a, c), m1 = vec_mergeh(b, e);
+            const vf m2 = vec_mergel(a, c), m3 = vec_mergel(b, e);
+            ppc_store(vec_mergeh(m0, m1), kt + (size_t)d * tile_kv + tk);
+            ppc_store(vec_mergel(m0, m1), kt + (size_t)(d + 1) * tile_kv + tk);
+            ppc_store(vec_mergeh(m2, m3), kt + (size_t)(d + 2) * tile_kv + tk);
+            ppc_store(vec_mergel(m2, m3), kt + (size_t)(d + 3) * tile_kv + tk);
+        }
+    }
+}
+
+// attn_scale_row_ppc: row[tk] = row[tk] * scale, or -1e30 where tk > limit
+// (causal; pass limit >= n for no masking). x * scale is vmaddfp with a -0
+// addend: the same single rounding as the scalar product.
+static inline void attn_scale_row_ppc(float* row, int n, float scale, int limit) {
+    const __vector float vs = vec_splats(scale), nz = vec_splats(-0.0f), neg = vec_splats(-1e30f);
+    const __vector signed int lim = vec_splats(limit);
+    __vector signed int idx = {0, 1, 2, 3};
+    const __vector signed int four = vec_splats(4);
+    int j = 0;
+    for (; j + 3 < n; j += 4, idx = vec_add(idx, four)) {
+        const __vector float x = vec_madd(ppc_load(row + j), vs, nz);
+        ppc_store(vec_sel(x, neg, vec_cmpgt(idx, lim)), row + j);
+    }
+    for (; j < n; ++j) row[j] = j > limit ? -1e30f : row[j] * scale;
+}
+
 static inline float attn_exp_row_ppc(float* row, int n, float Mnew) {
     const __vector float vM = vec_splats(Mnew);
     const __vector float vneg = vec_splats(-1e30f);

@@ -13,6 +13,9 @@
 #include "forge/dtype_contract.h"
 
 #include "cpu/simd.h"
+#if defined(USE_ALTIVEC)
+#    include "cpu/common/thread_pool.h"
+#endif
 
 #ifdef USE_CUDA
 #    include <cuda_runtime.h>
@@ -181,6 +184,18 @@ TensorPtr silu_multiply(const TensorPtr& gate, const TensorPtr& up) {
         const float* g_data = static_cast<const float*>(gate->data());
         const float* u_data = static_cast<const float*>(up->data());
         float* o_data = static_cast<float*>(out->data());
+#if defined(USE_ALTIVEC)
+        // Prefill-sized inputs: split across the pool in multiples of 4, so
+        // every element takes the same vector (or tail) code as one call.
+        if (n >= 16384) {
+            const int n4 = n & ~3;
+            forge::cpu::parallel_for_chunks(n4 / 4, 1024, [&](int g0, int g1) {
+                forge::cpu::silu_mul_f32_vec(g_data + 4 * (size_t)g0, u_data + 4 * (size_t)g0,
+                                             o_data + 4 * (size_t)g0, 4 * (g1 - g0));
+            });
+            if (n4 < n) forge::cpu::silu_mul_f32_vec(g_data + n4, u_data + n4, o_data + n4, n - n4);
+        } else
+#endif
         forge::cpu::silu_mul_f32_vec(g_data, u_data, o_data, n);
     }
     return out;

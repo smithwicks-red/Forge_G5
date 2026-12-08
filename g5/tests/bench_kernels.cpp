@@ -197,5 +197,15 @@ int main() {
             report("q8_0 w2x4r range (repacked, 2 rows)", f24, NR * nb / 8.0);
         }
     }
+    // ---- prefill attention GEMM: 64 x 64 x 64 fp32 (QK and PV tiles); MAC = fused multiply-add
+    {
+        std::vector<float> A(64 * 64 + 4), B(64 * 64 + 4), C(64 * 64 + 4);
+        float* a = A.data() + ((4 - ((uintptr_t)A.data() >> 2)) & 3);
+        float* b = B.data() + ((4 - ((uintptr_t)B.data() >> 2)) & 3);
+        float* c = C.data() + ((4 - ((uintptr_t)C.data() >> 2)) & 3);
+        for (int i = 0; i < 64 * 64; ++i) { a[i] = (float)(rng() % 7) * 0.1f; b[i] = (float)(rng() % 5) * 0.1f; c[i] = 0; }
+        auto fg = [&]() { simd_gemm(c, a, b, 64, 64, 64); sink = c[5]; };
+        report("attn simd_gemm 64x64x64 fp32", fg, 64.0 * 64 * 64 / 1024);
+    }
     return 0;
 }
