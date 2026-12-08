@@ -542,9 +542,9 @@ static inline void gemv_q32_transB_ppc(const float* a, const uint8_t* w, float* 
     cpu::parallel_for(M, [&](int m) {
         q8[m].reset(new activations_q8_32(a + (size_t)m * K, K));
     });
-    if (X4Range != nullptr && g_ppc_prefill_x4 && g_ppc_kq_order == 1) {
-        // L1-blocked order, as in gemm_kquant_vepi: K chunks of 4 * FORGE_PPC_KB
-        // blocks (512 elements at KB = 4; 32 Q8_0 rows x 16 blocks = 17 KB),
+    if (X4Range != nullptr && g_ppc_prefill_x4 && g_ppc_q32_order == 1) {
+        // L1-blocked order (FORGE_PPC_Q32ORD=1), as in gemm_kquant_vepi: K
+        // chunks of 4 * FORGE_PPC_KB blocks (1024 elements at KB = 8),
         // each group of 4 activation rows sweeps the tile's weight rows while
         // the chunk is L1-resident. Accumulators persist across chunks and the
         // blocks are still added in ascending order: bit-identical results.
