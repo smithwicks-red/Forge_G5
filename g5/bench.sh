@@ -14,7 +14,7 @@ OUT=g5/results/$(date +%Y%m%d-%H%M%S)-$(basename "$M" .gguf).txt
     echo "commit: $(sed 's/.*"sha": *"\([0-9a-f]\{10\}\).*/\1/' .commit 2>/dev/null)"
   fi
   echo "build:  $(cat $BUILD/.g5stamp 2>/dev/null)"
-  echo "env:    FORGE_PPC_PF=${FORGE_PPC_PF-default} FORGE_PPC_ROWS=${FORGE_PPC_ROWS-default} FORGE_PPC_X4=${FORGE_PPC_X4-default} FORGE_PPC_ATTN=${FORGE_PPC_ATTN-default} FORGE_PPC_EXP=${FORGE_PPC_EXP-default}"
+  echo "env:    FORGE_PPC_PF=${FORGE_PPC_PF-default} FORGE_PPC_ROWS=${FORGE_PPC_ROWS-default} FORGE_PPC_X4=${FORGE_PPC_X4-default} FORGE_PPC_ATTN=${FORGE_PPC_ATTN-default} FORGE_PPC_EXP=${FORGE_PPC_EXP-default} FORGE_PPC_PATTN=${FORGE_PPC_PATTN-default}"
   echo "model:  $M"
   echo "date:   $(date)"
   "$BUILD/forge-cli" -m "$M" --bench "$@" 2>&1

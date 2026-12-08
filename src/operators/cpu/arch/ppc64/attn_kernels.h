@@ -3,6 +3,8 @@
 // Provides dot product, scale, and fused-multiply-add for online-softmax
 // attention (both decode and prefill paths).
 
+#include <algorithm>
+
 #include "ppc_simd.h"
 
 namespace forge {
@@ -122,9 +124,15 @@ static inline void mul_vec_f32(float* dst, const float* v, int n) {
 }
 
 // ---- simd_gemm: C[M x N] += A[M x K] * B[K x N] (row-major, N contiguous) ----
-// Scalar fallback for tiled prefill attention (x86 provides an AVX2 version).
-// Accumulating GEMM, no internal memset / no internal OpenMP.
-static inline void simd_gemm(float* C, const float* A, const float* B, int M, int K, int N) {
+// Used by the tiled prefill attention (QK^T and PV, tiles of 64). The scalar
+// loop is kept as the FORGE_PPC_PATTN=0 path. The AltiVec path is a register-
+// blocked R x (4*NV) microkernel (R <= 4 rows, NV <= 4 vectors = 16 columns):
+// per k it loads NV B vectors and splats R A values (taken from one A vector
+// per 4 k, so no scalar->vector moves), giving R*NV vmaddfp per k from
+// registers. Each C element still accumulates a_k * b_k in ascending k with a
+// fused multiply-add, the same sequence as the scalar loop under GCC's default
+// fp-contract=fast.
+static inline void simd_gemm_scalar(float* C, const float* A, const float* B, int M, int K, int N) {
     for (int m = 0; m < M; ++m) {
         const float* a_row = A + (size_t)m * K;
         float* c_row = C + (size_t)m * N;
@@ -134,6 +142,130 @@ static inline void simd_gemm(float* C, const float* A, const float* B, int M, in
             for (int n = 0; n < N; ++n) c_row[n] += av * b_row[n];
         }
     }
+}
+
+template <bool AL>
+static FORGE_PPC_INLINE __vector float sg_ld(const float* p) {
+    if constexpr (AL) return ppc_load_aligned(p);
+    else return ppc_load(p);
+}
+
+template <bool AL, int R, int NV>
+static FORGE_PPC_INLINE void sg_kernel(float* C, const float* A, const float* B, int K, int N,
+                                       int lda) {
+    __vector float acc[R][NV];
+    for (int r = 0; r < R; ++r)
+        for (int v = 0; v < NV; ++v) acc[r][v] = sg_ld<AL>(C + (size_t)r * N + 4 * v);
+    int k = 0;
+    for (; k + 3 < K; k += 4) {
+        __vector float av[R];
+        for (int r = 0; r < R; ++r) av[r] = sg_ld<AL>(A + (size_t)r * lda + k);
+#define FORGE_SG_STEP(L)                                                                 \
+        {                                                                                \
+            const float* br = B + (size_t)(k + L) * N;                                   \
+            __vector float bv[NV];                                                       \
+            for (int v = 0; v < NV; ++v) bv[v] = sg_ld<AL>(br + 4 * v);                 \
+            for (int r = 0; r < R; ++r) {                                                \
+                const __vector float a = vec_splat(av[r], L);                            \
+                for (int v = 0; v < NV; ++v) acc[r][v] = vec_madd(a, bv[v], acc[r][v]); \
+            }                                                                            \
+        }
+        FORGE_SG_STEP(0) FORGE_SG_STEP(1) FORGE_SG_STEP(2) FORGE_SG_STEP(3)
+#undef FORGE_SG_STEP
+    }
+    for (; k < K; ++k) {
+        const float* br = B + (size_t)k * N;
+        __vector float bv[NV];
+        for (int v = 0; v < NV; ++v) bv[v] = sg_ld<AL>(br + 4 * v);
+        for (int r = 0; r < R; ++r) {
+            const __vector float a = vec_splats(A[(size_t)r * lda + k]);
+            for (int v = 0; v < NV; ++v) acc[r][v] = vec_madd(a, bv[v], acc[r][v]);
+        }
+    }
+    for (int r = 0; r < R; ++r)
+        for (int v = 0; v < NV; ++v) {
+            if constexpr (AL) vec_st(acc[r][v], 0, C + (size_t)r * N + 4 * v);
+            else ppc_store(acc[r][v], C + (size_t)r * N + 4 * v);
+        }
+}
+
+template <bool AL, int R>
+static FORGE_PPC_INLINE void sg_rows(float* C, const float* A, const float* B, int K, int N) {
+    int n = 0;
+    for (; n + 15 < N; n += 16) sg_kernel<AL, R, 4>(C + n, A, B + n, K, N, K);
+    for (; n + 3 < N; n += 4) sg_kernel<AL, R, 1>(C + n, A, B + n, K, N, K);
+    for (; n < N; ++n)  // column tail: scalar, same k order
+        for (int r = 0; r < R; ++r) {
+            float c = C[(size_t)r * N + n];
+            for (int k = 0; k < K; ++k) c += A[(size_t)r * K + k] * B[(size_t)k * N + n];
+            C[(size_t)r * N + n] = c;
+        }
+}
+
+template <bool AL>
+static void simd_gemm_vec(float* C, const float* A, const float* B, int M, int K, int N) {
+    int m = 0;
+    for (; m + 3 < M; m += 4) sg_rows<AL, 4>(C + (size_t)m * N, A + (size_t)m * K, B, K, N);
+    switch (M - m) {
+        case 3: sg_rows<AL, 3>(C + (size_t)m * N, A + (size_t)m * K, B, K, N); break;
+        case 2: sg_rows<AL, 2>(C + (size_t)m * N, A + (size_t)m * K, B, K, N); break;
+        case 1: sg_rows<AL, 1>(C + (size_t)m * N, A + (size_t)m * K, B, K, N); break;
+        default: break;
+    }
+}
+
+static inline void simd_gemm(float* C, const float* A, const float* B, int M, int K, int N) {
+    if (!g_ppc_pattn) return simd_gemm_scalar(C, A, B, M, K, N);
+    const bool al = (((uintptr_t)C | (uintptr_t)A | (uintptr_t)B) & 15) == 0 &&
+                    (K & 3) == 0 && (N & 3) == 0;
+    if (al) simd_gemm_vec<true>(C, A, B, M, K, N);
+    else simd_gemm_vec<false>(C, A, B, M, K, N);
+}
+
+// ---- prefill online-softmax helpers for one row of a KV tile ----
+// row[0..n) holds scaled, masked scores (masked = -1e30).
+// attn_tile_max_ppc: the row max (-1e30 if fully masked).
+// attn_exp_row_ppc: row[j] = exp(row[j] - Mnew) with vector ppc_exp_f32,
+// masked -> exactly 0 (as std::exp(-1e30 - M) gave); returns the row sum.
+static inline float attn_tile_max_ppc(const float* row, int n) {
+    __vector float vm = vec_splats(-1e30f);
+    int j = 0;
+    for (; j + 3 < n; j += 4) vm = vec_max(vm, ppc_load(row + j));
+    float st[4] __attribute__((aligned(16)));
+    vec_st(vm, 0, st);
+    float m = std::max(std::max(st[0], st[1]), std::max(st[2], st[3]));
+    for (; j < n; ++j) m = std::max(m, row[j]);
+    return m;
+}
+
+static inline float attn_exp_row_ppc(float* row, int n, float Mnew) {
+    const __vector float vM = vec_splats(Mnew);
+    const __vector float vneg = vec_splats(-1e30f);
+    const __vector float vzero = vec_splats(0.0f);
+    __vector float vs = vzero;
+    int j = 0;
+    for (; j + 3 < n; j += 4) {
+        const __vector float x = ppc_load(row + j);
+        const __vector unsigned int dead = (__vector unsigned int)vec_cmple(x, vneg);
+        const __vector float e = vec_sel(ppc_exp_f32(x - vM), vzero, dead);
+        ppc_store(e, row + j);
+        vs = vs + e;
+    }
+    float st[4] __attribute__((aligned(16)));
+    vec_st(vs, 0, st);
+    float sum = ((st[0] + st[1]) + st[2]) + st[3];
+    for (; j < n; ++j) {
+        const float x = row[j];
+        float e = 0.0f;
+        if (x > -1e30f) {
+            float xb[4] __attribute__((aligned(16))) = {x - Mnew, 0, 0, 0};
+            vec_st(ppc_exp_f32(vec_ld(0, xb)), 0, xb);
+            e = xb[0];
+        }
+        row[j] = e;
+        sum += e;
+    }
+    return sum;
 }
 
 // ---- attn_decode_chunk_ppc: one (head, KV-chunk) unit of decode attention ----

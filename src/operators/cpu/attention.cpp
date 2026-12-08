@@ -18,6 +18,29 @@
 namespace forge {
 namespace ops {
 
+#ifdef USE_ALTIVEC
+static inline bool ppc_pattn() { return forge::cpu::g_ppc_pattn != 0; }
+#else
+static inline bool ppc_pattn() { return false; }
+#endif
+
+// True if every (query row, key) pair of the tile is masked out, so the tile
+// contributes nothing (the loop below would compute QK, find no valid entry
+// and continue). Skipping it is exact.
+static inline bool prefill_tile_dead(int i, int tile_q, int ic, int tile_kv, int q_len,
+                                     int kv_len, const float* mask_data, bool causal) {
+    if (mask_data) {
+        for (int tq = 0; tq < tile_q; ++tq) {
+            const float* mr = mask_data + (size_t)(i + tq) * kv_len + ic;
+            for (int tk = 0; tk < tile_kv; ++tk)
+                if (!(mr[tk] < -1e20f)) return false;
+        }
+        return true;
+    }
+    if (causal) return ic > kv_len - q_len + (i + tile_q - 1);
+    return false;
+}
+
 // Tiled prefill attention for a single query head.
 // Adapted from llama.cpp ggml_compute_forward_flash_attn_ext_tiled (ops.cpp:8706):
 //   - Q packed into BLOCK_Q rows, K packed transposed (K_f32[d*tile_kv + tk]),
@@ -68,6 +91,9 @@ static void flash_attn_prefill_head(
 
         for (int ic = 0; ic < kv_len; ic += BLOCK_KV) {
             const int tile_kv = BLOCK_KV < (kv_len - ic) ? BLOCK_KV : (kv_len - ic);
+            if (ppc_pattn() &&
+                prefill_tile_dead(i, tile_q, ic, tile_kv, q_len, kv_len, mask_data, causal))
+                continue;
 
             // Pack K tile transposed: K_f32[d*tile_kv + tk] = k[kv_h][ic+tk][d]
             // Stride is tile_kv (NOT BLOCK_KV): simd_gemm reads B with stride N
@@ -101,6 +127,9 @@ static void flash_attn_prefill_head(
             for (int tq = 0; tq < tile_q; ++tq) {
                 float* row = KQ.data() + (size_t)tq * tile_kv;
                 float tile_max = -1e30f;
+#ifdef USE_ALTIVEC
+                if (ppc_pattn()) tile_max = forge::cpu::attn_tile_max_ppc(row, tile_kv); else
+#endif
                 for (int tk = 0; tk < tile_kv; ++tk) tile_max = std::max(tile_max, row[tk]);
                 if (tile_max == -1e30f) continue;  // fully masked row
                 any_valid = true;
@@ -115,6 +144,9 @@ static void flash_attn_prefill_head(
                 M[tq] = Mnew;
 
                 float row_sum = 0.0f;
+#ifdef USE_ALTIVEC
+                if (ppc_pattn()) row_sum = forge::cpu::attn_exp_row_ppc(row, tile_kv, Mnew); else
+#endif
                 for (int tk = 0; tk < tile_kv; ++tk) {
                     float e = std::exp(row[tk] - Mnew);
                     row[tk] = e;
@@ -194,6 +226,9 @@ static void flash_attn_prefill_head_partial(
 
         for (int ic = kv_lo; ic < kv_hi; ic += BLOCK_KV) {
             const int tile_kv = BLOCK_KV < (kv_hi - ic) ? BLOCK_KV : (kv_hi - ic);
+            if (ppc_pattn() &&
+                prefill_tile_dead(i, tile_q, ic, tile_kv, q_len, kv_len, mask_data, causal))
+                continue;
 
             for (int tk = 0; tk < tile_kv; ++tk) {
                 const float* kr = k_head + (size_t)(ic + tk) * kv_stride;
@@ -222,6 +257,9 @@ static void flash_attn_prefill_head_partial(
             for (int tq = 0; tq < tile_q; ++tq) {
                 float* row = KQ.data() + (size_t)tq * tile_kv;
                 float tile_max = -1e30f;
+#ifdef USE_ALTIVEC
+                if (ppc_pattn()) tile_max = forge::cpu::attn_tile_max_ppc(row, tile_kv); else
+#endif
                 for (int tk = 0; tk < tile_kv; ++tk) tile_max = std::max(tile_max, row[tk]);
                 if (tile_max == -1e30f) continue;
                 any_valid = true;
@@ -234,6 +272,9 @@ static void flash_attn_prefill_head_partial(
                 }
                 M[tq] = Mnew;
                 float row_sum = 0.0f;
+#ifdef USE_ALTIVEC
+                if (ppc_pattn()) row_sum = forge::cpu::attn_exp_row_ppc(row, tile_kv, Mnew); else
+#endif
                 for (int tk = 0; tk < tile_kv; ++tk) {
                     float e = std::exp(row[tk] - Mnew);
                     row[tk] = e;

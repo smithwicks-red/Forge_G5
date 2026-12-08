@@ -240,6 +240,8 @@ inline const int g_ppc_prefill_x4 = ppc_env_int("FORGE_PPC_X4", 1, 0, 1);
 inline const int g_ppc_attn = ppc_env_int("FORGE_PPC_ATTN", 1, 0, 1);
 // FORGE_PPC_EXP=0 restores the baseline Taylor exp in silu/gelu/tanh (A/B only).
 inline const int g_ppc_exp = ppc_env_int("FORGE_PPC_EXP", 1, 0, 1);
+// FORGE_PPC_PATTN=0 restores the scalar prefill-attention GEMM/exp (A/B only).
+inline const int g_ppc_pattn = ppc_env_int("FORGE_PPC_PATTN", 1, 0, 1);
 static inline int ppc_pf_bytes() { return g_ppc_pf_bytes; }
 static inline int ppc_gemv_rows() { return g_ppc_gemv_rows; }
 // Touch the cache lines that hold [p, p + SPAN) (128-byte lines on the 970).
