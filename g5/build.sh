@@ -6,6 +6,7 @@
 #   LTO=ON g5/build.sh     link-time optimisation, for final numbers
 #   CPU=970 g5/build.sh    add -mcpu=970 (reconfigures)
 #   CLEAN=1 g5/build.sh    wipe the build folder first
+#   CMAKE_EXTRA='-DFORGE_PROFILING=ON' BUILD=build-prof g5/build.sh   extra cmake args (reconfigures)
 set -e
 cd "$(dirname "$0")/.."
 BUILD=${BUILD:-build-g5}
@@ -22,7 +23,8 @@ fi
 [ "$CLEAN" = 1 ] && rm -rf "$BUILD"
 MARCH=""
 [ -n "$CPU" ] && MARCH="-mcpu=$CPU"
-STAMP="$CXX|$LTO|$MARCH"
+CMAKE_EXTRA=${CMAKE_EXTRA:-}
+STAMP="$CXX|$LTO|$MARCH${CMAKE_EXTRA:+|$CMAKE_EXTRA}"
 if [ ! -f "$BUILD/CMakeCache.txt" ] || [ "$(cat $BUILD/.g5stamp 2>/dev/null)" != "$STAMP" ]; then
   rm -f "$BUILD/CMakeCache.txt"
   $P/bin/cmake -S . -B "$BUILD" -G "Unix Makefiles" \
@@ -36,7 +38,7 @@ if [ ! -f "$BUILD/CMakeCache.txt" ] || [ "$(cat $BUILD/.g5stamp 2>/dev/null)" !=
     -DFORGE_TUNE_MARCH="$MARCH" \
     -DFORGE_BUILD_DASHBOARD=OFF -DFORGE_BUILD_PYTHON=OFF -DFORGE_BUILD_TESTS=OFF \
     -DFORGE_NATIVE_BUILD=OFF -DFORGE_USE_CUDA=OFF -DUSE_OPENBLAS=OFF \
-    -DFORGE_CPU_FEATURES=ALTIVEC
+    -DFORGE_CPU_FEATURES=ALTIVEC $CMAKE_EXTRA
   echo "$STAMP" > "$BUILD/.g5stamp"
 fi
 $P/bin/cmake --build "$BUILD" --target forge-cli -- -j2 2>&1 | tee "$BUILD/last-build.log" | grep -E "error|warning: unused|\[1?[0-9]?[05]0%\]|Linking|Built target" || true
