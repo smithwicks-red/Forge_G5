@@ -265,6 +265,9 @@ inline const int g_ppc_kb = ppc_env_int("FORGE_PPC_KB", 8, 1, 64);
 // FORGE_PPC_KQX4=0 uses the float-epilogue K-quant prefill kernels (bit-identical
 // to the per-row path) instead of the integer-epilogue ones (A/B only).
 inline const int g_ppc_kqx4i = ppc_env_int("FORGE_PPC_KQX4", 1, 0, 1);
+// FORGE_PPC_Q32I=0 uses the per-block lane reduction in the 32-element-block
+// prefill kernels instead of block-interleaved quants (A/B only).
+inline const int g_ppc_q32i = ppc_env_int("FORGE_PPC_Q32I", 1, 0, 1);
 inline const int g_ppc_mt = ppc_env_int("FORGE_PPC_MT", 32, 4, 64);
 inline const int g_ppc_nt = ppc_env_int("FORGE_PPC_NT", 32, 1, 64);
 static inline int ppc_pf_bytes() { return g_ppc_pf_bytes; }
