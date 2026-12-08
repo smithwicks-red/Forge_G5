@@ -37,7 +37,7 @@ static void disp_q5_K(const float* a, const uint8_t* w, float* o, int M, int K, 
 
 int main() {
     int fails = 0;
-    printf("FORGE_PPC_PF=%d FORGE_PPC_ROWS=%d\n", ppc_pf_bytes(), ppc_gemv_rows());
+    printf("FORGE_PPC_PF=%d FORGE_PPC_ROWS=%d FORGE_PPC_X4=%d\n", ppc_pf_bytes(), ppc_gemv_rows(), g_ppc_prefill_x4);
     struct Case { const char* name; int BB; int d_off; int dmin_off;
                   void (*ref)(const float*, const uint8_t*, float*, int, int, int, int);
                   void (*vec)(const float*, const uint8_t*, float*, int, int, int, int); };
@@ -78,6 +78,41 @@ int main() {
         bool ok = worst < 2e-5;
         printf("%s: max err / rms %.2e  %s\n", c.name, worst, ok ? "OK" : "FAIL");
         if (!ok) fails++;
+    }
+    // 4-row prefill microkernels must be bit-identical to the per-row path.
+    {
+        struct X { const char* name; int BB; int d_off; int dmin_off;
+                   void (*one)(const float*, const uint8_t*, float*, int, int, int, int);
+                   void (*x4)(const float*, const uint8_t*, float*, int, int, int, int); };
+        X xs[] = {
+            {"q4_K", 144, 0, 2, gemm_kquant_vepi<q4_K_block_vepi<false>>, gemm_kquant_vepi<q4_K_block_vepi<false>, q4_K_block_x4<false>>},
+            {"q4_K/A", 144, 0, 2, gemm_kquant_vepi<q4_K_block_vepi<true>>, gemm_kquant_vepi<q4_K_block_vepi<true>, q4_K_block_x4<true>>},
+            {"q5_K", 176, 0, 2, gemm_kquant_vepi<q5_K_block_vepi<false>>, gemm_kquant_vepi<q5_K_block_vepi<false>, q5_K_block_x4<false>>},
+            {"q5_K/A", 176, 0, 2, gemm_kquant_vepi<q5_K_block_vepi<true>>, gemm_kquant_vepi<q5_K_block_vepi<true>, q5_K_block_x4<true>>},
+            {"q6_K", 210, 208, -1, gemm_kquant_vepi<q6_K_block_vepi>, gemm_kquant_vepi<q6_K_block_vepi, q6_K_block_x4>},
+        };
+        for (const X& c : xs) {
+            const bool aligned = c.name[4] == '/';
+            int bad = 0, total = 0;
+            for (int K : {256, 2560}) for (int M : {4, 7, 33, 64}) {
+                int N = 21, nb = K / 256;
+                std::vector<uint8_t> w((size_t)N * nb * c.BB + 64);
+                uint8_t* wp = w.data() + (16 - (reinterpret_cast<uintptr_t>(w.data()) & 15)) % 16 + (aligned ? 0 : 6);
+                for (size_t i = 0; i < (size_t)N * nb * c.BB; ++i) wp[i] = rng() & 0xff;
+                for (int b = 0; b < N * nb; ++b) {
+                    uint8_t* x = wp + (size_t)b * c.BB;
+                    put_half(x + c.d_off, urand(-0.02f, 0.02f));
+                    if (c.dmin_off >= 0) put_half(x + c.dmin_off, urand(-0.02f, 0.02f));
+                }
+                std::vector<float> a((size_t)M * K), r1((size_t)M * N), r4((size_t)M * N);
+                for (auto& x : a) x = urand(-3.f, 3.f);
+                c.one(a.data(), wp, r1.data(), M, K, N, c.BB);
+                c.x4(a.data(), wp, r4.data(), M, K, N, c.BB);
+                for (size_t i = 0; i < r1.size(); ++i, ++total) bad += std::memcmp(&r1[i], &r4[i], 4) != 0;
+            }
+            printf("%s x4 vs per-row: %d / %d bit mismatches  %s\n", c.name, bad, total, bad ? "FAIL" : "OK");
+            if (bad) fails++;
+        }
     }
     printf("aligned-path calls: %d\n", aligned_calls);
     if (aligned_calls == 0) { printf("aligned path never exercised\n"); fails++; }

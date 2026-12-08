@@ -234,6 +234,8 @@ static inline int ppc_env_int(const char* name, int dflt, int lo, int hi) {
 // plain load rather than a call plus a guarded static.
 inline const int g_ppc_pf_bytes = ppc_env_int("FORGE_PPC_PF", 768, 0, 8192);
 inline const int g_ppc_gemv_rows = ppc_env_int("FORGE_PPC_ROWS", 1, 1, 2);
+// FORGE_PPC_X4=0 turns off the 4-row prefill microkernels (A/B only).
+inline const int g_ppc_prefill_x4 = ppc_env_int("FORGE_PPC_X4", 1, 0, 1);
 static inline int ppc_pf_bytes() { return g_ppc_pf_bytes; }
 static inline int ppc_gemv_rows() { return g_ppc_gemv_rows; }
 // Touch the cache lines that hold [p, p + SPAN) (128-byte lines on the 970).

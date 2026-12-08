@@ -61,7 +61,7 @@ int main() {
     }
     printf("half4 conversion: %d mismatches over all finite fp16\n", bad);
     int fails = bad ? 1 : 0;
-    printf("FORGE_PPC_PF=%d FORGE_PPC_ROWS=%d\n", ppc_pf_bytes(), ppc_gemv_rows());
+    printf("FORGE_PPC_PF=%d FORGE_PPC_ROWS=%d FORGE_PPC_X4=%d\n", ppc_pf_bytes(), ppc_gemv_rows(), g_ppc_prefill_x4);
     const int Ks[] = {32, 64, 96, 128, 160, 896, 4864, 1000 * 32 / 32 * 0 + 32 * 31};
     for (const Fmt& f : fmts) {
         double worst = 0;
@@ -101,9 +101,10 @@ int main() {
                 activations_q8_32 q8(a.data() + (size_t)m * K, K);
                 for (int n = 0; n < N; ++n) {
                     float r = f.ref(w.data() + (size_t)n * nb * f.BB, q8);
-                    if (M == 1) {   // decode path must equal the single-row vepi dot bitwise
+                    {   // decode (M=1) and the 4-row prefill microkernel (M>1) must equal
+                        // the single-row vepi dot bitwise
                         float v = f.vec(w.data() + (size_t)n * nb * f.BB, q8);
-                        if (std::memcmp(&v, &out[n], 4)) g1bad++;
+                        if (std::memcmp(&v, &out[(size_t)m * N + n], 4)) g1bad++;
                     }
                     double rel = std::fabs((double)r - out[(size_t)m * N + n]) / (std::fabs(r) + 1.0);
                     if (rel > gworst) gworst = rel;
@@ -111,7 +112,7 @@ int main() {
             }
         }
         bool ok = worst < 1e-5 && gworst < 1e-4 && r2bad == 0 && g1bad == 0;
-        printf("%s: row dot max rel err %.2e, gemv max rel err %.2e, rows2/decode bit mismatches %d/%d  %s\n",
+        printf("%s: row dot max rel err %.2e, gemv max rel err %.2e, rows2/gemv-vs-rowdot bit mismatches %d/%d  %s\n",
                f.name, worst, gworst, r2bad, g1bad, ok ? "OK" : "FAIL");
         if (!ok) fails++;
     }
