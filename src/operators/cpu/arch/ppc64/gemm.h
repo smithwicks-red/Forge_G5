@@ -68,14 +68,12 @@ struct activations_q8_K {
     scratch_vec<int8_t> qs;      // [M * nb][256]
     scratch_vec<int16_t> bsums;  // [M * nb][16]: sums of 16-element groups
     scratch_vec<float> d;        // [M * nb]
-    scratch_vec<float> d4;       // [M * nb][4]: d replicated (16-byte aligned vector loads)
 
     activations_q8_K(const float* a, int M, int K)
         : nb((K + 255) / 256),
           qs((size_t)M * ((K + 255) / 256) * 256),
           bsums((size_t)M * ((K + 255) / 256) * 16),
-          d((size_t)M * ((K + 255) / 256)),
-          d4(M > 1 ? (size_t)M * ((K + 255) / 256) * 4 : 0) {
+          d((size_t)M * ((K + 255) / 256)) {
         auto row = [&](int m, block_q8_K* blocks) {
             quantize_row_q8_K(a + (size_t)m * K, blocks, K);
             for (int i = 0; i < nb; ++i) {
@@ -83,7 +81,6 @@ struct activations_q8_K {
                 std::memcpy(qs.data() + b * 256, blocks[i].qs, 256);
                 std::memcpy(bsums.data() + b * 16, blocks[i].bsums, 32);
                 d[b] = blocks[i].d;
-                if (M > 1) for (int l = 0; l < 4; ++l) d4[b * 4 + l] = blocks[i].d;
             }
         };
         if (M == 1) {
@@ -101,7 +98,6 @@ struct activations_q8_K {
     const int8_t* q(int m, int i) const { return qs.data() + ((size_t)m * nb + i) * 256; }
     const int16_t* bs(int m, int i) const { return bsums.data() + ((size_t)m * nb + i) * 16; }
     float scale(int m, int i) const { return d[(size_t)m * nb + i]; }
-    const float* scale4(int m, int i) const { return d4.data() + ((size_t)m * nb + i) * 4; }
 };
 
 // sum(u[0..16) * q8[0..16)) for unsigned weight bytes u and aligned q8.
@@ -593,332 +589,12 @@ static FORGE_PPC_INLINE void q6_K_block_x4(const uint8_t* x, const int8_t* const
         acc[r] = vec_madd(vec_madd(dd, aq[r], nzero), ppc_splat_f32_at(d[r]), acc[r]);
 }
 
-// ---------------------------------------------------------------------------
-// Integer-epilogue prefill microkernels (FORGE_PPC_KQX4=1, default).
-//
-// Measured on the G5 (job 026, g5/tests/bench_kernels.cpp, L1-resident): the
-// *_block_x4 kernels above ran at 2.1 (q4_K), 1.8 (q5_K) and 1.4 (q6_K) MACs
-// per cycle against a vmsummbm floor of ~8.4 with operand loads. The per-row
-// float epilogue (two 4x4 transpose-reduces, vsum4shs, four vcfsx and the
-// scale madds for every row and block) plus the scale vectors held live made
-// GCC spill: ~850 instructions per block, 88 stvx and 177 lvx among them.
-//
-// Here the sub-block scales are applied in the integer domain. Each msum
-// partial (lanes of 8 products, |.| <= 8*31*128 = 31744 for q5_K, 4*63*128 =
-// 32256 for q6_K's 16-element sub-blocks) fits a signed halfword, so pairs of
-// sub-blocks are packed with vpkswss (never saturating) and multiplied by
-// their 6/8-bit scales with vmsumshm into one int32 accumulator per row; the
-// mins / -32 offsets go through vmsumshm on the int16 bsums directly. Per row
-// and block that leaves one or two vcfsx and two madds against d*d_act and
-// dmin*d_act, with the lanes summed once per output. The integer sums are exact
-// (q4_K/q5_K below 2^24 per lane, so their float conversion is exact too); only
-// the float rounding order differs from the per-row path, which is why these
-// are checked against the scalar reference rather than bitwise.
-// d[r] points at row r's block scale replicated four times (activations_q8_K::d4).
-// ---------------------------------------------------------------------------
-static FORGE_PPC_INLINE __vector signed int kq_pk_msum(__vector signed int a, __vector signed int b,
-                                                      __vector signed short c, __vector signed int acc) {
-    // vpkuwum (modulo pack) equals the saturating pack here since every
-    // partial fits a halfword, and vmsumshm needs no VSCR[SAT] update.
-    return vec_msum((__vector signed short)vec_pack(a, b), c, acc);
-}
-
-// Halfword pattern [h(2p) x4, h(2p+1) x4] of an 8 x int16 vector.
-static FORGE_PPC_INLINE __vector signed short kq_pair_splat(__vector signed short v, int p) {
-    const unsigned char a = (unsigned char)(4 * p), b = (unsigned char)(4 * p + 2);
-    const __vector unsigned char pat = {a, (unsigned char)(a + 1), a, (unsigned char)(a + 1),
-                                        a, (unsigned char)(a + 1), a, (unsigned char)(a + 1),
-                                        b, (unsigned char)(b + 1), b, (unsigned char)(b + 1),
-                                        b, (unsigned char)(b + 1), b, (unsigned char)(b + 1)};
-    return vec_perm(v, v, pat);
-}
-
-// Q4_K/Q5_K head: d, dmin as splatted floats; sc[k], mn[k] (k = 0..7) as int16.
-struct kq4_iscales {
-    __vector float d, dmin;
-    __vector signed short sc, mn;
-};
-template <bool A>
-static FORGE_PPC_INLINE kq4_iscales decode_kq4_ihead(const uint8_t* x) {
-    const __vector unsigned char v = kq_ld<A>(x);
-    const __vector unsigned char z8 = vec_splats((unsigned char)0);
-    const __vector unsigned char pl = {4, 5, 6, 7, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15};
-    const __vector unsigned char ph = {16, 16, 16, 16, 4, 5, 6, 7, 16, 16, 16, 16, 8, 9, 10, 11};
-    const __vector unsigned char sh = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4};
-    const __vector unsigned char mk = {63, 63, 63, 63, 15, 15, 15, 15, 63, 63, 63, 63, 15, 15, 15, 15};
-    const __vector unsigned char lo = vec_and(vec_sr(vec_perm(v, z8, pl), sh), mk);
-    const __vector unsigned char hi =
-        vec_sl(vec_sr(vec_perm(v, z8, ph), vec_splats((unsigned char)6)), vec_splats((unsigned char)4));
-    const __vector unsigned char scm = vec_or(lo, hi);
-    kq4_iscales r;
-    r.sc = (__vector signed short)vec_mergeh(z8, scm);
-    r.mn = (__vector signed short)vec_mergel(z8, scm);
-    const __vector unsigned int w = (__vector unsigned int)v;
-    const __vector float f = ppc_half_bits_to_f32(
-        vec_mergeh(vec_sr(w, vec_splats(16u)), vec_and(w, vec_splats(0xFFFFu))));
-    r.d = vec_splat(f, 0);
-    r.dmin = vec_splat(f, 1);
-    return r;
-}
-
-// sum_k mn[k] * (bsums[2k] + bsums[2k+1]) per lane (bsums 0..7 cover k = 0..3).
-static FORGE_PPC_INLINE __vector signed int kq4_imin(__vector signed short mn, const int16_t* bs) {
-    const __vector unsigned char p0 = {0, 1, 0, 1, 2, 3, 2, 3, 4, 5, 4, 5, 6, 7, 6, 7};
-    const __vector unsigned char p1 = {8, 9, 8, 9, 10, 11, 10, 11, 12, 13, 12, 13, 14, 15, 14, 15};
-    const __vector signed int z = vec_splats(0);
-    return vec_msum(vec_ld(16, bs), vec_perm(mn, mn, p1),
-                    vec_msum(vec_ld(0, bs), vec_perm(mn, mn, p0), z));
-}
-
-static FORGE_PPC_INLINE void kq4_iapply(const kq4_iscales& h, __vector signed int isum,
-                                        __vector signed int imin, const float* d4, __vector float& acc) {
-    const __vector float nz = vec_splats(-0.0f);
-    const __vector float dr = vec_ld(0, d4);
-    acc = vec_madd(vec_ctf(isum, 0), vec_madd(h.d, dr, nz), acc);
-    acc = vec_nmsub(vec_ctf(imin, 0), vec_madd(h.dmin, dr, nz), acc);
-}
-
-template <bool A>
-static FORGE_PPC_INLINE void q4_K_block_x4i(const uint8_t* x, const int8_t* const* q,
-                                            const int16_t* const* bs, const float* const* d,
-                                            __vector float* acc) {
-    const kq4_iscales h = decode_kq4_ihead<A>(x);
-    const __vector unsigned char m4 = vec_splats((unsigned char)0x0F);
-    const __vector unsigned char s4 = vec_splats((unsigned char)4);
-    __vector signed int is[4];
-    for (int r = 0; r < 4; ++r) is[r] = vec_splats(0);
-    for (int j = 0; j < 4; ++j) {
-        // 64 elements: sub-block 2j (low nibbles), 2j + 1 (high nibbles)
-        const __vector unsigned char b0 = kq_ld<A>(x + 16 + 32 * j);
-        const __vector unsigned char b1 = kq_ld<A>(x + 16 + 32 * j + 16);
-        const __vector unsigned char l0 = vec_and(b0, m4), l1 = vec_and(b1, m4);
-        const __vector unsigned char h0 = vec_sr(b0, s4), h1 = vec_sr(b1, s4);
-        const __vector signed short c = kq_pair_splat(h.sc, j);
-        for (int r = 0; r < 4; ++r) {
-            const int8_t* qa = q[r] + 64 * j;
-            is[r] = kq_pk_msum(msum32_u8(l0, l1, qa), msum32_u8(h0, h1, qa + 32), c, is[r]);
-        }
-    }
-    for (int r = 0; r < 4; ++r) kq4_iapply(h, is[r], kq4_imin(h.mn, bs[r]), d[r], acc[r]);
-}
-
-template <bool A>
-static FORGE_PPC_INLINE void q5_K_block_x4i(const uint8_t* x, const int8_t* const* q,
-                                            const int16_t* const* bs, const float* const* d,
-                                            __vector float* acc) {
-    const kq4_iscales h = decode_kq4_ihead<A>(x);
-    const __vector unsigned char m4 = vec_splats((unsigned char)0x0F);
-    const __vector unsigned char s4 = vec_splats((unsigned char)4);
-    const __vector unsigned char one = vec_splats((unsigned char)1);
-    const __vector unsigned char qh0 = kq_ld<A>(x + 16);
-    const __vector unsigned char qh1 = kq_ld<A>(x + 32);
-    __vector signed int is[4];
-    for (int r = 0; r < 4; ++r) is[r] = vec_splats(0);
-    for (int j = 0; j < 4; ++j) {
-        const __vector unsigned char sl = vec_splats((unsigned char)(2 * j));
-        const __vector unsigned char sh = vec_splats((unsigned char)(2 * j + 1));
-        const __vector unsigned char b0 = kq_ld<A>(x + 48 + 32 * j);
-        const __vector unsigned char b1 = kq_ld<A>(x + 48 + 32 * j + 16);
-        const __vector unsigned char l0 = vec_or(vec_and(b0, m4), vec_sl(vec_and(vec_sr(qh0, sl), one), s4));
-        const __vector unsigned char l1 = vec_or(vec_and(b1, m4), vec_sl(vec_and(vec_sr(qh1, sl), one), s4));
-        const __vector unsigned char h0 = vec_or(vec_sr(b0, s4), vec_sl(vec_and(vec_sr(qh0, sh), one), s4));
-        const __vector unsigned char h1 = vec_or(vec_sr(b1, s4), vec_sl(vec_and(vec_sr(qh1, sh), one), s4));
-        const __vector signed short c = kq_pair_splat(h.sc, j);
-        for (int r = 0; r < 4; ++r) {
-            const int8_t* qa = q[r] + 64 * j;
-            is[r] = kq_pk_msum(msum32_u8(l0, l1, qa), msum32_u8(h0, h1, qa + 32), c, is[r]);
-        }
-    }
-    for (int r = 0; r < 4; ++r) kq4_iapply(h, is[r], kq4_imin(h.mn, bs[r]), d[r], acc[r]);
-}
-
-static FORGE_PPC_INLINE void q6_K_block_x4i(const uint8_t* x, const int8_t* const* q,
-                                            const int16_t* const* bs, const float* const* d,
-                                            __vector float* acc) {
-    const __vector unsigned char m4 = vec_splats((unsigned char)0x0F);
-    const __vector unsigned char m3 = vec_splats((unsigned char)3);
-    const __vector unsigned char s2 = vec_splats((unsigned char)2);
-    const __vector unsigned char s4 = vec_splats((unsigned char)4);
-    const __vector unsigned char s6 = vec_splats((unsigned char)6);
-    const __vector signed int zero = vec_splats(0);
-    const __vector float nz = vec_splats(-0.0f);
-    const __vector unsigned char pm = vec_lvsl(0, x);
-    // scales: 16 x int8 at x + 192 (chunk 12), d (fp16) at x + 208
-    const __vector signed char sc8 = (__vector signed char)vec_perm(vec_ld(192, x), vec_ld(207, x), pm);
-    const __vector signed short scv[2] = {vec_unpackh(sc8), vec_unpackl(sc8)};
-    __vector signed int is[4];
-    for (int r = 0; r < 4; ++r) is[r] = zero;
-    for (int half = 0; half < 2; ++half) {
-        // u[4g + 0..3] = u1..u4 of group g: sub-blocks 8*half + g, +2, +4, +6.
-        // Packs (u1, u2) and (u3, u4) of each group, each half-vector with its
-        // own sub-block scale c[2g], c[2g + 1].
-        __vector unsigned char u[8];
-        __vector signed short c[4];
-        for (int g = 0; g < 2; ++g) {
-            const int ca = 4 * half + g, cb = 4 * half + 2 + g, ch = 8 + 2 * half + g;
-            const __vector unsigned char a = vec_perm(vec_ld(16 * ca, x), vec_ld(16 * ca + 15, x), pm);
-            const __vector unsigned char b = vec_perm(vec_ld(16 * cb, x), vec_ld(16 * cb + 15, x), pm);
-            const __vector unsigned char hb = vec_perm(vec_ld(16 * ch, x), vec_ld(16 * ch + 15, x), pm);
-            u[4 * g + 0] = vec_or(vec_and(a, m4), vec_sl(vec_and(hb, m3), s4));
-            u[4 * g + 1] = vec_or(vec_and(b, m4), vec_sl(vec_and(vec_sr(hb, s2), m3), s4));
-            u[4 * g + 2] = vec_or(vec_sr(a, s4), vec_sl(vec_and(vec_sr(hb, s4), m3), s4));
-            u[4 * g + 3] = vec_or(vec_sr(b, s4), vec_sl(vec_sr(hb, s6), s4));
-            // halfword indices in scv[half]: (g, 2 + g) and (4 + g, 6 + g)
-            static const __vector unsigned char P[4] = {
-                {0, 1, 0, 1, 0, 1, 0, 1, 4, 5, 4, 5, 4, 5, 4, 5},
-                {8, 9, 8, 9, 8, 9, 8, 9, 12, 13, 12, 13, 12, 13, 12, 13},
-                {2, 3, 2, 3, 2, 3, 2, 3, 6, 7, 6, 7, 6, 7, 6, 7},
-                {10, 11, 10, 11, 10, 11, 10, 11, 14, 15, 14, 15, 14, 15, 14, 15}};
-            c[2 * g] = vec_perm(scv[half], scv[half], P[2 * g]);
-            c[2 * g + 1] = vec_perm(scv[half], scv[half], P[2 * g + 1]);
-        }
-        for (int r = 0; r < 4; ++r) {
-            const int8_t* qa = q[r] + 128 * half;
-            for (int g = 0; g < 2; ++g) {
-                const int8_t* qg = qa + 16 * g;
-                const __vector signed int t1 = ppc_msum_u8s8(u[4 * g + 0], ppc_load_aligned(qg), zero);
-                const __vector signed int t2 = ppc_msum_u8s8(u[4 * g + 1], ppc_load_aligned(qg + 32), zero);
-                const __vector signed int t3 = ppc_msum_u8s8(u[4 * g + 2], ppc_load_aligned(qg + 64), zero);
-                const __vector signed int t4 = ppc_msum_u8s8(u[4 * g + 3], ppc_load_aligned(qg + 96), zero);
-                is[r] = kq_pk_msum(t3, t4, c[2 * g + 1], kq_pk_msum(t1, t2, c[2 * g], is[r]));
-            }
-        }
-    }
-    const __vector unsigned short hd = ppc_lde_half_lane0(x + 208);
-    const __vector float dd = vec_splat(ppc_half_bits_to_f32((__vector unsigned int)vec_mergeh(
-                                            vec_splats((unsigned short)0), hd)), 0);
-    const __vector unsigned int five = vec_splats(5u);
-    for (int r = 0; r < 4; ++r) {
-        // the 6-bit values are stored unsigned: -32 * sum_k sc[k] * bsums[k]
-        const __vector signed int off =
-            vec_msum(vec_ld(16, bs[r]), scv[1], vec_msum(vec_ld(0, bs[r]), scv[0], zero));
-        const __vector signed int tot = vec_sub(is[r], vec_sl(off, five));
-        acc[r] = vec_madd(vec_ctf(tot, 0), vec_madd(dd, vec_ld(0, d[r]), nz), acc[r]);
-    }
-}
-
 using KQuantBlockVec = __vector float (*)(const uint8_t*, const int8_t*, const int16_t*);
-
-// The M > 1 (prefill) part of gemm_kquant_vepi. D4: BlockX4 takes the
-// replicated activation scales (activations_q8_K::scale4) instead of d.
-template <KQuantBlockVec BlockVec, KQuantBlockX4 BlockX4, bool D4>
-static void kq_tiled(const activations_q8_K& q8, const uint8_t* w, float* out, int M, int N,
-                     int block_bytes) {
-    const int nb = q8.nb;
-    const size_t row_bytes = (size_t)nb * block_bytes;
-    if (BlockX4 != nullptr && g_ppc_prefill_x4 && g_ppc_kq_order == 1) {
-        // L1-blocked order (FORGE_PPC_KQORD=1). Per (N tile, M tile), walk K in
-        // chunks of KB blocks; within a chunk, for each group of 4 activation
-        // rows sweep every weight row of the tile. A chunk's weights (NT rows x
-        // KB blocks, 18 KB at 32 x 4 x 144 B) and one row group's activations
-        // (4 x KB x 288 B) both stay in the 32 KB L1, so weights are reused
-        // from L1 across the M tile instead of the activations being
-        // re-streamed from L2 for every weight row (old order: ~8x the L2
-        // traffic per MAC). Each output keeps its float accumulator in a tile
-        // buffer between chunks and still adds the blocks in ascending i, so
-        // results are bit-identical to the old order.
-        const int MT = g_ppc_mt, NT = g_ppc_nt, KB = g_ppc_kb;
-        cpu::parallel_for_chunks(N, NT, [&](int n0, int n1) FORGE_PPC_NOSCHED {
-            __vector float accbuf[64 * 64];
-            for (int nt = n0; nt < n1; nt += NT) {
-                const int nt1 = nt + NT < n1 ? nt + NT : n1;
-                const int nw = nt1 - nt;
-                for (int mt = 0; mt < M; mt += MT) {
-                    const int mt1 = mt + MT < M ? mt + MT : M;
-                    for (int k = 0; k < (mt1 - mt) * nw; ++k) accbuf[k] = vec_splats(0.0f);
-                    for (int i0 = 0; i0 < nb; i0 += KB) {
-                        const int i1 = i0 + KB < nb ? i0 + KB : nb;
-                        int m = mt;
-                        for (; m + 4 <= mt1; m += 4) {
-                            for (int n = nt; n < nt1; ++n) {
-                                const uint8_t* row = w + (size_t)n * row_bytes;
-                                __vector float* ab = accbuf + (size_t)(m - mt) * nw + (n - nt);
-                                __vector float acc[4] = {ab[0], ab[nw], ab[2 * nw], ab[3 * nw]};
-                                for (int i = i0; i < i1; ++i) {
-                                    const int8_t* qq[4] = {q8.q(m, i), q8.q(m + 1, i),
-                                                           q8.q(m + 2, i), q8.q(m + 3, i)};
-                                    const int16_t* bb[4] = {q8.bs(m, i), q8.bs(m + 1, i),
-                                                            q8.bs(m + 2, i), q8.bs(m + 3, i)};
-                                    const float* dd[4] = {D4 ? q8.scale4(m, i) : q8.d.data() + (size_t)m * nb + i,
-                                                          D4 ? q8.scale4(m + 1, i) : q8.d.data() + (size_t)(m + 1) * nb + i,
-                                                          D4 ? q8.scale4(m + 2, i) : q8.d.data() + (size_t)(m + 2) * nb + i,
-                                                          D4 ? q8.scale4(m + 3, i) : q8.d.data() + (size_t)(m + 3) * nb + i};
-                                    BlockX4(row + (size_t)i * block_bytes, qq, bb, dd, acc);
-                                }
-                                ab[0] = acc[0];
-                                ab[nw] = acc[1];
-                                ab[2 * nw] = acc[2];
-                                ab[3 * nw] = acc[3];
-                            }
-                        }
-                        for (; m < mt1; ++m) {
-                            const float* dm = q8.d.data() + (size_t)m * nb;
-                            for (int n = nt; n < nt1; ++n) {
-                                const uint8_t* row = w + (size_t)n * row_bytes;
-                                __vector float* ab = accbuf + (size_t)(m - mt) * nw + (n - nt);
-                                __vector float acc = *ab;
-                                for (int i = i0; i < i1; ++i)
-                                    acc = vec_madd(BlockVec(row + (size_t)i * block_bytes,
-                                                            q8.q(m, i), q8.bs(m, i)),
-                                                   ppc_splat_f32_at(dm + i), acc);
-                                *ab = acc;
-                            }
-                        }
-                    }
-                    for (int m = mt; m < mt1; ++m)
-                        for (int n = nt; n < nt1; ++n)
-                            out[(size_t)m * N + n] =
-                                ppc_hsum_f32(accbuf[(size_t)(m - mt) * nw + (n - nt)]);
-                }
-            }
-        });
-        return;
-    }
-    const int MT = 32, NT = 32;
-    cpu::parallel_for_chunks(N, NT, [&](int n0, int n1) FORGE_PPC_NOSCHED {
-        for (int nt = n0; nt < n1; nt += NT) {
-            const int nt1 = nt + NT < n1 ? nt + NT : n1;
-            for (int mt = 0; mt < M; mt += MT) {
-                const int mt1 = mt + MT < M ? mt + MT : M;
-                for (int n = nt; n < nt1; ++n) {
-                    const uint8_t* row = w + (size_t)n * row_bytes;
-                    int m = mt;
-                    if (BlockX4 != nullptr && g_ppc_prefill_x4)
-                        for (; m + 4 <= mt1; m += 4) {
-                            __vector float acc[4];
-                            for (int r = 0; r < 4; ++r) acc[r] = vec_splats(0.0f);
-                            for (int i = 0; i < nb; ++i) {
-                                const int8_t* qq[4] = {q8.q(m, i), q8.q(m + 1, i), q8.q(m + 2, i),
-                                                       q8.q(m + 3, i)};
-                                const int16_t* bb[4] = {q8.bs(m, i), q8.bs(m + 1, i),
-                                                        q8.bs(m + 2, i), q8.bs(m + 3, i)};
-                                const float* dd[4] = {D4 ? q8.scale4(m, i) : q8.d.data() + (size_t)m * nb + i,
-                                                      D4 ? q8.scale4(m + 1, i) : q8.d.data() + (size_t)(m + 1) * nb + i,
-                                                      D4 ? q8.scale4(m + 2, i) : q8.d.data() + (size_t)(m + 2) * nb + i,
-                                                      D4 ? q8.scale4(m + 3, i) : q8.d.data() + (size_t)(m + 3) * nb + i};
-                                BlockX4(row + (size_t)i * block_bytes, qq, bb, dd, acc);
-                            }
-                            for (int r = 0; r < 4; ++r) out[(size_t)(m + r) * N + n] = ppc_hsum_f32(acc[r]);
-                        }
-                    for (; m < mt1; ++m) {
-                        const float* dm = q8.d.data() + (size_t)m * nb;
-                        __vector float acc = vec_splats(0.0f);
-                        for (int i = 0; i < nb; ++i)
-                            acc = vec_madd(BlockVec(row + (size_t)i * block_bytes, q8.q(m, i),
-                                                    q8.bs(m, i)),
-                                           ppc_splat_f32_at(dm + i), acc);
-                        out[(size_t)m * N + n] = ppc_hsum_f32(acc);
-                    }
-                }
-            }
-        }
-    });
-}
 
 // Same contract as gemm_kquant_ppc. Rows of weights and activations are
 // tiled (32 x 32) so a weight tile is reused across a tile of prompt rows
 // while both stay in L2.
-template <KQuantBlockVec BlockVec, KQuantBlockX4 BlockX4 = nullptr, KQuantBlockX4 BlockX4i = nullptr>
+template <KQuantBlockVec BlockVec, KQuantBlockX4 BlockX4 = nullptr>
 static void gemm_kquant_vepi(const float* a, const uint8_t* w, float* out, int M, int K, int N,
                              int block_bytes) {
     const activations_q8_K q8(a, M, K);
@@ -968,10 +644,113 @@ static void gemm_kquant_vepi(const float* a, const uint8_t* w, float* out, int M
         });
         return;
     }
-    if (BlockX4i != nullptr && g_ppc_prefill_x4 && g_ppc_kqx4i)
-        kq_tiled<BlockVec, BlockX4i, true>(q8, w, out, M, N, block_bytes);
-    else
-        kq_tiled<BlockVec, BlockX4, false>(q8, w, out, M, N, block_bytes);
+    if (BlockX4 != nullptr && g_ppc_prefill_x4 && g_ppc_kq_order == 1) {
+        // L1-blocked order (FORGE_PPC_KQORD=1). Per (N tile, M tile), walk K in
+        // chunks of KB blocks; within a chunk, for each group of 4 activation
+        // rows sweep every weight row of the tile. A chunk's weights (NT rows x
+        // KB blocks, 18 KB at 32 x 4 x 144 B) and one row group's activations
+        // (4 x KB x 288 B) both stay in the 32 KB L1, so weights are reused
+        // from L1 across the M tile instead of the activations being
+        // re-streamed from L2 for every weight row (old order: ~8x the L2
+        // traffic per MAC). Each output keeps its float accumulator in a tile
+        // buffer between chunks and still adds the blocks in ascending i, so
+        // results are bit-identical to the old order.
+        const int MT = g_ppc_mt, NT = g_ppc_nt, KB = g_ppc_kb;
+        cpu::parallel_for_chunks(N, NT, [&](int n0, int n1) {
+            __vector float accbuf[64 * 64];
+            for (int nt = n0; nt < n1; nt += NT) {
+                const int nt1 = nt + NT < n1 ? nt + NT : n1;
+                const int nw = nt1 - nt;
+                for (int mt = 0; mt < M; mt += MT) {
+                    const int mt1 = mt + MT < M ? mt + MT : M;
+                    for (int k = 0; k < (mt1 - mt) * nw; ++k) accbuf[k] = vec_splats(0.0f);
+                    for (int i0 = 0; i0 < nb; i0 += KB) {
+                        const int i1 = i0 + KB < nb ? i0 + KB : nb;
+                        int m = mt;
+                        for (; m + 4 <= mt1; m += 4) {
+                            for (int n = nt; n < nt1; ++n) {
+                                const uint8_t* row = w + (size_t)n * row_bytes;
+                                __vector float* ab = accbuf + (size_t)(m - mt) * nw + (n - nt);
+                                __vector float acc[4] = {ab[0], ab[nw], ab[2 * nw], ab[3 * nw]};
+                                for (int i = i0; i < i1; ++i) {
+                                    const int8_t* qq[4] = {q8.q(m, i), q8.q(m + 1, i),
+                                                           q8.q(m + 2, i), q8.q(m + 3, i)};
+                                    const int16_t* bb[4] = {q8.bs(m, i), q8.bs(m + 1, i),
+                                                            q8.bs(m + 2, i), q8.bs(m + 3, i)};
+                                    const float* dd[4] = {q8.d.data() + (size_t)m * nb + i,
+                                                          q8.d.data() + (size_t)(m + 1) * nb + i,
+                                                          q8.d.data() + (size_t)(m + 2) * nb + i,
+                                                          q8.d.data() + (size_t)(m + 3) * nb + i};
+                                    BlockX4(row + (size_t)i * block_bytes, qq, bb, dd, acc);
+                                }
+                                ab[0] = acc[0];
+                                ab[nw] = acc[1];
+                                ab[2 * nw] = acc[2];
+                                ab[3 * nw] = acc[3];
+                            }
+                        }
+                        for (; m < mt1; ++m) {
+                            const float* dm = q8.d.data() + (size_t)m * nb;
+                            for (int n = nt; n < nt1; ++n) {
+                                const uint8_t* row = w + (size_t)n * row_bytes;
+                                __vector float* ab = accbuf + (size_t)(m - mt) * nw + (n - nt);
+                                __vector float acc = *ab;
+                                for (int i = i0; i < i1; ++i)
+                                    acc = vec_madd(BlockVec(row + (size_t)i * block_bytes,
+                                                            q8.q(m, i), q8.bs(m, i)),
+                                                   ppc_splat_f32_at(dm + i), acc);
+                                *ab = acc;
+                            }
+                        }
+                    }
+                    for (int m = mt; m < mt1; ++m)
+                        for (int n = nt; n < nt1; ++n)
+                            out[(size_t)m * N + n] =
+                                ppc_hsum_f32(accbuf[(size_t)(m - mt) * nw + (n - nt)]);
+                }
+            }
+        });
+        return;
+    }
+    const int MT = 32, NT = 32;
+    cpu::parallel_for_chunks(N, NT, [&](int n0, int n1) {
+        for (int nt = n0; nt < n1; nt += NT) {
+            const int nt1 = nt + NT < n1 ? nt + NT : n1;
+            for (int mt = 0; mt < M; mt += MT) {
+                const int mt1 = mt + MT < M ? mt + MT : M;
+                for (int n = nt; n < nt1; ++n) {
+                    const uint8_t* row = w + (size_t)n * row_bytes;
+                    int m = mt;
+                    if (BlockX4 != nullptr && g_ppc_prefill_x4)
+                        for (; m + 4 <= mt1; m += 4) {
+                            __vector float acc[4];
+                            for (int r = 0; r < 4; ++r) acc[r] = vec_splats(0.0f);
+                            for (int i = 0; i < nb; ++i) {
+                                const int8_t* qq[4] = {q8.q(m, i), q8.q(m + 1, i), q8.q(m + 2, i),
+                                                       q8.q(m + 3, i)};
+                                const int16_t* bb[4] = {q8.bs(m, i), q8.bs(m + 1, i),
+                                                        q8.bs(m + 2, i), q8.bs(m + 3, i)};
+                                const float* dd[4] = {q8.d.data() + (size_t)m * nb + i,
+                                                      q8.d.data() + (size_t)(m + 1) * nb + i,
+                                                      q8.d.data() + (size_t)(m + 2) * nb + i,
+                                                      q8.d.data() + (size_t)(m + 3) * nb + i};
+                                BlockX4(row + (size_t)i * block_bytes, qq, bb, dd, acc);
+                            }
+                            for (int r = 0; r < 4; ++r) out[(size_t)(m + r) * N + n] = ppc_hsum_f32(acc[r]);
+                        }
+                    for (; m < mt1; ++m) {
+                        const float* dm = q8.d.data() + (size_t)m * nb;
+                        __vector float acc = vec_splats(0.0f);
+                        for (int i = 0; i < nb; ++i)
+                            acc = vec_madd(BlockVec(row + (size_t)i * block_bytes, q8.q(m, i),
+                                                    q8.bs(m, i)),
+                                           ppc_splat_f32_at(dm + i), acc);
+                        out[(size_t)m * N + n] = ppc_hsum_f32(acc);
+                    }
+                }
+            }
+        }
+    });
 }
 #endif  // !__LITTLE_ENDIAN__
 
@@ -1006,9 +785,9 @@ static void gemm_q3_K_vsx(const float* a, const uint8_t* w, float* o, int M, int
 static void gemm_q4_K_vsx(const float* a, const uint8_t* w, float* o, int M, int K, int N) {
 #ifdef FORGE_PPC_KQ_VEPI
     if ((reinterpret_cast<uintptr_t>(w) & 15) == 0)
-        gemm_kquant_vepi<q4_K_block_vepi<true>, q4_K_block_x4<true>, q4_K_block_x4i<true>>(a, w, o, M, K, N, 144);
+        gemm_kquant_vepi<q4_K_block_vepi<true>, q4_K_block_x4<true>>(a, w, o, M, K, N, 144);
     else
-        gemm_kquant_vepi<q4_K_block_vepi<false>, q4_K_block_x4<false>, q4_K_block_x4i<false>>(a, w, o, M, K, N, 144);
+        gemm_kquant_vepi<q4_K_block_vepi<false>, q4_K_block_x4<false>>(a, w, o, M, K, N, 144);
 #else
     gemm_kquant_ppc<dot_q4_K_block_ppc>(a, w, o, M, K, N, 144);
 #endif
@@ -1016,16 +795,16 @@ static void gemm_q4_K_vsx(const float* a, const uint8_t* w, float* o, int M, int
 static void gemm_q5_K_vsx(const float* a, const uint8_t* w, float* o, int M, int K, int N) {
 #ifdef FORGE_PPC_KQ_VEPI
     if ((reinterpret_cast<uintptr_t>(w) & 15) == 0)
-        gemm_kquant_vepi<q5_K_block_vepi<true>, q5_K_block_x4<true>, q5_K_block_x4i<true>>(a, w, o, M, K, N, 176);
+        gemm_kquant_vepi<q5_K_block_vepi<true>, q5_K_block_x4<true>>(a, w, o, M, K, N, 176);
     else
-        gemm_kquant_vepi<q5_K_block_vepi<false>, q5_K_block_x4<false>, q5_K_block_x4i<false>>(a, w, o, M, K, N, 176);
+        gemm_kquant_vepi<q5_K_block_vepi<false>, q5_K_block_x4<false>>(a, w, o, M, K, N, 176);
 #else
     gemm_kquant_ppc<dot_q5_K_block_ppc>(a, w, o, M, K, N, 176);
 #endif
 }
 static void gemm_q6_K_vsx(const float* a, const uint8_t* w, float* o, int M, int K, int N) {
 #ifdef FORGE_PPC_KQ_VEPI
-    gemm_kquant_vepi<q6_K_block_vepi, q6_K_block_x4, q6_K_block_x4i>(a, w, o, M, K, N, 210);
+    gemm_kquant_vepi<q6_K_block_vepi, q6_K_block_x4>(a, w, o, M, K, N, 210);
 #else
     gemm_kquant_ppc<dot_q6_K_block_ppc>(a, w, o, M, K, N, 210);
 #endif
