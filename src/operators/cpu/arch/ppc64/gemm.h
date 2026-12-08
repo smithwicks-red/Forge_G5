@@ -391,16 +391,23 @@ static FORGE_PPC_INLINE __vector float q6_K_block_vepi(const uint8_t* x, const i
     const __vector unsigned char s6 = vec_splats((unsigned char)6);
     const __vector signed int zero = vec_splats(0);
     const __vector float nzero = vec_splats(-0.0f);
+    // The 210-byte block is never 16-byte aligned in general, so stream it as
+    // 14 aligned quadwords and realign with one lvsl permute: chunk j (bytes
+    // 16j..16j+15) = vperm(L[j], L[j+1]). For an aligned x the permute picks
+    // L[j] alone. L[13] starts at x + 208 at most, inside the block (d), so
+    // nothing past the block is touched. 14 lvx + 1 lvsl instead of 26 + 13.
+    const __vector unsigned char pm = vec_lvsl(0, x);
+    __vector unsigned char L[14];
+    for (int i = 0; i < 14; ++i) L[i] = vec_ld(16 * i, x);
     __vector signed int t[16];
     for (int half = 0; half < 2; ++half) {
-        const uint8_t* ql = x + 64 * half;
-        const uint8_t* qh = x + 128 + 32 * half;
         const int8_t* q = q8 + 128 * half;
         for (int g = 0; g < 2; ++g) {
             const int l0 = 16 * g;
-            const __vector unsigned char a = ppc_load(ql + l0);
-            const __vector unsigned char b = ppc_load(ql + 32 + l0);
-            const __vector unsigned char hb = ppc_load(qh + l0);
+            const int ca = 4 * half + g, cb = 4 * half + 2 + g, ch = 8 + 2 * half + g;
+            const __vector unsigned char a = vec_perm(L[ca], L[ca + 1], pm);
+            const __vector unsigned char b = vec_perm(L[cb], L[cb + 1], pm);
+            const __vector unsigned char hb = vec_perm(L[ch], L[ch + 1], pm);
             const __vector unsigned char u1 = vec_or(vec_and(a, m4), vec_sl(vec_and(hb, m3), s4));
             const __vector unsigned char u2 = vec_or(vec_and(b, m4), vec_sl(vec_and(vec_sr(hb, s2), m3), s4));
             const __vector unsigned char u3 = vec_or(vec_sr(a, s4), vec_sl(vec_and(vec_sr(hb, s4), m3), s4));
@@ -414,7 +421,7 @@ static FORGE_PPC_INLINE __vector float q6_K_block_vepi(const uint8_t* x, const i
     }
     const __vector signed short bs_a = vec_ld(0, bsums);
     const __vector signed short bs_b = vec_ld(16, bsums);
-    const __vector signed char sc8 = ppc_load(reinterpret_cast<const int8_t*>(x + 192));
+    const __vector signed char sc8 = (__vector signed char)vec_perm(L[12], L[13], pm);
     const __vector signed short sc_a = vec_unpackh(sc8);
     const __vector signed short sc_b = vec_unpackl(sc8);
     const __vector unsigned int five = vec_splats(5u);
