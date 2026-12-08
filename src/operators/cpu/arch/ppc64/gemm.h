@@ -276,13 +276,25 @@ static inline __vector float ppc_u32_to_f32(__vector unsigned int v) {
     return vec_ctf((__vector signed int)v, 0);
 }
 
+// 16 bytes at p: lvx when the caller knows p is 16-byte aligned (Q4_K/Q5_K
+// blocks are 144/176 bytes, multiples of 16, so every block of a 16-byte
+// aligned tensor is aligned), else the lvx/lvx/lvsl/vperm unaligned load.
+// The aligned form saves a load and, more importantly on the 970, the vperm:
+// all permutes share the single VPERM pipe with the scale decode.
+template <bool A>
+static FORGE_PPC_INLINE __vector unsigned char kq_ld(const uint8_t* p) {
+    if (A) return vec_ld(0, p);
+    return ppc_load(p);
+}
+
 // d, dmin (fp16 at x, x + 2) and the 8 + 8 six-bit scales/mins of Q4_K/Q5_K
 // (12 bytes at x + 4), all from the block's first 16 bytes.
 struct kq4_scales {
     __vector float d, dmin, sc_a, sc_b, mn_a, mn_b;
 };
+template <bool A>
 static FORGE_PPC_INLINE kq4_scales decode_kq4_head(const uint8_t* x) {
-    const __vector unsigned char v = ppc_load(x);
+    const __vector unsigned char v = kq_ld<A>(x);
     const __vector unsigned char z8 = vec_splats((unsigned char)0);
     // sc0..3 = b0..3 & 63, sc4..7 = (b8..11 & 15) | (b0..3 >> 6) << 4,
     // mn0..3 = b4..7 & 63, mn4..7 = (b8..11 >> 4) | (b4..7 >> 6) << 4,
@@ -329,14 +341,15 @@ static FORGE_PPC_INLINE __vector signed int msum32_u8(__vector unsigned char u0,
                          ppc_msum_u8s8(u0, ppc_load_aligned(q8), vec_splats(0)));
 }
 
+template <bool A = false>
 static FORGE_PPC_INLINE __vector float q4_K_block_vepi(const uint8_t* x, const int8_t* q8, const int16_t* bsums) {
-    const kq4_scales h = decode_kq4_head(x);
+    const kq4_scales h = decode_kq4_head<A>(x);
     const __vector unsigned char m4 = vec_splats((unsigned char)0x0F);
     const __vector unsigned char s4 = vec_splats((unsigned char)4);
     __vector signed int s[8];
     for (int j = 0; j < 4; ++j) {
-        const __vector unsigned char b0 = ppc_load(x + 16 + 32 * j);
-        const __vector unsigned char b1 = ppc_load(x + 16 + 32 * j + 16);
+        const __vector unsigned char b0 = kq_ld<A>(x + 16 + 32 * j);
+        const __vector unsigned char b1 = kq_ld<A>(x + 16 + 32 * j + 16);
         s[2 * j] = msum32_u8(vec_and(b0, m4), vec_and(b1, m4), q8 + 64 * j);
         s[2 * j + 1] = msum32_u8(vec_sr(b0, s4), vec_sr(b1, s4), q8 + 64 * j + 32);
     }
@@ -344,19 +357,20 @@ static FORGE_PPC_INLINE __vector float q4_K_block_vepi(const uint8_t* x, const i
                       ppc_reduce4_i32(s[4], s[5], s[6], s[7]), bsums);
 }
 
+template <bool A = false>
 static FORGE_PPC_INLINE __vector float q5_K_block_vepi(const uint8_t* x, const int8_t* q8, const int16_t* bsums) {
-    const kq4_scales h = decode_kq4_head(x);
+    const kq4_scales h = decode_kq4_head<A>(x);
     const __vector unsigned char m4 = vec_splats((unsigned char)0x0F);
     const __vector unsigned char s4 = vec_splats((unsigned char)4);
     const __vector unsigned char one = vec_splats((unsigned char)1);
-    const __vector unsigned char h0 = ppc_load(x + 16);
-    const __vector unsigned char h1 = ppc_load(x + 32);
+    const __vector unsigned char h0 = kq_ld<A>(x + 16);
+    const __vector unsigned char h1 = kq_ld<A>(x + 32);
     __vector signed int s[8];
     for (int j = 0; j < 4; ++j) {
         const __vector unsigned char sl = vec_splats((unsigned char)(2 * j));
         const __vector unsigned char sh = vec_splats((unsigned char)(2 * j + 1));
-        const __vector unsigned char b0 = ppc_load(x + 48 + 32 * j);
-        const __vector unsigned char b1 = ppc_load(x + 48 + 32 * j + 16);
+        const __vector unsigned char b0 = kq_ld<A>(x + 48 + 32 * j);
+        const __vector unsigned char b1 = kq_ld<A>(x + 48 + 32 * j + 16);
         const __vector unsigned char lo0 = vec_or(vec_and(b0, m4), vec_sl(vec_and(vec_sr(h0, sl), one), s4));
         const __vector unsigned char lo1 = vec_or(vec_and(b1, m4), vec_sl(vec_and(vec_sr(h1, sl), one), s4));
         const __vector unsigned char hi0 = vec_or(vec_sr(b0, s4), vec_sl(vec_and(vec_sr(h0, sh), one), s4));
@@ -531,14 +545,20 @@ static void gemm_q3_K_vsx(const float* a, const uint8_t* w, float* o, int M, int
 }
 static void gemm_q4_K_vsx(const float* a, const uint8_t* w, float* o, int M, int K, int N) {
 #ifdef FORGE_PPC_KQ_VEPI
-    gemm_kquant_vepi<q4_K_block_vepi>(a, w, o, M, K, N, 144);
+    if ((reinterpret_cast<uintptr_t>(w) & 15) == 0)
+        gemm_kquant_vepi<q4_K_block_vepi<true>>(a, w, o, M, K, N, 144);
+    else
+        gemm_kquant_vepi<q4_K_block_vepi<false>>(a, w, o, M, K, N, 144);
 #else
     gemm_kquant_ppc<dot_q4_K_block_ppc>(a, w, o, M, K, N, 144);
 #endif
 }
 static void gemm_q5_K_vsx(const float* a, const uint8_t* w, float* o, int M, int K, int N) {
 #ifdef FORGE_PPC_KQ_VEPI
-    gemm_kquant_vepi<q5_K_block_vepi>(a, w, o, M, K, N, 176);
+    if ((reinterpret_cast<uintptr_t>(w) & 15) == 0)
+        gemm_kquant_vepi<q5_K_block_vepi<true>>(a, w, o, M, K, N, 176);
+    else
+        gemm_kquant_vepi<q5_K_block_vepi<false>>(a, w, o, M, K, N, 176);
 #else
     gemm_kquant_ppc<dot_q5_K_block_ppc>(a, w, o, M, K, N, 176);
 #endif

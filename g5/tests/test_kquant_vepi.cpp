@@ -24,6 +24,17 @@ template <KQuantBlockDot R> static void ref_gemm(const float* a, const uint8_t* 
     gemm_kquant_ppc<R>(a, w, o, M, K, N, bb);
 }
 
+// The public entry points: they take the lvx-only path when w is 16-byte aligned.
+static int aligned_calls = 0;
+static void disp_q4_K(const float* a, const uint8_t* w, float* o, int M, int K, int N, int) {
+    aligned_calls += ((reinterpret_cast<uintptr_t>(w) & 15) == 0);
+    gemm_q4_K_vsx(a, w, o, M, K, N);
+}
+static void disp_q5_K(const float* a, const uint8_t* w, float* o, int M, int K, int N, int) {
+    aligned_calls += ((reinterpret_cast<uintptr_t>(w) & 15) == 0);
+    gemm_q5_K_vsx(a, w, o, M, K, N);
+}
+
 int main() {
     int fails = 0;
     printf("FORGE_PPC_PF=%d FORGE_PPC_ROWS=%d\n", ppc_pf_bytes(), ppc_gemv_rows());
@@ -31,8 +42,10 @@ int main() {
                   void (*ref)(const float*, const uint8_t*, float*, int, int, int, int);
                   void (*vec)(const float*, const uint8_t*, float*, int, int, int, int); };
     Case cases[] = {
-        {"q4_K", 144, 0, 2, ref_gemm<dot_q4_K_block_ppc>, gemm_kquant_vepi<q4_K_block_vepi>},
-        {"q5_K", 176, 0, 2, ref_gemm<dot_q5_K_block_ppc>, gemm_kquant_vepi<q5_K_block_vepi>},
+        {"q4_K", 144, 0, 2, ref_gemm<dot_q4_K_block_ppc>, gemm_kquant_vepi<q4_K_block_vepi<false>>},
+        {"q4_K aligned-path", 144, 0, 2, ref_gemm<dot_q4_K_block_ppc>, disp_q4_K},
+        {"q5_K", 176, 0, 2, ref_gemm<dot_q5_K_block_ppc>, gemm_kquant_vepi<q5_K_block_vepi<false>>},
+        {"q5_K aligned-path", 176, 0, 2, ref_gemm<dot_q5_K_block_ppc>, disp_q5_K},
         {"q6_K", 210, 208, -1, ref_gemm<dot_q6_K_block_ppc>, gemm_kquant_vepi<q6_K_block_vepi>},
     };
     for (const Case& c : cases) {
@@ -66,6 +79,8 @@ int main() {
         printf("%s: max err / rms %.2e  %s\n", c.name, worst, ok ? "OK" : "FAIL");
         if (!ok) fails++;
     }
+    printf("aligned-path calls: %d\n", aligned_calls);
+    if (aligned_calls == 0) { printf("aligned path never exercised\n"); fails++; }
     printf(fails ? "FAILED\n" : "ALL OK\n");
     return fails != 0;
 }
