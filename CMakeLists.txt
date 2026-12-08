@@ -96,11 +96,10 @@ if(FORGE_CPU_HAS_ALTIVEC)
     endif()
   else()
     target_compile_options(forge_cpu_features INTERFACE -maltivec)
-    # GCC's pre-register-allocation scheduler hoists the many independent vector
-    # loads of the quantized kernels and runs out of the 32 VRs: measured on the
-    # q4_K prefill kernel, 847 instructions per block with 88 spill stores, vs
-    # 537 and 18 without it (the 970 schedules out of order anyway).
-    option(FORGE_PPC_NO_PRESCHED "Build AltiVec code with -fno-schedule-insns" ON)
+    # The K-quant prefill tile loops already drop GCC's pre-RA scheduler per
+    # function (FORGE_PPC_NOSCHED in ppc_simd.h). Doing it build-wide was
+    # measured on the G5 (job 027) to slow decode ~10%, so this is off.
+    option(FORGE_PPC_NO_PRESCHED "Build all AltiVec code with -fno-schedule-insns" OFF)
     if(FORGE_PPC_NO_PRESCHED)
       target_compile_options(forge_cpu_features INTERFACE -fno-schedule-insns)
     endif()

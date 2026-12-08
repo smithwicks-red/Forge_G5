@@ -818,7 +818,7 @@ static void kq_tiled(const activations_q8_K& q8, const uint8_t* w, float* out, i
         // buffer between chunks and still adds the blocks in ascending i, so
         // results are bit-identical to the old order.
         const int MT = g_ppc_mt, NT = g_ppc_nt, KB = g_ppc_kb;
-        cpu::parallel_for_chunks(N, NT, [&](int n0, int n1) {
+        cpu::parallel_for_chunks(N, NT, [&](int n0, int n1) FORGE_PPC_NOSCHED {
             __vector float accbuf[64 * 64];
             for (int nt = n0; nt < n1; nt += NT) {
                 const int nt1 = nt + NT < n1 ? nt + NT : n1;
@@ -875,7 +875,7 @@ static void kq_tiled(const activations_q8_K& q8, const uint8_t* w, float* out, i
         return;
     }
     const int MT = 32, NT = 32;
-    cpu::parallel_for_chunks(N, NT, [&](int n0, int n1) {
+    cpu::parallel_for_chunks(N, NT, [&](int n0, int n1) FORGE_PPC_NOSCHED {
         for (int nt = n0; nt < n1; nt += NT) {
             const int nt1 = nt + NT < n1 ? nt + NT : n1;
             for (int mt = 0; mt < M; mt += MT) {

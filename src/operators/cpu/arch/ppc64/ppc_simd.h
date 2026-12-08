@@ -34,6 +34,17 @@
 #    include <cstdlib>
 #    include <cstring>
 #    define FORGE_PPC_INLINE inline __attribute__((always_inline))
+// GCC's pre-register-allocation scheduler hoists the many independent vector
+// loads of the 4-row K-quant prefill kernels and runs out of the 32 VRs
+// (q4_K: 847 instructions per block with 88 spill stores, vs 537 and 18
+// without it). Measured on the G5 (job 027) it helps those kernels by 20-27%
+// but slows the latency-bound one-row decode kernels by ~10%, so it is turned
+// off per function (the prefill tile loops), not for the whole build.
+#    if defined(__GNUC__) && !defined(__clang__)
+#        define FORGE_PPC_NOSCHED __attribute__((optimize("no-schedule-insns")))
+#    else
+#        define FORGE_PPC_NOSCHED
+#    endif
 
 namespace forge {
 namespace cpu {
