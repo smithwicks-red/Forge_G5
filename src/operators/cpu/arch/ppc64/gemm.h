@@ -435,7 +435,7 @@ static void gemm_kquant_vepi(const float* a, const uint8_t* w, float* out, int M
     const size_t row_bytes = (size_t)nb * block_bytes;
     if (M == 1) {
         // Decode: dcbt ahead of each row cursor (the hardware prefetcher stalls at
-        // every 4 KB page) and, by default, two rows per pass so the activation
+        // every 4 KB page) and, with FORGE_PPC_ROWS=2, two rows per pass (FORGE_PPC_ROWS=2) so the activation
         // block loads and scale splats are shared between the rows.
         const int pf = ppc_pf_bytes();
         const bool two = ppc_gemv_rows() >= 2;

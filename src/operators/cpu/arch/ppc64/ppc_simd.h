@@ -221,7 +221,8 @@ static FORGE_PPC_INLINE __vector float ppc_half4_to_f32(const uint8_t* p0, const
 // Run-time knobs (read once per process), so one build can be A/B tested:
 //   FORGE_PPC_PF=<bytes>  prefetch distance ahead of the row cursor
 //                         (default 768; 0 disables the dcbt entirely)
-//   FORGE_PPC_ROWS=<1|2>  weight rows per pass in the M == 1 GEMVs (default 2)
+//   FORGE_PPC_ROWS=<1|2>  weight rows per pass in the M == 1 GEMVs (default 1;
+//                         2 measured slower on the G5, jobs 014-016)
 // ---------------------------------------------------------------------------
 static inline int ppc_env_int(const char* name, int dflt, int lo, int hi) {
     const char* s = std::getenv(name);
@@ -232,7 +233,7 @@ static inline int ppc_env_int(const char* name, int dflt, int lo, int hi) {
 // Read once at program start (C++17 inline variables), so the hot loops see a
 // plain load rather than a call plus a guarded static.
 inline const int g_ppc_pf_bytes = ppc_env_int("FORGE_PPC_PF", 768, 0, 8192);
-inline const int g_ppc_gemv_rows = ppc_env_int("FORGE_PPC_ROWS", 2, 1, 2);
+inline const int g_ppc_gemv_rows = ppc_env_int("FORGE_PPC_ROWS", 1, 1, 2);
 static inline int ppc_pf_bytes() { return g_ppc_pf_bytes; }
 static inline int ppc_gemv_rows() { return g_ppc_gemv_rows; }
 // Touch the cache lines that hold [p, p + SPAN) (128-byte lines on the 970).
