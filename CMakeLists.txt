@@ -96,6 +96,14 @@ if(FORGE_CPU_HAS_ALTIVEC)
     endif()
   else()
     target_compile_options(forge_cpu_features INTERFACE -maltivec)
+    # GCC's pre-register-allocation scheduler hoists the many independent vector
+    # loads of the quantized kernels and runs out of the 32 VRs: measured on the
+    # q4_K prefill kernel, 847 instructions per block with 88 spill stores, vs
+    # 537 and 18 without it (the 970 schedules out of order anyway).
+    option(FORGE_PPC_NO_PRESCHED "Build AltiVec code with -fno-schedule-insns" ON)
+    if(FORGE_PPC_NO_PRESCHED)
+      target_compile_options(forge_cpu_features INTERFACE -fno-schedule-insns)
+    endif()
     if(NOT APPLE)
       # Darwin's ABI already includes the AltiVec extensions.
       target_compile_options(forge_cpu_features INTERFACE -mabi=altivec)

@@ -251,6 +251,9 @@ inline const int g_ppc_pattn = ppc_env_int("FORGE_PPC_PATTN", 1, 0, 1);
 inline const int g_ppc_kq_order = ppc_env_int("FORGE_PPC_KQORD", 0, 0, 1);
 inline const int g_ppc_q32_order = ppc_env_int("FORGE_PPC_Q32ORD", 1, 0, 1);
 inline const int g_ppc_kb = ppc_env_int("FORGE_PPC_KB", 8, 1, 64);
+// FORGE_PPC_KQX4=0 uses the float-epilogue K-quant prefill kernels (bit-identical
+// to the per-row path) instead of the integer-epilogue ones (A/B only).
+inline const int g_ppc_kqx4i = ppc_env_int("FORGE_PPC_KQX4", 1, 0, 1);
 inline const int g_ppc_mt = ppc_env_int("FORGE_PPC_MT", 32, 4, 64);
 inline const int g_ppc_nt = ppc_env_int("FORGE_PPC_NT", 32, 1, 64);
 static inline int ppc_pf_bytes() { return g_ppc_pf_bytes; }

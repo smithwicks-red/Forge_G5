@@ -73,7 +73,7 @@ int main() {
     std::vector<float> act(4 * K);
     for (auto& x : act) x = std::uniform_real_distribution<float>(-2, 2)(rng);
     const activations_q8_K q8(act.data(), 4, K);
-    auto bench_kq = [&](const char* name, int BB, int d_off, auto block_x4, auto block_one) {
+    auto bench_kq = [&](const char* name, int BB, int d_off, auto block_x4, auto block_one, auto block_x4i) {
         std::vector<uint8_t> wbuf((size_t)NR * NB * BB + 32);
         uint8_t* w = wbuf.data() + ((16 - ((uintptr_t)wbuf.data() & 15)) & 15);
         for (size_t i = 0; i < (size_t)NR * NB * BB; ++i) w[i] = rng();
@@ -98,13 +98,26 @@ int main() {
                                        ppc_splat_f32_at(&q8.d[m * NB + i]), acc);
             sink = lane0(acc);
         };
+        auto fx4i = [&]() {
+            __vector float acc[4] = {vec_splats(0.f), vec_splats(0.f), vec_splats(0.f), vec_splats(0.f)};
+            for (int n = 0; n < NR; ++n)
+                for (int i = 0; i < NB; ++i) {
+                    const int8_t* qq[4] = {q8.q(0, i), q8.q(1, i), q8.q(2, i), q8.q(3, i)};
+                    const int16_t* bb[4] = {q8.bs(0, i), q8.bs(1, i), q8.bs(2, i), q8.bs(3, i)};
+                    const float* dd[4] = {q8.scale4(0, i), q8.scale4(1, i), q8.scale4(2, i), q8.scale4(3, i)};
+                    block_x4i(w + ((size_t)n * NB + i) * BB, qq, bb, dd, acc);
+                }
+            sink = lane0(acc[0] + acc[1] + acc[2] + acc[3]);
+        };
         char lbl[64];
+        snprintf(lbl, sizeof lbl, "%s x4i (int epilogue)", name); report(lbl, fx4i, NR * NB);
         snprintf(lbl, sizeof lbl, "%s x4 kernel", name); report(lbl, fx4, NR * NB);
         snprintf(lbl, sizeof lbl, "%s per-row kernel x4", name); report(lbl, f1, NR * NB);
     };
-    bench_kq("q4_K/A", 144, 0, q4_K_block_x4<true>, q4_K_block_vepi<true>);
-    bench_kq("q5_K/A", 176, 0, q5_K_block_x4<true>, q5_K_block_vepi<true>);
-    bench_kq("q6_K", 210, 208, q6_K_block_x4, q6_K_block_vepi);
+    bench_kq("q4_K/A", 144, 0, q4_K_block_x4<true>, q4_K_block_vepi<true>, q4_K_block_x4i<true>);
+    bench_kq("q4_K/U", 144, 0, q4_K_block_x4<false>, q4_K_block_vepi<false>, q4_K_block_x4i<false>);
+    bench_kq("q5_K/A", 176, 0, q5_K_block_x4<true>, q5_K_block_vepi<true>, q5_K_block_x4i<true>);
+    bench_kq("q6_K", 210, 208, q6_K_block_x4, q6_K_block_vepi, q6_K_block_x4i);
     // ---- Q8_0: 32 rows x 32 blocks (1024 elements), 4 activation rows
     {
         const int KQ = 1024, nb = KQ / 32, BB = 34;

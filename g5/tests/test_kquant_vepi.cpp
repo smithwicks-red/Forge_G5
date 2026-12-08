@@ -115,6 +115,55 @@ int main() {
             if (bad) fails++;
         }
     }
+    // Integer-epilogue prefill kernels (FORGE_PPC_KQX4=1): against the scalar
+    // reference (same tolerance as the vector paths) and against the per-row path.
+    {
+        struct Y { const char* name; int BB; int d_off; int dmin_off; bool al;
+                   void (*ref)(const float*, const uint8_t*, float*, int, int, int, int);
+                   void (*one)(const float*, const uint8_t*, float*, int, int, int, int);
+                   void (*x4i)(const float*, const uint8_t*, float*, int, int, int, int); };
+        Y ys[] = {
+            {"q4_K", 144, 0, 2, false, ref_gemm<dot_q4_K_block_ppc>, gemm_kquant_vepi<q4_K_block_vepi<false>>,
+             gemm_kquant_vepi<q4_K_block_vepi<false>, q4_K_block_x4<false>, q4_K_block_x4i<false>>},
+            {"q4_K/A", 144, 0, 2, true, ref_gemm<dot_q4_K_block_ppc>, gemm_kquant_vepi<q4_K_block_vepi<true>>,
+             gemm_kquant_vepi<q4_K_block_vepi<true>, q4_K_block_x4<true>, q4_K_block_x4i<true>>},
+            {"q5_K", 176, 0, 2, false, ref_gemm<dot_q5_K_block_ppc>, gemm_kquant_vepi<q5_K_block_vepi<false>>,
+             gemm_kquant_vepi<q5_K_block_vepi<false>, q5_K_block_x4<false>, q5_K_block_x4i<false>>},
+            {"q5_K/A", 176, 0, 2, true, ref_gemm<dot_q5_K_block_ppc>, gemm_kquant_vepi<q5_K_block_vepi<true>>,
+             gemm_kquant_vepi<q5_K_block_vepi<true>, q5_K_block_x4<true>, q5_K_block_x4i<true>>},
+            {"q6_K", 210, 208, -1, false, ref_gemm<dot_q6_K_block_ppc>, gemm_kquant_vepi<q6_K_block_vepi>,
+             gemm_kquant_vepi<q6_K_block_vepi, q6_K_block_x4, q6_K_block_x4i>},
+        };
+        for (const Y& c : ys) {
+            double wi = 0, wo = 0;
+            for (int K : {256, 2560, 9216}) for (int M : {4, 7, 33}) {
+                int N = 23, nb = K / 256;
+                std::vector<uint8_t> w((size_t)N * nb * c.BB + 64);
+                uint8_t* wp = w.data() + (16 - (reinterpret_cast<uintptr_t>(w.data()) & 15)) % 16 + (c.al ? 0 : 6);
+                for (size_t i = 0; i < (size_t)N * nb * c.BB; ++i) wp[i] = rng() & 0xff;
+                for (int b = 0; b < N * nb; ++b) {
+                    uint8_t* x = wp + (size_t)b * c.BB;
+                    put_half(x + c.d_off, (b % 9 == 0) ? urand(-1e-6f, 1e-6f) : urand(-0.02f, 0.02f));
+                    if (c.dmin_off >= 0) put_half(x + c.dmin_off, urand(-0.02f, 0.02f));
+                }
+                std::vector<float> a((size_t)M * K), r((size_t)M * N), o((size_t)M * N), v((size_t)M * N);
+                for (auto& x : a) x = urand(-3.f, 3.f);
+                c.ref(a.data(), wp, r.data(), M, K, N, c.BB);
+                c.one(a.data(), wp, o.data(), M, K, N, c.BB);
+                c.x4i(a.data(), wp, v.data(), M, K, N, c.BB);
+                double rms = 1e-6;
+                for (float x : r) rms += (double)x * x;
+                rms = std::sqrt(rms / r.size());
+                for (size_t i = 0; i < r.size(); ++i) {
+                    wi = std::max(wi, std::fabs((double)r[i] - v[i]) / rms);
+                    wo = std::max(wo, std::fabs((double)r[i] - o[i]) / rms);
+                }
+            }
+            const bool ok = wi < 2e-5 && wi <= 2 * wo + 1e-7;
+            printf("%s x4i: max err / rms %.2e (per-row path %.2e)  %s\n", c.name, wi, wo, ok ? "OK" : "FAIL");
+            if (!ok) fails++;
+        }
+    }
     printf("aligned-path calls: %d\n", aligned_calls);
     if (aligned_calls == 0) { printf("aligned path never exercised\n"); fails++; }
     printf(fails ? "FAILED\n" : "ALL OK\n");
