@@ -61,7 +61,7 @@ int main() {
     }
     printf("half4 conversion: %d mismatches over all finite fp16\n", bad);
     int fails = bad ? 1 : 0;
-    printf("FORGE_PPC_PF=%d FORGE_PPC_ROWS=%d FORGE_PPC_X4=%d\n", ppc_pf_bytes(), ppc_gemv_rows(), g_ppc_prefill_x4);
+    printf("FORGE_PPC_PF=%d FORGE_PPC_ROWS=%d FORGE_PPC_X4=%d KQORD=%d KB=%d MT=%d NT=%d\n", ppc_pf_bytes(), ppc_gemv_rows(), g_ppc_prefill_x4, g_ppc_kq_order, g_ppc_kb, g_ppc_mt, g_ppc_nt);
     const int Ks[] = {32, 64, 96, 128, 160, 896, 4864, 1000 * 32 / 32 * 0 + 32 * 31};
     for (const Fmt& f : fmts) {
         double worst = 0;
@@ -90,8 +90,8 @@ int main() {
         }
         // GEMV: M=1 and M>1 (tiled) vs reference row dots
         double gworst = 0;
-        for (int M : {1, 3, 37, 70}) {
-            int K = 896, N = 75, nb = K / 32;
+        for (int K : {896, 928, 4864}) for (int M : {1, 3, 37, 70}) {
+            int N = 75, nb = K / 32;
             std::vector<uint8_t> w((size_t)N * nb * f.BB + 16);
             fill_blocks(w.data(), N * nb, f.BB, f.has_min, false);
             std::vector<float> a((size_t)M * K), out((size_t)M * N);

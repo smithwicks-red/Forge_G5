@@ -242,6 +242,13 @@ inline const int g_ppc_attn = ppc_env_int("FORGE_PPC_ATTN", 1, 0, 1);
 inline const int g_ppc_exp = ppc_env_int("FORGE_PPC_EXP", 1, 0, 1);
 // FORGE_PPC_PATTN=0 restores the scalar prefill-attention GEMM/exp (A/B only).
 inline const int g_ppc_pattn = ppc_env_int("FORGE_PPC_PATTN", 1, 0, 1);
+// K-quant prefill GEMM loop order: 1 = L1-blocked (K chunks of FORGE_PPC_KB
+// blocks, weights reused across the M tile), 0 = the old n-outer order.
+// FORGE_PPC_MT / FORGE_PPC_NT: M and N tile sizes (<= 64).
+inline const int g_ppc_kq_order = ppc_env_int("FORGE_PPC_KQORD", 1, 0, 1);
+inline const int g_ppc_kb = ppc_env_int("FORGE_PPC_KB", 4, 1, 64);
+inline const int g_ppc_mt = ppc_env_int("FORGE_PPC_MT", 32, 4, 64);
+inline const int g_ppc_nt = ppc_env_int("FORGE_PPC_NT", 32, 1, 64);
 static inline int ppc_pf_bytes() { return g_ppc_pf_bytes; }
 static inline int ppc_gemv_rows() { return g_ppc_gemv_rows; }
 // Touch the cache lines that hold [p, p + SPAN) (128-byte lines on the 970).

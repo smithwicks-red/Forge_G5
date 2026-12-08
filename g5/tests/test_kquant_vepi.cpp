@@ -37,7 +37,8 @@ static void disp_q5_K(const float* a, const uint8_t* w, float* o, int M, int K, 
 
 int main() {
     int fails = 0;
-    printf("FORGE_PPC_PF=%d FORGE_PPC_ROWS=%d FORGE_PPC_X4=%d\n", ppc_pf_bytes(), ppc_gemv_rows(), g_ppc_prefill_x4);
+    printf("FORGE_PPC_PF=%d FORGE_PPC_ROWS=%d FORGE_PPC_X4=%d KQORD=%d KB=%d MT=%d NT=%d\n", ppc_pf_bytes(),
+           ppc_gemv_rows(), g_ppc_prefill_x4, g_ppc_kq_order, g_ppc_kb, g_ppc_mt, g_ppc_nt);
     struct Case { const char* name; int BB; int d_off; int dmin_off;
                   void (*ref)(const float*, const uint8_t*, float*, int, int, int, int);
                   void (*vec)(const float*, const uint8_t*, float*, int, int, int, int); };
@@ -94,8 +95,8 @@ int main() {
         for (const X& c : xs) {
             const bool aligned = c.name[4] == '/';
             int bad = 0, total = 0;
-            for (int K : {256, 2560}) for (int M : {4, 7, 33, 64}) {
-                int N = 21, nb = K / 256;
+            for (int K : {256, 2560, 9216}) for (int M : {4, 7, 33, 70}) {
+                int N = K == 9216 ? 70 : 21, nb = K / 256;
                 std::vector<uint8_t> w((size_t)N * nb * c.BB + 64);
                 uint8_t* wp = w.data() + (16 - (reinterpret_cast<uintptr_t>(w.data()) & 15)) % 16 + (aligned ? 0 : 6);
                 for (size_t i = 0; i < (size_t)N * nb * c.BB; ++i) wp[i] = rng() & 0xff;

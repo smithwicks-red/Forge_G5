@@ -74,15 +74,25 @@ struct activations_q8_K {
           qs((size_t)M * ((K + 255) / 256) * 256),
           bsums((size_t)M * ((K + 255) / 256) * 16),
           d((size_t)M * ((K + 255) / 256)) {
-        scratch_vec<block_q8_K> blocks(nb);
-        for (int m = 0; m < M; ++m) {
-            quantize_row_q8_K(a + (size_t)m * K, blocks.data(), K);
+        auto row = [&](int m, block_q8_K* blocks) {
+            quantize_row_q8_K(a + (size_t)m * K, blocks, K);
             for (int i = 0; i < nb; ++i) {
                 const size_t b = (size_t)m * nb + i;
                 std::memcpy(qs.data() + b * 256, blocks[i].qs, 256);
                 std::memcpy(bsums.data() + b * 16, blocks[i].bsums, 32);
                 d[b] = blocks[i].d;
             }
+        };
+        if (M == 1) {
+            scratch_vec<block_q8_K> blocks(nb);
+            row(0, blocks.data());
+        } else {
+            // Prefill: rows are independent; quantize them across the pool
+            // (this ran on one core before, ahead of every K-quant GEMM).
+            cpu::parallel_for_chunks(M, 1, [&](int m0, int m1) {
+                scratch_vec<block_q8_K> blocks(nb);
+                for (int m = m0; m < m1; ++m) row(m, blocks.data());
+            });
         }
     }
     const int8_t* q(int m, int i) const { return qs.data() + ((size_t)m * nb + i) * 256; }
@@ -630,6 +640,74 @@ static void gemm_kquant_vepi(const float* a, const uint8_t* w, float* out, int M
                                    ppc_splat_f32_at(dm + i), acc);
                 }
                 out[n] = ppc_hsum_f32(acc);
+            }
+        });
+        return;
+    }
+    if (BlockX4 != nullptr && g_ppc_prefill_x4 && g_ppc_kq_order == 1) {
+        // L1-blocked order (FORGE_PPC_KQORD=1). Per (N tile, M tile), walk K in
+        // chunks of KB blocks; within a chunk, for each group of 4 activation
+        // rows sweep every weight row of the tile. A chunk's weights (NT rows x
+        // KB blocks, 18 KB at 32 x 4 x 144 B) and one row group's activations
+        // (4 x KB x 288 B) both stay in the 32 KB L1, so weights are reused
+        // from L1 across the M tile instead of the activations being
+        // re-streamed from L2 for every weight row (old order: ~8x the L2
+        // traffic per MAC). Each output keeps its float accumulator in a tile
+        // buffer between chunks and still adds the blocks in ascending i, so
+        // results are bit-identical to the old order.
+        const int MT = g_ppc_mt, NT = g_ppc_nt, KB = g_ppc_kb;
+        cpu::parallel_for_chunks(N, NT, [&](int n0, int n1) {
+            __vector float accbuf[64 * 64];
+            for (int nt = n0; nt < n1; nt += NT) {
+                const int nt1 = nt + NT < n1 ? nt + NT : n1;
+                const int nw = nt1 - nt;
+                for (int mt = 0; mt < M; mt += MT) {
+                    const int mt1 = mt + MT < M ? mt + MT : M;
+                    for (int k = 0; k < (mt1 - mt) * nw; ++k) accbuf[k] = vec_splats(0.0f);
+                    for (int i0 = 0; i0 < nb; i0 += KB) {
+                        const int i1 = i0 + KB < nb ? i0 + KB : nb;
+                        int m = mt;
+                        for (; m + 4 <= mt1; m += 4) {
+                            for (int n = nt; n < nt1; ++n) {
+                                const uint8_t* row = w + (size_t)n * row_bytes;
+                                __vector float* ab = accbuf + (size_t)(m - mt) * nw + (n - nt);
+                                __vector float acc[4] = {ab[0], ab[nw], ab[2 * nw], ab[3 * nw]};
+                                for (int i = i0; i < i1; ++i) {
+                                    const int8_t* qq[4] = {q8.q(m, i), q8.q(m + 1, i),
+                                                           q8.q(m + 2, i), q8.q(m + 3, i)};
+                                    const int16_t* bb[4] = {q8.bs(m, i), q8.bs(m + 1, i),
+                                                            q8.bs(m + 2, i), q8.bs(m + 3, i)};
+                                    const float* dd[4] = {q8.d.data() + (size_t)m * nb + i,
+                                                          q8.d.data() + (size_t)(m + 1) * nb + i,
+                                                          q8.d.data() + (size_t)(m + 2) * nb + i,
+                                                          q8.d.data() + (size_t)(m + 3) * nb + i};
+                                    BlockX4(row + (size_t)i * block_bytes, qq, bb, dd, acc);
+                                }
+                                ab[0] = acc[0];
+                                ab[nw] = acc[1];
+                                ab[2 * nw] = acc[2];
+                                ab[3 * nw] = acc[3];
+                            }
+                        }
+                        for (; m < mt1; ++m) {
+                            const float* dm = q8.d.data() + (size_t)m * nb;
+                            for (int n = nt; n < nt1; ++n) {
+                                const uint8_t* row = w + (size_t)n * row_bytes;
+                                __vector float* ab = accbuf + (size_t)(m - mt) * nw + (n - nt);
+                                __vector float acc = *ab;
+                                for (int i = i0; i < i1; ++i)
+                                    acc = vec_madd(BlockVec(row + (size_t)i * block_bytes,
+                                                            q8.q(m, i), q8.bs(m, i)),
+                                                   ppc_splat_f32_at(dm + i), acc);
+                                *ab = acc;
+                            }
+                        }
+                    }
+                    for (int m = mt; m < mt1; ++m)
+                        for (int n = nt; n < nt1; ++n)
+                            out[(size_t)m * N + n] =
+                                ppc_hsum_f32(accbuf[(size_t)(m - mt) * nw + (n - nt)]);
+                }
             }
         });
         return;
