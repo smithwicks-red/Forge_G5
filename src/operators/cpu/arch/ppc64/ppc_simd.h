@@ -31,6 +31,7 @@
 #    undef bool
 
 #    include <cstdint>
+#    include <cstdlib>
 #    include <cstring>
 
 namespace forge {
@@ -205,6 +206,42 @@ static inline __vector float ppc_half4_to_f32(const uint8_t* p0, const uint8_t* 
         (__vector unsigned short)vec_mergeh((__vector unsigned int)ab, (__vector unsigned int)cd);
     return ppc_half_bits_to_f32(
         (__vector unsigned int)vec_mergeh(vec_splats((unsigned short)0), abcd));
+}
+
+// ---------------------------------------------------------------------------
+// Software prefetch for the weight-streaming GEMVs (G5).
+//
+// The 970's hardware prefetcher stops at every 4 KB page boundary and needs a
+// few misses to re-arm, so a row sweep stalls on DRAM at each page. dcbt
+// (via __builtin_prefetch) is a hint: it never faults, and an address past the
+// end of the mapping is simply ignored. Do not use dst/dstt: they are
+// execution-serializing on the 970.
+//
+// Run-time knobs (read once per process), so one build can be A/B tested:
+//   FORGE_PPC_PF=<bytes>  prefetch distance ahead of the row cursor
+//                         (default 768; 0 disables the dcbt entirely)
+//   FORGE_PPC_ROWS=<1|2>  weight rows per pass in the M == 1 GEMVs (default 2)
+// ---------------------------------------------------------------------------
+static inline int ppc_env_int(const char* name, int dflt, int lo, int hi) {
+    const char* s = std::getenv(name);
+    if (!s || !*s) return dflt;
+    const int v = std::atoi(s);
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+static inline int ppc_pf_bytes() {
+    static const int v = ppc_env_int("FORGE_PPC_PF", 768, 0, 8192);
+    return v;
+}
+static inline int ppc_gemv_rows() {
+    static const int v = ppc_env_int("FORGE_PPC_ROWS", 2, 1, 2);
+    return v;
+}
+// Touch the cache lines that hold [p, p + SPAN) (128-byte lines on the 970).
+template <int SPAN>
+static inline void ppc_dcbt_span(const uint8_t* p) {
+    __builtin_prefetch(p, 0, 3);
+    if (SPAN > 128) __builtin_prefetch(p + SPAN - 1, 0, 3);
+    if (SPAN > 256) __builtin_prefetch(p + 128, 0, 3);
 }
 
 }  // namespace cpu

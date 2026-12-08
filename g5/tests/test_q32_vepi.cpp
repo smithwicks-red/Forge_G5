@@ -32,16 +32,17 @@ static void fill_blocks(uint8_t* w, int nb, int BB, bool has_min, bool tiny) {
 }
 
 typedef float (*rowfn)(const uint8_t*, const activations_q8_32&);
-struct Fmt { const char* name; int BB; bool has_min; rowfn ref, vec;
+typedef void (*row2fn)(const uint8_t*, const uint8_t*, const activations_q8_32&, float*, float*);
+struct Fmt { const char* name; int BB; bool has_min; rowfn ref, vec; row2fn vec2;
              void (*gemv)(const float*, const uint8_t*, float*, int, int, int); };
 
 int main() {
     Fmt fmts[] = {
-        {"q4_0", 18, false, dot_q4_0_row_ppc, dot_q4_0_row_vepi, gemv_q4_0_transB_vsx},
-        {"q4_1", 20, true,  dot_q4_1_row_ppc, dot_q4_1_row_vepi, gemv_q4_1_transB_vsx},
-        {"q5_0", 22, false, dot_q5_0_row_ppc, dot_q5_0_row_vepi, gemv_q5_0_transB_vsx},
-        {"q5_1", 24, true,  dot_q5_1_row_ppc, dot_q5_1_row_vepi, gemv_q5_1_transB_vsx},
-        {"q8_0", 34, false, dot_q8_0_row_ppc, dot_q8_0_row_vepi, gemv_q8_0_transB_vsx},
+        {"q4_0", 18, false, dot_q4_0_row_ppc, dot_q4_0_row_vepi, dot_q4_0_rows2_vepi, gemv_q4_0_transB_vsx},
+        {"q4_1", 20, true,  dot_q4_1_row_ppc, dot_q4_1_row_vepi, dot_q4_1_rows2_vepi, gemv_q4_1_transB_vsx},
+        {"q5_0", 22, false, dot_q5_0_row_ppc, dot_q5_0_row_vepi, dot_q5_0_rows2_vepi, gemv_q5_0_transB_vsx},
+        {"q5_1", 24, true,  dot_q5_1_row_ppc, dot_q5_1_row_vepi, dot_q5_1_rows2_vepi, gemv_q5_1_transB_vsx},
+        {"q8_0", 34, false, dot_q8_0_row_ppc, dot_q8_0_row_vepi, dot_q8_0_rows2_vepi, gemv_q8_0_transB_vsx},
     };
     // half-conversion check over all finite fp16 (table built first, then read)
     int bad = 0;
@@ -60,19 +61,27 @@ int main() {
     }
     printf("half4 conversion: %d mismatches over all finite fp16\n", bad);
     int fails = bad ? 1 : 0;
+    printf("FORGE_PPC_PF=%d FORGE_PPC_ROWS=%d\n", ppc_pf_bytes(), ppc_gemv_rows());
     const int Ks[] = {32, 64, 96, 128, 160, 896, 4864, 1000 * 32 / 32 * 0 + 32 * 31};
     for (const Fmt& f : fmts) {
         double worst = 0;
+        int r2bad = 0, g1bad = 0;
         for (int K : Ks) {
             int nb = K / 32;
             for (int rep = 0; rep < 4; ++rep) {
-                std::vector<uint8_t> w((size_t)nb * f.BB + 64);
+                std::vector<uint8_t> w((size_t)2 * nb * f.BB + 64);
                 uint8_t* wp = w.data() + (rep & 1) * 2;   // vary alignment (stays 2-byte aligned)
-                fill_blocks(wp, nb, f.BB, f.has_min, rep >= 2);
+                fill_blocks(wp, 2 * nb, f.BB, f.has_min, rep >= 2);
                 std::vector<float> a(K);
                 for (auto& x : a) x = urand(-2.f, 2.f);
                 activations_q8_32 q8(a.data(), K);
                 float r = f.ref(wp, q8), v = f.vec(wp, q8);
+                // two-row pass must be bit-identical to two single-row passes
+                float p0, p1, v1 = f.vec(wp + (size_t)nb * f.BB, q8);
+                f.vec2(wp, wp + (size_t)nb * f.BB, q8, &p0, &p1);
+                if (std::memcmp(&p0, &v, 4) || std::memcmp(&p1, &v1, 4)) {
+                    if (r2bad++ < 5) printf("%s K=%d rows2 mismatch %g/%g vs %g/%g\n", f.name, K, p0, p1, v, v1);
+                }
                 double scale = 1e-3;
                 for (int i = 0; i < nb; ++i) scale += std::fabs(ppc_half_at(wp + i * f.BB)) * 32 * 127 * 2;
                 double rel = std::fabs((double)r - v) / scale;
@@ -92,13 +101,18 @@ int main() {
                 activations_q8_32 q8(a.data() + (size_t)m * K, K);
                 for (int n = 0; n < N; ++n) {
                     float r = f.ref(w.data() + (size_t)n * nb * f.BB, q8);
+                    if (M == 1) {   // decode path must equal the single-row vepi dot bitwise
+                        float v = f.vec(w.data() + (size_t)n * nb * f.BB, q8);
+                        if (std::memcmp(&v, &out[n], 4)) g1bad++;
+                    }
                     double rel = std::fabs((double)r - out[(size_t)m * N + n]) / (std::fabs(r) + 1.0);
                     if (rel > gworst) gworst = rel;
                 }
             }
         }
-        bool ok = worst < 1e-5 && gworst < 1e-4;
-        printf("%s: row dot max rel err %.2e, gemv max rel err %.2e  %s\n", f.name, worst, gworst, ok ? "OK" : "FAIL");
+        bool ok = worst < 1e-5 && gworst < 1e-4 && r2bad == 0 && g1bad == 0;
+        printf("%s: row dot max rel err %.2e, gemv max rel err %.2e, rows2/decode bit mismatches %d/%d  %s\n",
+               f.name, worst, gworst, r2bad, g1bad, ok ? "OK" : "FAIL");
         if (!ok) fails++;
     }
     printf(fails ? "FAILED\n" : "ALL OK\n");

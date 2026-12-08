@@ -26,6 +26,7 @@ template <KQuantBlockDot R> static void ref_gemm(const float* a, const uint8_t* 
 
 int main() {
     int fails = 0;
+    printf("FORGE_PPC_PF=%d FORGE_PPC_ROWS=%d\n", ppc_pf_bytes(), ppc_gemv_rows());
     struct Case { const char* name; int BB; int d_off; int dmin_off;
                   void (*ref)(const float*, const uint8_t*, float*, int, int, int, int);
                   void (*vec)(const float*, const uint8_t*, float*, int, int, int, int); };

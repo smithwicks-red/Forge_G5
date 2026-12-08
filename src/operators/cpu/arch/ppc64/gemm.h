@@ -433,8 +433,52 @@ static void gemm_kquant_vepi(const float* a, const uint8_t* w, float* out, int M
     const activations_q8_K q8(a, M, K);
     const int nb = q8.nb;
     const size_t row_bytes = (size_t)nb * block_bytes;
+    if (M == 1) {
+        // Decode: dcbt ahead of each row cursor (the hardware prefetcher stalls at
+        // every 4 KB page) and, by default, two rows per pass so the activation
+        // block loads and scale splats are shared between the rows.
+        const int pf = ppc_pf_bytes();
+        const bool two = ppc_gemv_rows() >= 2;
+        const int8_t* qa = q8.q(0, 0);
+        const int16_t* bs = q8.bs(0, 0);
+        const float* dm = q8.d.data();
+        cpu::parallel_for_chunks(N, 4, [&](int n0, int n1) {
+            int n = n0;
+            if (two)
+                for (; n + 2 <= n1; n += 2) {
+                    const uint8_t* r0 = w + (size_t)n * row_bytes;
+                    const uint8_t* r1 = r0 + row_bytes;
+                    __vector float acc0 = vec_splats(0.0f), acc1 = vec_splats(0.0f);
+                    for (int i = 0; i < nb; ++i) {
+                        const uint8_t* x0 = r0 + (size_t)i * block_bytes;
+                        const uint8_t* x1 = r1 + (size_t)i * block_bytes;
+                        if (pf) {
+                            ppc_dcbt_span<256>(x0 + pf);
+                            ppc_dcbt_span<256>(x1 + pf);
+                        }
+                        const __vector float di = ppc_splat_f32_at(dm + i);
+                        acc0 = vec_madd(BlockVec(x0, qa + (size_t)i * 256, bs + (size_t)i * 16), di, acc0);
+                        acc1 = vec_madd(BlockVec(x1, qa + (size_t)i * 256, bs + (size_t)i * 16), di, acc1);
+                    }
+                    out[n] = ppc_hsum_f32(acc0);
+                    out[n + 1] = ppc_hsum_f32(acc1);
+                }
+            for (; n < n1; ++n) {
+                const uint8_t* r0 = w + (size_t)n * row_bytes;
+                __vector float acc = vec_splats(0.0f);
+                for (int i = 0; i < nb; ++i) {
+                    const uint8_t* x0 = r0 + (size_t)i * block_bytes;
+                    if (pf) ppc_dcbt_span<256>(x0 + pf);
+                    acc = vec_madd(BlockVec(x0, qa + (size_t)i * 256, bs + (size_t)i * 16),
+                                   ppc_splat_f32_at(dm + i), acc);
+                }
+                out[n] = ppc_hsum_f32(acc);
+            }
+        });
+        return;
+    }
     const int MT = 32, NT = 32;
-    cpu::parallel_for_chunks(N, M == 1 ? 4 : NT, [&](int n0, int n1) {
+    cpu::parallel_for_chunks(N, NT, [&](int n0, int n1) {
         for (int nt = n0; nt < n1; nt += NT) {
             const int nt1 = nt + NT < n1 ? nt + NT : n1;
             for (int mt = 0; mt < M; mt += MT) {

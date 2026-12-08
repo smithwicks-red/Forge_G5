@@ -8,12 +8,13 @@ M=${1:?model path}; shift
 mkdir -p g5/results
 OUT=g5/results/$(date +%Y%m%d-%H%M%S)-$(basename "$M" .gguf).txt
 {
-  if command -v git >/dev/null 2>&1 && [ -d .git ]; then
+  if command -v git >/dev/null 2>&1 && git rev-parse --git-dir >/dev/null 2>&1; then
     echo "commit: $(git rev-parse --short HEAD) $(git log -1 --format=%s)"
   else
     echo "commit: $(sed 's/.*"sha": *"\([0-9a-f]\{10\}\).*/\1/' .commit 2>/dev/null)"
   fi
   echo "build:  $(cat $BUILD/.g5stamp 2>/dev/null)"
+  echo "env:    FORGE_PPC_PF=${FORGE_PPC_PF-default} FORGE_PPC_ROWS=${FORGE_PPC_ROWS-default}"
   echo "model:  $M"
   echo "date:   $(date)"
   "$BUILD/forge-cli" -m "$M" --bench "$@" 2>&1
