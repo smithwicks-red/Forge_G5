@@ -11,11 +11,17 @@
 #include <cstdio>
 #include <random>
 #include <vector>
+#include <type_traits>
 using namespace forge::cpu;
 
 static double now() { timeval t; gettimeofday(&t, nullptr); return t.tv_sec + t.tv_usec * 1e-6; }
 static std::mt19937 rng(1);
 static volatile float sink;
+template <typename V> static float lane0(V v) {  // vec_extract differs on Darwin GCC
+    union { V v; typename std::remove_reference<decltype(v[0])>::type e[16 / sizeof(v[0])]; } u;
+    u.v = v;
+    return (float)u.e[0];
+}
 
 template <typename F>
 static void report(const char* name, F f, double units_per_call) {
@@ -40,7 +46,7 @@ int main() {
                 __asm__ volatile("" : "+v"(s0), "+v"(s1), "+v"(s2), "+v"(s3), "+v"(s4), "+v"(s5), "+v"(s6), "+v"(s7));
             }
             __vector signed int t = s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7;
-            sink = (float)vec_extract(t, 0);
+            sink = lane0(t);
         };
         report("vmsummbm x8 chains (reg only)", f, 1024 * 8 / 64.0);
     }
@@ -58,7 +64,7 @@ int main() {
                 s2 = vec_msum(vec_ld(i + 32, pa), vec_ld(i + 32, pb), s2);
                 s3 = vec_msum(vec_ld(i + 48, pa), vec_ld(i + 48, pb), s3);
             }
-            sink = (float)vec_extract(s0 + s1 + s2 + s3, 0);
+            sink = lane0(s0 + s1 + s2 + s3);
         };
         report("vmsummbm + 2 lvx each (L1)", f, 16384 / 1024.0);
     }
@@ -81,7 +87,7 @@ int main() {
                     const float* dd[4] = {&q8.d[i], &q8.d[NB + i], &q8.d[2 * NB + i], &q8.d[3 * NB + i]};
                     block_x4(w + ((size_t)n * NB + i) * BB, qq, bb, dd, acc);
                 }
-            sink = vec_extract(acc[0] + acc[1] + acc[2] + acc[3], 0);
+            sink = lane0(acc[0] + acc[1] + acc[2] + acc[3]);
         };
         auto f1 = [&]() {
             __vector float acc = vec_splats(0.f);
@@ -90,7 +96,7 @@ int main() {
                     for (int i = 0; i < NB; ++i)
                         acc = vec_madd(block_one(w + ((size_t)n * NB + i) * BB, q8.q(m, i), q8.bs(m, i)),
                                        ppc_splat_f32_at(&q8.d[m * NB + i]), acc);
-            sink = vec_extract(acc, 0);
+            sink = lane0(acc);
         };
         char lbl[64];
         snprintf(lbl, sizeof lbl, "%s x4 kernel", name); report(lbl, fx4, NR * NB);
