@@ -33,6 +33,7 @@
 #    include <cstdint>
 #    include <cstdlib>
 #    include <cstring>
+#    define FORGE_PPC_INLINE inline __attribute__((always_inline))
 
 namespace forge {
 namespace cpu {
@@ -50,7 +51,7 @@ template <> struct vec_of<unsigned int> { using type = __vector unsigned int; };
 
 // 16 bytes from p (any alignment) as the vector type matching *p.
 template <typename T>
-static inline typename ppc_detail::vec_of<T>::type ppc_load(const T* p) {
+static FORGE_PPC_INLINE typename ppc_detail::vec_of<T>::type ppc_load(const T* p) {
 #    ifdef USE_VSX
     return vec_xl(0, p);
 #    else
@@ -98,7 +99,7 @@ static inline __vector float ppc_div(__vector float a, __vector float b) {
 
 // 16-byte load from a pointer known to be 16-byte aligned.
 template <typename T>
-static inline typename ppc_detail::vec_of<T>::type ppc_load_aligned(const T* p) {
+static FORGE_PPC_INLINE typename ppc_detail::vec_of<T>::type ppc_load_aligned(const T* p) {
 #    ifdef USE_VSX
     return vec_xl(0, p);  // lvx's element order differs on little-endian
 #    else
@@ -108,7 +109,7 @@ static inline typename ppc_detail::vec_of<T>::type ppc_load_aligned(const T* p) 
 
 // acc + 16 products u[i] * s[i] (unsigned x signed bytes), as 4 int32 partial
 // sums (vmsummbm: one instruction on every AltiVec/VSX CPU).
-static inline __vector signed int ppc_msum_u8s8(__vector unsigned char u, __vector signed char s,
+static FORGE_PPC_INLINE __vector signed int ppc_msum_u8s8(__vector unsigned char u, __vector signed char s,
                                                 __vector signed int acc) {
     return vec_msum(s, u, acc);
 }
@@ -160,7 +161,7 @@ static inline float ppc_half_at(const uint8_t* p) {
 // ---------------------------------------------------------------------------
 
 // Lane j = sum of the four lanes of s_j.
-static inline __vector signed int ppc_reduce4_i32(__vector signed int s0, __vector signed int s1,
+static FORGE_PPC_INLINE __vector signed int ppc_reduce4_i32(__vector signed int s0, __vector signed int s1,
                                                   __vector signed int s2, __vector signed int s3) {
     const __vector signed int a = vec_add(vec_mergeh(s0, s2), vec_mergel(s0, s2));
     const __vector signed int b = vec_add(vec_mergeh(s1, s3), vec_mergel(s1, s3));
@@ -168,7 +169,7 @@ static inline __vector signed int ppc_reduce4_i32(__vector signed int s0, __vect
 }
 
 // Sum of the four float lanes (once per output, not per block).
-static inline float ppc_hsum_f32(__vector float v) {
+static FORGE_PPC_INLINE float ppc_hsum_f32(__vector float v) {
     v = vec_add(v, vec_sld(v, v, 8));
     v = vec_add(v, vec_sld(v, v, 4));
     return vec_extract(v, 0);
@@ -176,7 +177,7 @@ static inline float ppc_hsum_f32(__vector float v) {
 
 // The host-order fp16 at p (2-byte aligned) in halfword lane 0, via lvehx +
 // lvsl/vperm: memory -> vector register without touching a GPR.
-static inline __vector unsigned short ppc_lde_half_lane0(const uint8_t* p) {
+static FORGE_PPC_INLINE __vector unsigned short ppc_lde_half_lane0(const uint8_t* p) {
     const unsigned short* q = reinterpret_cast<const unsigned short*>(p);
     const __vector unsigned short v = vec_lde(0, q);
     return vec_perm(v, v, vec_lvsl(0, q));
@@ -185,7 +186,7 @@ static inline __vector unsigned short ppc_lde_half_lane0(const uint8_t* p) {
 // Four fp16 bit patterns (one per 32-bit lane, low half) -> float. Exact for
 // zero, subnormal and normal inputs; Inf/NaN are not handled (block scales
 // are always finite).
-static inline __vector float ppc_half_bits_to_f32(__vector unsigned int h) {
+static FORGE_PPC_INLINE __vector float ppc_half_bits_to_f32(__vector unsigned int h) {
     const __vector unsigned int em = vec_and(h, vec_splats(0x7FFFu));
     const __vector unsigned int sign = vec_sl(vec_and(h, vec_splats(0x8000u)), vec_splats(16u));
     // Normal: move exponent/mantissa into place and rebias 15 -> 127.
@@ -198,7 +199,7 @@ static inline __vector float ppc_half_bits_to_f32(__vector unsigned int h) {
 }
 
 // The fp16 values at p0..p3 (host order, 2-byte aligned) as one float vector.
-static inline __vector float ppc_half4_to_f32(const uint8_t* p0, const uint8_t* p1,
+static FORGE_PPC_INLINE __vector float ppc_half4_to_f32(const uint8_t* p0, const uint8_t* p1,
                                               const uint8_t* p2, const uint8_t* p3) {
     const __vector unsigned short ab = vec_mergeh(ppc_lde_half_lane0(p0), ppc_lde_half_lane0(p1));
     const __vector unsigned short cd = vec_mergeh(ppc_lde_half_lane0(p2), ppc_lde_half_lane0(p3));
@@ -228,14 +229,12 @@ static inline int ppc_env_int(const char* name, int dflt, int lo, int hi) {
     const int v = std::atoi(s);
     return v < lo ? lo : (v > hi ? hi : v);
 }
-static inline int ppc_pf_bytes() {
-    static const int v = ppc_env_int("FORGE_PPC_PF", 768, 0, 8192);
-    return v;
-}
-static inline int ppc_gemv_rows() {
-    static const int v = ppc_env_int("FORGE_PPC_ROWS", 2, 1, 2);
-    return v;
-}
+// Read once at program start (C++17 inline variables), so the hot loops see a
+// plain load rather than a call plus a guarded static.
+inline const int g_ppc_pf_bytes = ppc_env_int("FORGE_PPC_PF", 768, 0, 8192);
+inline const int g_ppc_gemv_rows = ppc_env_int("FORGE_PPC_ROWS", 2, 1, 2);
+static inline int ppc_pf_bytes() { return g_ppc_pf_bytes; }
+static inline int ppc_gemv_rows() { return g_ppc_gemv_rows; }
 // Touch the cache lines that hold [p, p + SPAN) (128-byte lines on the 970).
 template <int SPAN>
 static inline void ppc_dcbt_span(const uint8_t* p) {

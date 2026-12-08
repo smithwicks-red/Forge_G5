@@ -266,7 +266,7 @@ static inline float dot_q6_K_block_ppc(const uint8_t* x, const int8_t* q8, const
 #    define FORGE_PPC_KQ_VEPI 1
 
 // *p broadcast to all four lanes (lvewx + lvsl/vperm + vspltw; no GPR).
-static inline __vector float ppc_splat_f32_at(const float* p) {
+static FORGE_PPC_INLINE __vector float ppc_splat_f32_at(const float* p) {
     __vector float v = vec_lde(0, p);
     v = vec_perm(v, v, vec_lvsl(0, p));
     return vec_splat(v, 0);
@@ -281,7 +281,7 @@ static inline __vector float ppc_u32_to_f32(__vector unsigned int v) {
 struct kq4_scales {
     __vector float d, dmin, sc_a, sc_b, mn_a, mn_b;
 };
-static inline kq4_scales decode_kq4_head(const uint8_t* x) {
+static FORGE_PPC_INLINE kq4_scales decode_kq4_head(const uint8_t* x) {
     const __vector unsigned char v = ppc_load(x);
     const __vector unsigned char z8 = vec_splats((unsigned char)0);
     // sc0..3 = b0..3 & 63, sc4..7 = (b8..11 & 15) | (b0..3 >> 6) << 4,
@@ -312,7 +312,7 @@ static inline kq4_scales decode_kq4_head(const uint8_t* x) {
 }
 
 // d * sum_j sc_j * S_j - dmin * sum_j mn_j * (bsums[2j] + bsums[2j + 1]).
-static inline __vector float kq4_finish(const kq4_scales& h, __vector signed int s_lo,
+static FORGE_PPC_INLINE __vector float kq4_finish(const kq4_scales& h, __vector signed int s_lo,
                                         __vector signed int s_hi, const int16_t* bsums) {
     const __vector float nzero = vec_splats(-0.0f);
     const __vector signed int zero = vec_splats(0);
@@ -323,13 +323,13 @@ static inline __vector float kq4_finish(const kq4_scales& h, __vector signed int
     return vec_nmsub(h.dmin, mn, vec_madd(h.d, sc, nzero));
 }
 
-static inline __vector signed int msum32_u8(__vector unsigned char u0, __vector unsigned char u1,
+static FORGE_PPC_INLINE __vector signed int msum32_u8(__vector unsigned char u0, __vector unsigned char u1,
                                             const int8_t* q8) {
     return ppc_msum_u8s8(u1, ppc_load_aligned(q8 + 16),
                          ppc_msum_u8s8(u0, ppc_load_aligned(q8), vec_splats(0)));
 }
 
-static inline __vector float q4_K_block_vepi(const uint8_t* x, const int8_t* q8, const int16_t* bsums) {
+static FORGE_PPC_INLINE __vector float q4_K_block_vepi(const uint8_t* x, const int8_t* q8, const int16_t* bsums) {
     const kq4_scales h = decode_kq4_head(x);
     const __vector unsigned char m4 = vec_splats((unsigned char)0x0F);
     const __vector unsigned char s4 = vec_splats((unsigned char)4);
@@ -344,7 +344,7 @@ static inline __vector float q4_K_block_vepi(const uint8_t* x, const int8_t* q8,
                       ppc_reduce4_i32(s[4], s[5], s[6], s[7]), bsums);
 }
 
-static inline __vector float q5_K_block_vepi(const uint8_t* x, const int8_t* q8, const int16_t* bsums) {
+static FORGE_PPC_INLINE __vector float q5_K_block_vepi(const uint8_t* x, const int8_t* q8, const int16_t* bsums) {
     const kq4_scales h = decode_kq4_head(x);
     const __vector unsigned char m4 = vec_splats((unsigned char)0x0F);
     const __vector unsigned char s4 = vec_splats((unsigned char)4);
@@ -369,7 +369,7 @@ static inline __vector float q5_K_block_vepi(const uint8_t* x, const int8_t* q8,
 }
 
 // Q6_K: 16 sub-blocks of 16; t[k] = partials of sub-block k (scale sc[k]).
-static inline __vector float q6_K_block_vepi(const uint8_t* x, const int8_t* q8, const int16_t* bsums) {
+static FORGE_PPC_INLINE __vector float q6_K_block_vepi(const uint8_t* x, const int8_t* q8, const int16_t* bsums) {
     const __vector unsigned char m4 = vec_splats((unsigned char)0x0F);
     const __vector unsigned char m3 = vec_splats((unsigned char)3);
     const __vector unsigned char s2 = vec_splats((unsigned char)2);
