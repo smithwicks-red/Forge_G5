@@ -208,6 +208,13 @@ int detect_best_cpu_threads(int hidden, int intermediate) {
     for (int& c : candidates)
         c = std::max(1, std::min(c, logical));
 
+#if defined(__APPLE__) && (defined(__ppc__) || defined(__ppc64__))
+    // PowerPC Mac with one core per thread and at most two cores (a dual G5):
+    // the half count can only lose, so skip the ~0.4 s probe.
+    if (logical == physical && physical <= 2)
+        return physical;
+#endif
+
     // Synthetic Q4_0 gate+up weights (row-granular like a real FFN layer),
     // sized to the target model's hidden/intermediate dims. Q4_0 block = 32
     // values / 18 bytes (fp16 scale + 16 packed 4-bit quants).
