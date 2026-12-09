@@ -65,14 +65,52 @@ static inline void mul_f32_vec(const float* a, const float* b, float* out, int n
     }
 }
 
+// ---- ppc_exp_f32: Cephes expf, ~1-2 ulp ----
+// The baseline cephes_exp_f32_taylor below uses the degree-6 Taylor series of
+// 2^f on [0,1), whose truncation error reaches ~2e-5 relative as f -> 1
+// (measured under qemu), not the 1e-6 it claimed. This is the original Cephes expf:
+// n = round(x / ln2), r = x - n*ln2 with ln2 split in two (Cody-Waite) so r is
+// exact, then a degree-5 minimax polynomial on |r| <= ln2/2. Inputs are
+// clamped to [-87.3, 86.5]; exp(-87.3) ~ 1.2e-38 stays a normal float (AltiVec
+// flushes denormals), which softmax callers treat as zero weight anyway. The
+// upper bound keeps 1/(1 + exp(x)) normal too: above ~87.3 the reciprocal
+// estimate in ppc_div is denormal, flushed to 0, and tanh/GELU/sigmoid break
+// (GELU(x) came out as x/2 for x >= ~10.5 with 88.3).
+static inline __vector float ppc_exp_f32(__vector float x) {
+    const __vector float nz = vec_splats(-0.0f);
+    x = vec_min(vec_max(x, vec_splats(-87.3f)), vec_splats(86.5f));
+    // n = floor(x*log2e + 0.5)
+    const __vector float fx = vec_floor(vec_madd(x, vec_splats(1.44269504088896341f),
+                                                 vec_splats(0.5f)));
+    // r = x - n*C1 - n*C2   (C1 + C2 = ln2, C1 exact in 9 bits)
+    __vector float r = vec_nmsub(fx, vec_splats(0.693359375f), x);
+    r = vec_nmsub(fx, vec_splats(-2.12194440e-4f), r);
+    const __vector float r2 = vec_madd(r, r, nz);
+    __vector float y = vec_splats(1.9875691500E-4f);
+    y = vec_madd(y, r, vec_splats(1.3981999507E-3f));
+    y = vec_madd(y, r, vec_splats(8.3334519073E-3f));
+    y = vec_madd(y, r, vec_splats(4.1665795894E-2f));
+    y = vec_madd(y, r, vec_splats(1.6666665459E-1f));
+    y = vec_madd(y, r, vec_splats(5.0000001201E-1f));
+    y = vec_madd(y, r2, r);
+    y = y + vec_splats(1.0f);
+    // * 2^n
+    const __vector signed int n = vec_cts(fx, 0);
+    const __vector unsigned int eb = vec_sl((__vector unsigned int)(n + vec_splats((signed int)127)),
+                                            vec_splats((unsigned int)23));
+    return vec_madd(y, (__vector float)eb, nz);
+}
+
 // ---- Cephes-style exp approximation (VSX) ----
 // exp(x) = 2^(x/ln2), separate integer and fractional parts.
 // Uses 6th-order polynomial for 2^f, f in [0,1).
-// Max relative error < 1e-6 for |x| <= 20. Matches the x86 AVX2 / ARM64 NEON Cephes path.
+// Measured max relative error 2.1e-5 (Taylor truncation near f -> 1), not the
+// 1e-6 first claimed. Kept as the FORGE_PPC_EXP=0 path for A/B against the
+// baseline; cephes_exp_f32_vsx below dispatches to ppc_exp_f32 by default.
 // x * log2(e) is clamped to [-125, 125] (|x| <~ 86.6): beyond that the
 // exponent bits built below would wrap. The bound also keeps exp(x) and
 // 1 / (1 + exp(x)) normal floats.
-static inline __vector float cephes_exp_f32_vsx(__vector float x) {
+static inline __vector float cephes_exp_f32_taylor(__vector float x) {
     const float log2e = 1.4426950408889634f;
     const float c1    = 0.6931471805599453f;
     const float c2    = 0.2402265069591007f;
@@ -104,6 +142,13 @@ static inline __vector float cephes_exp_f32_vsx(__vector float x) {
         (__vector unsigned int)(n + vec_splats((signed int)127)),
         vec_splats((unsigned int)23));
     return poly * (__vector float)exp_bits;
+}
+
+// The exp used by silu/gelu/tanh/sigmoid. FORGE_PPC_EXP=1 (default): Cephes
+// expf, ~1.4 ulp. FORGE_PPC_EXP=0: the original Taylor version (bit-identical
+// to the g5 baseline branch).
+static FORGE_PPC_INLINE __vector float cephes_exp_f32_vsx(__vector float x) {
+    return g_ppc_exp ? ppc_exp_f32(x) : cephes_exp_f32_taylor(x);
 }
 
 // ---- silu_mul_f32_vec: out[i] = silu(gate[i]) * up[i] ----
