@@ -1,14 +1,94 @@
-# Forge_G5 working branch
+# Forge on the Power Mac G5
 
 Performance work on Forge for the Power Mac G5 (PowerPC 970, AltiVec,
-Mac OS X 10.5, MacPorts GCC). Branch `g5` starts at upstream f90e765 (the
-commit the MacPorts forge-llm port builds) with the port's 20 patches
-applied as commits, so later work can go back to the port as patches 0021+.
+Mac OS X 10.5, MacPorts GCC 16). Branch `g5` starts at upstream f90e765 (the
+commit the MacPorts `forge-llm` port builds) with the port's 20 patches
+applied as commits, so this work can go back to the port as patches 0021+.
 
-Work is AI-assisted (Claude) and verified on real hardware.
+**AI disclosure:** the code, tests and this README were written with an AI
+assistant (Claude, by Anthropic). Every kernel was proved bit-exact against
+the existing code under QEMU first, then built and measured on a real dual
+2.3 GHz PowerPC 970MP with 12 GB RAM. Greedy output (`g5/check.sh`) is
+identical to the `g5` baseline on both test models.
 
-    git pull && g5/build.sh                 # incremental dev build
-    g5/bench.sh ~/models/model.gguf         # benchmark, logged to g5/results/
+## Results
+
+Dual 970MP 2.3 GHz, Leopard 10.5.8, `g5/build.sh` (GCC 16.2, -O3, no LTO).
+Tokens per second; higher is better.
+
+| Model | Measure | `g5` baseline | This branch |
+| --- | --- | --- | --- |
+| Qwen2.5-0.5B-Instruct Q8_0 | Decode, 128 tokens (bench.sh) | 3.4 | 6.2 |
+| Qwen2.5-0.5B-Instruct Q8_0 | Prefill, 32 / 128 / 512 tokens (bench.sh) | 4.5 / 4.7 / 4.5 | 20.4 / 26.4 / 23.9 |
+| Qwen2.5-0.5B-Instruct Q8_0 | Prefill, 322-token prompt | ~4.5 | 24.5 |
+| Qwen3.5-4B Q4_K_M | Decode | 0.7 | ~1.05 (about 950 ms/token) |
+| Qwen3.5-4B Q4_K_M | Prefill, 322-token prompt | 0.9 | 3.1 |
+
+0.5B decode is close to the G5's memory-bus limit (about 6.5-6.8 tok/s for
+this model). Load time: 0.5B about 7.9 s, 4B about 25 s with a warm page cache.
+
+## What changed
+
+- **32-element block formats (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0):** AltiVec
+  GEMV with in-register epilogues (no vector-to-scalar round trips), `dcbt`
+  prefetch, 4-row prefill microkernels, L1-blocked prefill loop order,
+  block-interleaved quants, and prefill weights repacked on first use into an
+  aligned layout with fp32 scales (two weight rows per pass). Activation
+  quantization in AltiVec.
+- **K-quants (Q4_K, Q5_K, Q6_K):** vector epilogues, aligned block loads, and
+  integer-epilogue 4-row prefill kernels.
+- **Attention:** vector split-KV decode attention; tiled prefill attention
+  with an AltiVec GEMM (register splats; GCC otherwise turns `vec_splat` of a
+  loaded vector into a load-hit-store), vector softmax rows, dead-tile skip.
+- **Elementwise:** accurate vector `expf` (Cephes) for SiLU/GELU; SiLU*up
+  split across cores for prefill-sized inputs.
+- **Qwen3.5 / RoPE:** trig hoisted per position; row-wise gated delta step.
+- **Threads:** the startup thread-count probe is skipped on machines with
+  two cores and no SMT (the answer there is always both cores).
+
+## Build and test
+
+    g5/build.sh                             # dev build in build-g5/
     g5/check.sh ~/models/model.gguf         # fixed greedy output for diffing
+    g5/bench.sh ~/models/model.gguf         # benchmark, logged to g5/results/
 
-`g5/audit.md` holds the AltiVec / G5 audit that motivates the changes.
+Kernel tests run under QEMU on Linux (they are bit-exactness checks; QEMU
+timings mean nothing):
+
+    F="-std=c++20 -O2 -mcpu=970 -maltivec -DUSE_ALTIVEC -DFORGE_ARCH_PPC -Isrc -Isrc/operators -Iinclude"
+    powerpc64-linux-gnu-g++ $F -c src/core/host_mem_pool.cpp -o hm.o
+    for t in test_q32_vepi test_kquant_vepi test_prefill_attn test_attn_decode; do
+      powerpc64-linux-gnu-g++ $F g5/tests/$t.cpp hm.o -static -pthread -o $t && qemu-ppc64 -cpu power7 ./$t
+    done
+
+`g5/tests/bench_kernels.cpp` is an on-G5 kernel microbenchmark (MAC/cycle).
+
+## Run-time switches
+
+Every optimization has an environment switch, read once at startup, so one
+binary can be A/B tested. The defaults are the measured best; the `0`
+settings restore the earlier code path (bit-identical results either way,
+except `FORGE_PPC_EXP=0`, the old less accurate `expf`).
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `FORGE_PPC_Q32R` | 1 | Repack prefill weights on first use: 0 off, 1 Q8_0 only, 2 all 32-element formats. Costs extra memory (about 384 MB for the 0.5B Q8_0 model; Q4/Q5 formats roughly double their weight memory at 2) and about 1.2 s once, in the first prompt. Set 0 on a low-memory machine. |
+| `FORGE_PPC_Q32R_LOG` | 0 | 1 prints the repack totals at exit. |
+| `FORGE_PPC_Q32W2` | 1 | Two repacked weight rows per pass. |
+| `FORGE_PPC_Q32I` | 1 | Block-interleaved quants in the prefill kernel. |
+| `FORGE_PPC_QACT` | 1 | AltiVec activation quantization. |
+| `FORGE_PPC_X4` | 1 | 4-row prefill microkernels. |
+| `FORGE_PPC_KQX4` | 1 | Integer-epilogue K-quant prefill kernels. |
+| `FORGE_PPC_Q32ORD`, `FORGE_PPC_KQORD` | 1, 0 | L1-blocked prefill order for the 32-element formats / K-quants. |
+| `FORGE_PPC_KB`, `FORGE_PPC_MT`, `FORGE_PPC_NT` | 8, 32, 32 | Prefill tile sizes (blocks of 4 x 32 elements, activation rows, weight rows). |
+| `FORGE_PPC_ATTN` | 1 | Vector decode attention. |
+| `FORGE_PPC_PATTN` | 1 | Vector prefill attention. |
+| `FORGE_PPC_EXP` | 1 | Accurate vector `expf`. |
+| `FORGE_PPC_PF` | 768 | Weight prefetch distance in bytes (0 disables `dcbt`). |
+| `FORGE_PPC_ROWS` | 1 | Weight rows per decode pass (2 measured slower). |
+
+The CMake option `FORGE_PPC_NOSCHED_ALL` (default OFF) builds all AltiVec
+code with `-fno-schedule-insns`; it slows decode about 10% and exists for
+experiments only. The K-quant prefill tile loops already use it per function.
+
+`g5/audit.md` holds the AltiVec / G5 audit that motivated the changes.
