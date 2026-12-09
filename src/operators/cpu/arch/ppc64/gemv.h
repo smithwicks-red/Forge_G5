@@ -9,6 +9,7 @@
 #include <vector>
 #include <memory>
 #include <map>
+#include <new>
 #include <mutex>
 #include <chrono>
 #include <cstdio>
@@ -135,7 +136,7 @@ struct activations_q8_32 {
 
 #if !defined(__LITTLE_ENDIAN__)
     // FORGE_PPC_QACT=1: the same quantization in AltiVec, bit-identical to
-    // quantize_scalar for finite inputs. |x|max by vec_max; d = amax / 127 and
+    // quantize_scalar for finite inputs (NaN inputs are undefined in both). |x|max by vec_max; d = amax / 127 and
     // its reciprocal stay scalar (one IEEE divide each, as before); x * id is
     // vmaddfp with a -0 addend (one rounding = the scalar product); the
     // +-0.5, the clamp and the truncation (vctsxs) match the scalar steps.
@@ -151,12 +152,19 @@ struct activations_q8_32 {
             const float* p = a + (size_t)i * 32;
             vf x[8];
             for (int j = 0; j < 8; ++j) x[j] = ppc_load(p + 4 * j);
-            vf m = vec_max(vec_max(vec_max(vec_abs(x[0]), vec_abs(x[1])), vec_max(vec_abs(x[2]), vec_abs(x[3]))),
-                           vec_max(vec_max(vec_abs(x[4]), vec_abs(x[5])), vec_max(vec_abs(x[6]), vec_abs(x[7]))));
+            // |x| max as an unsigned max of the sign-cleared bit patterns
+            // (order-preserving for non-negative floats, and blind to
+            // VSCR[NJ], which would flush denormals in vmaxfp).
+            typedef __vector unsigned int vu;
+            const vu sm = vec_splats(0x7fffffffu);
+            vu u[8];
+            for (int j = 0; j < 8; ++j) u[j] = vec_and((vu)x[j], sm);
+            vu m = vec_max(vec_max(vec_max(u[0], u[1]), vec_max(u[2], u[3])),
+                           vec_max(vec_max(u[4], u[5]), vec_max(u[6], u[7])));
             m = vec_max(m, vec_sld(m, m, 8));
             m = vec_max(m, vec_sld(m, m, 4));
             alignas(16) float mm[4];
-            vec_st(m, 0, mm);
+            vec_st((vf)m, 0, mm);
             const float amax = mm[0];
             if (amax > 0.0f && amax < 0x1p-60f) {
                 // Tiny block: AltiVec may flush denormal inputs (VSCR[NJ]) where the
@@ -699,34 +707,50 @@ static FORGE_PPC_INLINE void dot_q32_w2x4r_range(const uint8_t* rrow0, const uin
 
 // Process-wide cache of repacked weights, keyed by the original weight
 // pointer and shape (the weights stay mapped for the life of the model).
+// Entries are never freed while the process runs: a pointer handed out may be
+// in use on another thread, so an entry replaced after a fingerprint mismatch
+// moves to a graveyard instead. The cache itself is heap-allocated and never
+// destroyed, so no static destructor races threads still running at exit.
 struct q32r_cache_t {
     struct entry { int K, N, BB; uint64_t fp; size_t rrow; uint8_t* data; void* base; };
     std::mutex mu;
     std::map<const void*, entry> map;
+    std::vector<void*> graveyard;
     double secs = 0; size_t bytes = 0; int count = 0;
-    ~q32r_cache_t() {
-        if (g_ppc_q32r_log && count)
-            std::fprintf(stderr, "[ppc] q32 repack: %d matrices, %.1f MB, %.2f s\n", count,
-                         bytes / 1048576.0, secs);
-        for (auto& e : map) std::free(e.second.base);
-    }
 };
-inline q32r_cache_t& q32r_cache() { static q32r_cache_t c; return c; }
+inline void q32r_log_at_exit();
+inline q32r_cache_t& q32r_cache() {
+    static q32r_cache_t* c = [] {
+        q32r_cache_t* p = new q32r_cache_t;
+        if (g_ppc_q32r_log) std::atexit(q32r_log_at_exit);
+        return p;
+    }();
+    return *c;
+}
+inline void q32r_log_at_exit() {
+    q32r_cache_t& c = q32r_cache();
+    if (c.count)
+        std::fprintf(stderr, "[ppc] q32 repack: %d matrices, %.1f MB, %.2f s\n", c.count,
+                     c.bytes / 1048576.0, c.secs);
+}
 
-// Fingerprint of a few blocks spread over the matrix, so a cache hit on a
-// reused address (another model loaded where the old one was) is rejected.
+// Fingerprint of 128-byte spans from 16 rows spread over the matrix plus the
+// first and last, so a cache hit on a reused address (another model loaded
+// where the old one was) is rejected.
 inline uint64_t q32r_fingerprint(const uint8_t* w, size_t row_bytes, int N) {
     uint64_t h = 1469598103934665603ull;
     const size_t span = row_bytes < 128 ? row_bytes : 128;
-    const uint8_t* rows[4] = {w, w + (size_t)(N / 3) * row_bytes, w + (size_t)(2 * N / 3) * row_bytes,
-                              w + (size_t)N * row_bytes - span};
-    for (const uint8_t* p : rows)
+    auto mix = [&](const uint8_t* p) {
         for (size_t j = 0; j < span; ++j) h = (h ^ p[j]) * 1099511628211ull;
+    };
+    for (int k = 0; k < 16; ++k) mix(w + (size_t)((int64_t)N * k / 16) * row_bytes);
+    mix(w + (size_t)N * row_bytes - span);
     return h;
 }
 
 // The repacked rows of w (row stride *rrow bytes), built on first use; nullptr
-// when FORGE_PPC_Q32R does not cover this format or the allocation fails.
+// when FORGE_PPC_Q32R does not cover this format or the allocation fails
+// (callers then use the unrepacked kernels).
 template <int BB, int SHIFT, typename Body>
 static inline const uint8_t* q32r_get(const uint8_t* w, int K, int N, size_t* rrow) {
     if (g_ppc_q32r == 0 || (g_ppc_q32r == 1 && BB != 34)) return nullptr;
@@ -742,25 +766,39 @@ static inline const uint8_t* q32r_get(const uint8_t* w, int K, int N, size_t* rr
             *rrow = it->second.rrow;
             return it->second.data;
         }
-        std::free(it->second.base);
-        c.map.erase(it);
     }
-    const auto t0 = std::chrono::steady_clock::now();
-    const size_t rb = (size_t)(nb4 / 4) * q32r_group_bytes<SHIFT>();
-    // malloc + manual 128-byte alignment (posix_memalign is 10.6+ on Darwin)
-    void* base = std::malloc(rb * N + 127);
-    if (base == nullptr) return nullptr;
-    uint8_t* data = reinterpret_cast<uint8_t*>(((uintptr_t)base + 127) & ~(uintptr_t)127);
-    cpu::parallel_for_chunks(N, 16, [&](int n0, int n1) {
-        for (int n = n0; n < n1; ++n)
-            q32r_pack_row<BB, SHIFT, Body>(w + (size_t)n * row_bytes, nb4, data + (size_t)n * rb);
-    });
-    c.map[w] = {K, N, BB, fp, rb, data, base};
-    c.secs += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    c.bytes += rb * N;
-    c.count++;
-    *rrow = rb;
-    return data;
+    try {
+        c.graveyard.reserve(c.graveyard.size() + 1);  // so the move below cannot throw
+        const auto t0 = std::chrono::steady_clock::now();
+        const size_t rb = (size_t)(nb4 / 4) * q32r_group_bytes<SHIFT>();
+        // malloc + manual 128-byte alignment
+        void* base = std::malloc(rb * N + 127);
+        if (base == nullptr) return nullptr;
+        uint8_t* data = reinterpret_cast<uint8_t*>(((uintptr_t)base + 127) & ~(uintptr_t)127);
+        cpu::parallel_for_chunks(N, 16, [&](int n0, int n1) {
+            for (int n = n0; n < n1; ++n)
+                q32r_pack_row<BB, SHIFT, Body>(w + (size_t)n * row_bytes, nb4, data + (size_t)n * rb);
+        });
+        const q32r_cache_t::entry e{K, N, BB, fp, rb, data, base};
+        if (it != c.map.end()) {
+            c.graveyard.push_back(it->second.base);
+            it->second = e;
+        } else {
+            try {
+                c.map.emplace(w, e);
+            } catch (...) {
+                std::free(base);
+                throw;
+            }
+        }
+        c.secs += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        c.bytes += rb * N;
+        c.count++;
+        *rrow = rb;
+        return data;
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    }
 }
 
 template <int BB, int SHIFT, typename Body>

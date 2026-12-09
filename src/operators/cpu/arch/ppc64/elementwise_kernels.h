@@ -71,11 +71,14 @@ static inline void mul_f32_vec(const float* a, const float* b, float* out, int n
 // (measured under qemu), not the 1e-6 it claimed. This is the original Cephes expf:
 // n = round(x / ln2), r = x - n*ln2 with ln2 split in two (Cody-Waite) so r is
 // exact, then a degree-5 minimax polynomial on |r| <= ln2/2. Inputs are
-// clamped to [-87.3, 88.3]; exp(-87.3) ~ 1.2e-38 stays a normal float (AltiVec
-// flushes denormals), which softmax callers treat as zero weight anyway.
+// clamped to [-87.3, 86.5]; exp(-87.3) ~ 1.2e-38 stays a normal float (AltiVec
+// flushes denormals), which softmax callers treat as zero weight anyway. The
+// upper bound keeps 1/(1 + exp(x)) normal too: above ~87.3 the reciprocal
+// estimate in ppc_div is denormal, flushed to 0, and tanh/GELU/sigmoid break
+// (GELU(x) came out as x/2 for x >= ~10.5 with 88.3).
 static inline __vector float ppc_exp_f32(__vector float x) {
     const __vector float nz = vec_splats(-0.0f);
-    x = vec_min(vec_max(x, vec_splats(-87.3f)), vec_splats(88.3f));
+    x = vec_min(vec_max(x, vec_splats(-87.3f)), vec_splats(86.5f));
     // n = floor(x*log2e + 0.5)
     const __vector float fx = vec_floor(vec_madd(x, vec_splats(1.44269504088896341f),
                                                  vec_splats(0.5f)));

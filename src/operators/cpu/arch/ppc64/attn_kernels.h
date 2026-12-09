@@ -155,9 +155,13 @@ static FORGE_PPC_INLINE __vector float sg_ld(const float* p) {
 // measured simd_gemm at 1.44 MAC/cycle), so force the register form.
 template <int L>
 static FORGE_PPC_INLINE __vector float sg_splat(__vector float v) {
+#if defined(__LITTLE_ENDIAN__)
+    return vec_splat(v, L);  // vspltw numbers lanes big-endian
+#else
     __vector float r;
     __asm__("vspltw %0,%1,%2" : "=v"(r) : "v"(v), "i"(L));
     return r;
+#endif
 }
 
 template <bool AL, int R, int NV>

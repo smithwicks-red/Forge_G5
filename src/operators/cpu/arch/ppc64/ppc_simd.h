@@ -186,8 +186,10 @@ static FORGE_PPC_INLINE float ppc_hsum_f32(__vector float v) {
     return vec_extract(v, 0);
 }
 
-// The host-order fp16 at p (2-byte aligned) in halfword lane 0, via lvehx +
-// lvsl/vperm: memory -> vector register without touching a GPR.
+// The host-order fp16 at p in halfword lane 0, via lvehx + lvsl/vperm: memory
+// -> vector register without touching a GPR. p MUST be 2-byte aligned (lvehx
+// drops the low address bit). Block scales always are: GGUF tensor data is
+// 32-byte aligned and every 32-element block size used here is even.
 static FORGE_PPC_INLINE __vector unsigned short ppc_lde_half_lane0(const uint8_t* p) {
     const unsigned short* q = reinterpret_cast<const unsigned short*>(p);
     const __vector unsigned short v = vec_lde(0, q);
@@ -270,9 +272,10 @@ inline const int g_ppc_kqx4i = ppc_env_int("FORGE_PPC_KQX4", 1, 0, 1);
 inline const int g_ppc_q32i = ppc_env_int("FORGE_PPC_Q32I", 1, 0, 1);
 // FORGE_PPC_Q32R: prefill weights of the 32-element-block formats repacked on
 // first use into the block-interleaved, 16-byte-aligned layout with fp32
-// scales (dot_q32_x4r_range). 0 = off, 1 = Q8_0 only (default; ~6% extra
-// weight memory), 2 = every 32-element-block format (Q4_x/Q5_x roughly
-// double their memory). FORGE_PPC_Q32R_LOG=1 prints the repack totals at exit.
+// scales (dot_q32_x4r_range). 0 = off, 1 = Q8_0 only (default), 2 = every
+// 32-element-block format. The repack is a second copy of each covered
+// matrix (about 2.2x those bytes in total for Q8_0, more for Q4_x/Q5_x); it
+// lives until exit. 0.5B Q8_0: 384 MB extra. FORGE_PPC_Q32R_LOG=1 prints the repack totals at exit.
 inline const int g_ppc_q32r = ppc_env_int("FORGE_PPC_Q32R", 1, 0, 2);
 inline const int g_ppc_q32r_log = ppc_env_int("FORGE_PPC_Q32R_LOG", 0, 0, 1);
 // FORGE_PPC_Q32W2=1: with repacked weights, two weight rows per pass over the

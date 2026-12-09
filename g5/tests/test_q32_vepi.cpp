@@ -1,4 +1,4 @@
-// Host-side check (big-endian ppc64 under qemu -cpu 970): the vector-epilogue
+// Host-side check (big-endian ppc64 under qemu-ppc64 -cpu power7): the vector-epilogue
 // row dots and the tiled prefill GEMV against the original scalar-epilogue
 // row dots, for Q4_0/Q4_1/Q5_0/Q5_1/Q8_0 with random blocks and scales.
 #include "operators/cpu/arch/ppc64/gemv.h"
@@ -61,8 +61,8 @@ int main() {
     }
     printf("half4 conversion: %d mismatches over all finite fp16\n", bad);
     int fails = bad ? 1 : 0;
-    printf("FORGE_PPC_PF=%d FORGE_PPC_ROWS=%d FORGE_PPC_X4=%d KQORD=%d KB=%d MT=%d NT=%d\n", ppc_pf_bytes(), ppc_gemv_rows(), g_ppc_prefill_x4, g_ppc_q32_order, g_ppc_kb, g_ppc_mt, g_ppc_nt);
-    const int Ks[] = {32, 64, 96, 128, 160, 896, 4864, 1000 * 32 / 32 * 0 + 32 * 31};
+    printf("FORGE_PPC_PF=%d FORGE_PPC_ROWS=%d FORGE_PPC_X4=%d Q32ORD=%d KB=%d MT=%d NT=%d\n", ppc_pf_bytes(), ppc_gemv_rows(), g_ppc_prefill_x4, g_ppc_q32_order, g_ppc_kb, g_ppc_mt, g_ppc_nt);
+    const int Ks[] = {32, 64, 96, 128, 160, 896, 4864, 992};
     for (const Fmt& f : fmts) {
         double worst = 0;
         int r2bad = 0, g1bad = 0;
@@ -204,7 +204,7 @@ int main() {
             std::vector<float> a(K + 1);
             float* ap = a.data() + (rep & 1);   // unaligned rows too
             for (int j = 0; j < K; ++j) {
-                switch (rep % 8) {
+                switch (rep % 9) {
                 case 0: ap[j] = urand(-2.f, 2.f); break;
                 case 1: ap[j] = urand(-1e-30f, 1e-30f); break;                // tiny
                 case 2: ap[j] = (j % 3) ? 0.0f : -0.0f; break;                   // all zero blocks
@@ -212,6 +212,7 @@ int main() {
                 case 4: ap[j] = (float)((int)(rng() % 255) - 127) * 0.5f; break; // ties at +-0.5
                 case 5: ap[j] = (j % 32 == 0) ? 127.0f : (float)((int)(rng() % 255) - 127); break;
                 case 6: ap[j] = (j % 32 == 5) ? -1e-38f : urand(-1e-37f, 1e-37f); break; // denormals
+                case 7: ap[j] = urand(-1e-39f, 1e-39f); break;                   // all-denormal blocks
                 default: ap[j] = urand(-1.f, 1.f) * (float)(1 << (rng() % 20)); break;
                 }
             }

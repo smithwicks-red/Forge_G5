@@ -581,6 +581,9 @@ TensorPtr scaled_dot_product_attention_2d(const TensorPtr& q, const TensorPtr& k
         PERF_SCOPE("attention/qk_dot");
 
         constexpr int KV_CHUNK = 256;
+#ifdef USE_ALTIVEC
+        static_assert(KV_CHUNK <= forge::cpu::ATTN_DECODE_MAX_KEYS, "attn_decode_chunk_ppc s_buf");
+#endif
         const int num_kv_chunks = (kv_len + KV_CHUNK - 1) / KV_CHUNK;
 
         if (num_kv_chunks <= 1) {
@@ -882,6 +885,9 @@ TensorPtr scaled_dot_product_attention_2d_gqa(const TensorPtr& q, const TensorPt
         PERF_SCOPE("attention/qk_dot");
 
         constexpr int KV_CHUNK = 256;
+#ifdef USE_ALTIVEC
+        static_assert(KV_CHUNK <= forge::cpu::ATTN_DECODE_MAX_KEYS, "attn_decode_chunk_ppc s_buf");
+#endif
         const int num_kv_chunks = (kv_len + KV_CHUNK - 1) / KV_CHUNK;
 
         if (num_kv_chunks <= 1) {

@@ -6,10 +6,11 @@ commit the MacPorts `forge-llm` port builds) with the port's 20 patches
 applied as commits, so this work can go back to the port as patches 0021+.
 
 **AI disclosure:** the code, tests and this README were written with an AI
-assistant (Claude, by Anthropic). Every kernel was proved bit-exact against
-the existing code under QEMU first, then built and measured on a real dual
-2.3 GHz PowerPC 970MP with 12 GB RAM. Greedy output (`g5/check.sh`) is
-identical to the `g5` baseline on both test models.
+assistant (Claude, by Anthropic). Every kernel was tested under QEMU against
+a reference first (bit-exact where the summation order is unchanged, within
+float rounding where it is not; see Run-time switches), then built and
+measured on a real dual 2.3 GHz PowerPC 970MP with 12 GB RAM. Greedy output
+(`g5/check.sh`) is identical to the `g5` baseline on both test models.
 
 ## Results
 
@@ -52,12 +53,12 @@ this model). Load time: 0.5B about 7.9 s, 4B about 25 s with a warm page cache.
     g5/check.sh ~/models/model.gguf         # fixed greedy output for diffing
     g5/bench.sh ~/models/model.gguf         # benchmark, logged to g5/results/
 
-Kernel tests run under QEMU on Linux (they are bit-exactness checks; QEMU
-timings mean nothing):
+Kernel tests run under QEMU on Linux (correctness checks against scalar
+references; QEMU timings mean nothing):
 
     F="-std=c++20 -O2 -mcpu=970 -maltivec -DUSE_ALTIVEC -DFORGE_ARCH_PPC -Isrc -Isrc/operators -Iinclude"
     powerpc64-linux-gnu-g++ $F -c src/core/host_mem_pool.cpp -o hm.o
-    for t in test_q32_vepi test_kquant_vepi test_prefill_attn test_attn_decode; do
+    for t in test_q32_vepi test_kquant_vepi test_prefill_attn test_attn_decode test_act_range; do
       powerpc64-linux-gnu-g++ $F g5/tests/$t.cpp hm.o -static -pthread -o $t && qemu-ppc64 -cpu power7 ./$t
     done
 
@@ -67,8 +68,13 @@ timings mean nothing):
 
 Every optimization has an environment switch, read once at startup, so one
 binary can be A/B tested. The defaults are the measured best; the `0`
-settings restore the earlier code path (bit-identical results either way,
-except `FORGE_PPC_EXP=0`, the old less accurate `expf`).
+settings restore the earlier code path. `Q32R`, `Q32W2`, `Q32I` and `QACT` are tested
+bit-identical to their `0` settings; `PF` only changes prefetching. `KQX4`, `ATTN`, `PATTN` and `EXP` change the order or precision of
+float arithmetic, so their results differ in the last bits (`EXP=0` is the old
+`expf` with 2e-5 relative error; the default is about 1e-7). Some changes have
+no switch and also round differently from the `g5` baseline: the decode
+dot-product epilogues and the GDN recurrence step. None of these changed the
+greedy output of `g5/check.sh`.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -88,7 +94,7 @@ except `FORGE_PPC_EXP=0`, the old less accurate `expf`).
 | `FORGE_PPC_ROWS` | 1 | Weight rows per decode pass (2 measured slower). |
 
 The CMake option `FORGE_PPC_NOSCHED_ALL` (default OFF) builds all AltiVec
-code with `-fno-schedule-insns`; it slows decode about 10% and exists for
+code with `-fno-schedule-insns`; it slows 4B decode about 13% and exists for
 experiments only. The K-quant prefill tile loops already use it per function.
 
 `g5/audit.md` holds the AltiVec / G5 audit that motivated the changes.
