@@ -2,6 +2,7 @@
 #include "forge/inference/layers/qwen35_rope.h"
 
 #include <cmath>
+#include <vector>
 
 namespace forge {
 
@@ -21,52 +22,37 @@ void Qwen35Rope::apply_cpu(const float* q_data, const float* k_data, float* q_ou
     int q_stride = num_heads * head_dim;
     int k_stride = num_kv_heads * head_dim;
 
+    // Angles depend only on (position, dimension): compute cos/sin once per
+    // position for all heads (was num_heads + num_kv_heads times). Same
+    // expressions, so the results are unchanged.
+    std::vector<float> inv_freq(half_rot);
+    for (int d = 0; d < half_rot; ++d)
+        inv_freq[d] = std::pow(theta_scale, 2.0f * d / n_rot);
+
     cpu::parallel_for(seq_len, [&](int s) {
         int64_t pos = start_pos + s;
-
-        for (int h = 0; h < num_heads; ++h) {
-            const float* q_src = q_data + s * q_stride + h * head_dim;
-            float* q_dst = q_out + s * q_stride + h * head_dim;
-
-            for (int d = 0; d < half_rot; ++d) {
-                float freq = std::pow(theta_scale, 2.0f * d / n_rot);
-                float angle = pos * freq;
-                float cos_a = std::cos(angle);
-                float sin_a = std::sin(angle);
-
-                float x0 = q_src[d];
-                float x1 = q_src[d + half_rot];
-
-                q_dst[d] = x0 * cos_a - x1 * sin_a;
-                q_dst[d + half_rot] = x0 * sin_a + x1 * cos_a;
-            }
-
-            for (int d = n_rot; d < head_dim; ++d) {
-                q_dst[d] = q_src[d];
-            }
+        std::vector<float> cs(2 * (size_t)half_rot);
+        float* c = cs.data();
+        float* sn = cs.data() + half_rot;
+        for (int d = 0; d < half_rot; ++d) {
+            float angle = pos * inv_freq[d];
+            c[d] = std::cos(angle);
+            sn[d] = std::sin(angle);
         }
-
-        for (int h = 0; h < num_kv_heads; ++h) {
-            const float* k_src = k_data + s * k_stride + h * head_dim;
-            float* k_dst = k_out + s * k_stride + h * head_dim;
-
+        auto rotate = [&](const float* src, float* dst) {
             for (int d = 0; d < half_rot; ++d) {
-                float freq = std::pow(theta_scale, 2.0f * d / n_rot);
-                float angle = pos * freq;
-                float cos_a = std::cos(angle);
-                float sin_a = std::sin(angle);
-
-                float x0 = k_src[d];
-                float x1 = k_src[d + half_rot];
-
-                k_dst[d] = x0 * cos_a - x1 * sin_a;
-                k_dst[d + half_rot] = x0 * sin_a + x1 * cos_a;
+                float x0 = src[d];
+                float x1 = src[d + half_rot];
+                dst[d] = x0 * c[d] - x1 * sn[d];
+                dst[d + half_rot] = x0 * sn[d] + x1 * c[d];
             }
-
-            for (int d = n_rot; d < head_dim; ++d) {
-                k_dst[d] = k_src[d];
-            }
-        }
+            for (int d = n_rot; d < head_dim; ++d)
+                dst[d] = src[d];
+        };
+        for (int h = 0; h < num_heads; ++h)
+            rotate(q_data + s * q_stride + h * head_dim, q_out + s * q_stride + h * head_dim);
+        for (int h = 0; h < num_kv_heads; ++h)
+            rotate(k_data + s * k_stride + h * head_dim, k_out + s * k_stride + h * head_dim);
         });
 }
 
