@@ -96,6 +96,15 @@ if(FORGE_CPU_HAS_ALTIVEC)
     endif()
   else()
     target_compile_options(forge_cpu_features INTERFACE -maltivec)
+    # The K-quant prefill tile loops already drop GCC's pre-RA scheduler per
+    # function (FORGE_PPC_NOSCHED in ppc_simd.h). Doing it build-wide was
+    # measured on the G5 (jobs 027-033) to slow 4B decode ~13%, so this is off.
+    # (Renamed from FORGE_PPC_NO_PRESCHED, whose ON value stays cached in old
+    # build folders: option() never overrides a cached value.)
+    option(FORGE_PPC_NOSCHED_ALL "Build all AltiVec code with -fno-schedule-insns" OFF)
+    if(FORGE_PPC_NOSCHED_ALL)
+      target_compile_options(forge_cpu_features INTERFACE -fno-schedule-insns)
+    endif()
     if(NOT APPLE)
       # Darwin's ABI already includes the AltiVec extensions.
       target_compile_options(forge_cpu_features INTERFACE -mabi=altivec)
