@@ -31,7 +31,20 @@
 #    undef bool
 
 #    include <cstdint>
+#    include <cstdlib>
 #    include <cstring>
+#    define FORGE_PPC_INLINE inline __attribute__((always_inline))
+// GCC's pre-register-allocation scheduler hoists the many independent vector
+// loads of the 4-row K-quant prefill kernels and runs out of the 32 VRs
+// (q4_K: 847 instructions per block with 88 spill stores, vs 537 and 18
+// without it). Measured on the G5 (jobs 027-033) it helps those kernels by 20-27%
+// but build-wide it slows 4B decode ~13%, so it is turned
+// off per function (the prefill tile loops), not for the whole build.
+#    if defined(__GNUC__) && !defined(__clang__)
+#        define FORGE_PPC_NOSCHED __attribute__((optimize("no-schedule-insns")))
+#    else
+#        define FORGE_PPC_NOSCHED
+#    endif
 
 namespace forge {
 namespace cpu {
@@ -49,7 +62,7 @@ template <> struct vec_of<unsigned int> { using type = __vector unsigned int; };
 
 // 16 bytes from p (any alignment) as the vector type matching *p.
 template <typename T>
-static inline typename ppc_detail::vec_of<T>::type ppc_load(const T* p) {
+static FORGE_PPC_INLINE typename ppc_detail::vec_of<T>::type ppc_load(const T* p) {
 #    ifdef USE_VSX
     return vec_xl(0, p);
 #    else
@@ -97,7 +110,7 @@ static inline __vector float ppc_div(__vector float a, __vector float b) {
 
 // 16-byte load from a pointer known to be 16-byte aligned.
 template <typename T>
-static inline typename ppc_detail::vec_of<T>::type ppc_load_aligned(const T* p) {
+static FORGE_PPC_INLINE typename ppc_detail::vec_of<T>::type ppc_load_aligned(const T* p) {
 #    ifdef USE_VSX
     return vec_xl(0, p);  // lvx's element order differs on little-endian
 #    else
@@ -107,7 +120,7 @@ static inline typename ppc_detail::vec_of<T>::type ppc_load_aligned(const T* p) 
 
 // acc + 16 products u[i] * s[i] (unsigned x signed bytes), as 4 int32 partial
 // sums (vmsummbm: one instruction on every AltiVec/VSX CPU).
-static inline __vector signed int ppc_msum_u8s8(__vector unsigned char u, __vector signed char s,
+static FORGE_PPC_INLINE __vector signed int ppc_msum_u8s8(__vector unsigned char u, __vector signed char s,
                                                 __vector signed int acc) {
     return vec_msum(s, u, acc);
 }
@@ -145,6 +158,143 @@ static inline float ppc_half_at(const uint8_t* p) {
     uint16_t h;
     std::memcpy(&h, p, 2);
     return ppc_half_to_float(h);
+}
+
+// ---------------------------------------------------------------------------
+// Register-file-friendly helpers for the PowerPC 970 (G5).
+//
+// The 970 has no direct moves between the GPR, FPR and vector register files:
+// vec_extract, int->float casts and memcpy-based bit casts all go through a
+// store and a dependent load, and a load that hits a store still in the store
+// queue is rejected and its dispatch group flushed (Apple TN2087, "load-hit-
+// store"). The helpers below keep per-block epilogues entirely in vector
+// registers so the inner loops never cross register files.
+// ---------------------------------------------------------------------------
+
+// Lane j = sum of the four lanes of s_j.
+static FORGE_PPC_INLINE __vector signed int ppc_reduce4_i32(__vector signed int s0, __vector signed int s1,
+                                                  __vector signed int s2, __vector signed int s3) {
+    const __vector signed int a = vec_add(vec_mergeh(s0, s2), vec_mergel(s0, s2));
+    const __vector signed int b = vec_add(vec_mergeh(s1, s3), vec_mergel(s1, s3));
+    return vec_add(vec_mergeh(a, b), vec_mergel(a, b));
+}
+
+// Sum of the four float lanes (once per output, not per block).
+static FORGE_PPC_INLINE float ppc_hsum_f32(__vector float v) {
+    v = vec_add(v, vec_sld(v, v, 8));
+    v = vec_add(v, vec_sld(v, v, 4));
+    return vec_extract(v, 0);
+}
+
+// The host-order fp16 at p in halfword lane 0, via lvehx + lvsl/vperm: memory
+// -> vector register without touching a GPR. p MUST be 2-byte aligned (lvehx
+// drops the low address bit). Block scales always are: GGUF tensor data is
+// 32-byte aligned and every 32-element block size used here is even.
+static FORGE_PPC_INLINE __vector unsigned short ppc_lde_half_lane0(const uint8_t* p) {
+    const unsigned short* q = reinterpret_cast<const unsigned short*>(p);
+    const __vector unsigned short v = vec_lde(0, q);
+    return vec_perm(v, v, vec_lvsl(0, q));
+}
+
+// Four fp16 bit patterns (one per 32-bit lane, low half) -> float. Exact for
+// zero, subnormal and normal inputs; Inf/NaN are not handled (block scales
+// are always finite).
+static FORGE_PPC_INLINE __vector float ppc_half_bits_to_f32(__vector unsigned int h) {
+    const __vector unsigned int em = vec_and(h, vec_splats(0x7FFFu));
+    const __vector unsigned int sign = vec_sl(vec_and(h, vec_splats(0x8000u)), vec_splats(16u));
+    // Normal: move exponent/mantissa into place and rebias 15 -> 127.
+    const __vector unsigned int norm = vec_add(vec_sl(em, vec_splats(13u)), vec_splats(112u << 23));
+    // Zero/subnormal: value = em * 2^-24, exact as a float (em < 2^10).
+    const __vector float sub = vec_ctf((__vector signed int)em, 24);
+    const __vector __bool int small = vec_cmplt(em, vec_splats(0x400u));
+    const __vector float mag = vec_sel((__vector float)norm, sub, small);
+    return (__vector float)vec_or((__vector unsigned int)mag, sign);
+}
+
+// The fp16 values at p0..p3 (host order, 2-byte aligned) as one float vector.
+static FORGE_PPC_INLINE __vector float ppc_half4_to_f32(const uint8_t* p0, const uint8_t* p1,
+                                              const uint8_t* p2, const uint8_t* p3) {
+    const __vector unsigned short ab = vec_mergeh(ppc_lde_half_lane0(p0), ppc_lde_half_lane0(p1));
+    const __vector unsigned short cd = vec_mergeh(ppc_lde_half_lane0(p2), ppc_lde_half_lane0(p3));
+    const __vector unsigned short abcd =
+        (__vector unsigned short)vec_mergeh((__vector unsigned int)ab, (__vector unsigned int)cd);
+    return ppc_half_bits_to_f32(
+        (__vector unsigned int)vec_mergeh(vec_splats((unsigned short)0), abcd));
+}
+
+// ---------------------------------------------------------------------------
+// Software prefetch for the weight-streaming GEMVs (G5).
+//
+// The 970's hardware prefetcher stops at every 4 KB page boundary and needs a
+// few misses to re-arm, so a row sweep stalls on DRAM at each page. dcbt
+// (via __builtin_prefetch) is a hint: it never faults, and an address past the
+// end of the mapping is simply ignored. Do not use dst/dstt: they are
+// execution-serializing on the 970.
+//
+// Run-time knobs (read once per process), so one build can be A/B tested:
+//   FORGE_PPC_PF=<bytes>  prefetch distance ahead of the row cursor
+//                         (default 768; 0 disables the dcbt entirely)
+//   FORGE_PPC_ROWS=<1|2>  weight rows per pass in the M == 1 GEMVs (default 1;
+//                         2 measured slower on the G5, jobs 014-016)
+// ---------------------------------------------------------------------------
+static inline int ppc_env_int(const char* name, int dflt, int lo, int hi) {
+    const char* s = std::getenv(name);
+    if (!s || !*s) return dflt;
+    const int v = std::atoi(s);
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+// Read once at program start (C++17 inline variables), so the hot loops see a
+// plain load rather than a call plus a guarded static.
+inline const int g_ppc_pf_bytes = ppc_env_int("FORGE_PPC_PF", 768, 0, 8192);
+inline const int g_ppc_gemv_rows = ppc_env_int("FORGE_PPC_ROWS", 1, 1, 2);
+// FORGE_PPC_X4=0 turns off the 4-row prefill microkernels (A/B only).
+inline const int g_ppc_prefill_x4 = ppc_env_int("FORGE_PPC_X4", 1, 0, 1);
+// FORGE_PPC_ATTN=0 turns off the vector decode-attention kernel (A/B only).
+inline const int g_ppc_attn = ppc_env_int("FORGE_PPC_ATTN", 1, 0, 1);
+// FORGE_PPC_EXP=0 restores the baseline Taylor exp in silu/gelu/tanh (A/B only).
+inline const int g_ppc_exp = ppc_env_int("FORGE_PPC_EXP", 1, 0, 1);
+// FORGE_PPC_PATTN=0 restores the scalar prefill-attention GEMM/exp (A/B only).
+inline const int g_ppc_pattn = ppc_env_int("FORGE_PPC_PATTN", 1, 0, 1);
+// Prefill GEMM loop order: 1 = L1-blocked (K chunks of FORGE_PPC_KB K-quant
+// blocks / 4*KB 32-element blocks, weights reused across the M tile), 0 = the
+// old n-outer order. Job 024 (G5): Q8_0 0.5B prefill +4-7% with order 1 and
+// KB >= 8; the 4B K-quants were 3% slower with it (they are compute-bound),
+// so K-quants default to 0 and the 32-element formats to 1.
+// FORGE_PPC_MT / FORGE_PPC_NT: M and N tile sizes (<= 64).
+inline const int g_ppc_kq_order = ppc_env_int("FORGE_PPC_KQORD", 0, 0, 1);
+inline const int g_ppc_q32_order = ppc_env_int("FORGE_PPC_Q32ORD", 1, 0, 1);
+inline const int g_ppc_kb = ppc_env_int("FORGE_PPC_KB", 8, 1, 64);
+// FORGE_PPC_KQX4=0 uses the float-epilogue K-quant prefill kernels (bit-identical
+// to the per-row path) instead of the integer-epilogue ones (A/B only).
+inline const int g_ppc_kqx4i = ppc_env_int("FORGE_PPC_KQX4", 1, 0, 1);
+// FORGE_PPC_Q32I=0 uses the per-block lane reduction in the 32-element-block
+// prefill kernels instead of block-interleaved quants (A/B only).
+inline const int g_ppc_q32i = ppc_env_int("FORGE_PPC_Q32I", 1, 0, 1);
+// FORGE_PPC_Q32R: prefill weights of the 32-element-block formats repacked on
+// first use into the block-interleaved, 16-byte-aligned layout with fp32
+// scales (dot_q32_x4r_range). 0 = off, 1 = Q8_0 only (default), 2 = every
+// 32-element-block format. The repack is a second copy of each covered
+// matrix (about 2.2x those bytes in total for Q8_0, more for Q4_x/Q5_x); it
+// lives until exit. 0.5B Q8_0: 384 MB extra. FORGE_PPC_Q32R_LOG=1 prints the repack totals at exit.
+inline const int g_ppc_q32r = ppc_env_int("FORGE_PPC_Q32R", 1, 0, 2);
+inline const int g_ppc_q32r_log = ppc_env_int("FORGE_PPC_Q32R_LOG", 0, 0, 1);
+// FORGE_PPC_Q32W2=1: with repacked weights, two weight rows per pass over the
+// four activation rows (dot_q32_w2x4r_range), so each activation load feeds
+// two weight rows. Bit-identical; 0 = one row per pass (A/B only).
+inline const int g_ppc_q32w2 = ppc_env_int("FORGE_PPC_Q32W2", 1, 0, 1);
+// FORGE_PPC_QACT=1: AltiVec activation quantization and interleave for the
+// 32-element-block GEMVs (bit-identical); 0 = the scalar code (A/B only).
+inline const int g_ppc_qact = ppc_env_int("FORGE_PPC_QACT", 1, 0, 1);
+inline const int g_ppc_mt = ppc_env_int("FORGE_PPC_MT", 32, 4, 64);
+inline const int g_ppc_nt = ppc_env_int("FORGE_PPC_NT", 32, 1, 64);
+static inline int ppc_pf_bytes() { return g_ppc_pf_bytes; }
+static inline int ppc_gemv_rows() { return g_ppc_gemv_rows; }
+// Touch the cache lines that hold [p, p + SPAN) (128-byte lines on the 970).
+template <int SPAN>
+static inline void ppc_dcbt_span(const uint8_t* p) {
+    __builtin_prefetch(p, 0, 3);
+    if (SPAN > 128) __builtin_prefetch(p + SPAN - 1, 0, 3);
+    if (SPAN > 256) __builtin_prefetch(p + 128, 0, 3);
 }
 
 }  // namespace cpu
