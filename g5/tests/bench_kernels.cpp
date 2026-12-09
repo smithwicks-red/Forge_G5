@@ -154,20 +154,6 @@ int main() {
             sink = s;
         };
         report("q8_0 x4i range (interleaved)", fi, NR * nb / 8.0);
-        auto f22 = [&]() {
-            float s = 0;
-            for (int n = 0; n + 1 < NR; n += 2)
-                for (int p = 0; p < 4; p += 2) {
-                    __vector float a0[4] = {vec_splats(0.f), vec_splats(0.f), vec_splats(0.f), vec_splats(0.f)};
-                    __vector float a1[4] = {a0[0], a0[1], a0[2], a0[3]};
-                    dot_q32_w2a2i_range<34, 7, q8_0_body>(w.data() + (size_t)n * nb * BB,
-                                                          w.data() + (size_t)(n + 1) * nb * BB,
-                                                          qq + p, 0, nb, a0, a1);
-                    s += lane0(a0[0] + a0[3]);
-                }
-            sink = s;
-        };
-        report("q8_0 w2a2i range (interleaved)", f22, NR * nb / 8.0);
         size_t rr = 0;
         const uint8_t* wr = q8_0_q32r_get(w.data(), KQ, NR, &rr);
         if (wr) {

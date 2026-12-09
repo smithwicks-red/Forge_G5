@@ -116,7 +116,7 @@ int main() {
                f.name, worst, gworst, r2bad, g1bad, ok ? "OK" : "FAIL");
         if (!ok) fails++;
     }
-    // 2 weight rows x 2 activation rows on interleaved quants vs the 4-row range kernel
+    // interleaved-quant kernel vs the 4-row range kernel
     {
         int bad2 = 0;
         for (int K : {128, 896, 4864}) {
@@ -137,16 +137,8 @@ int main() {
                 dot_q8_0_x4i_range(row, qq, 0, nb4, y0, y1);
                 if (std::memcmp(x0, y0, sizeof x0)) bad2++;
             }
-            __vector float x0[4], x1[4], z0[4], z1[4];
-            for (int k = 0; k < 4; ++k) z0[k] = z1[k] = vec_splats(0.0f);
-            dot_q32_w2a2i_range<34, 7, q8_0_body>(wp, wp + (size_t)nb * BB, qq, 0, nb4, z0, z1);
-            for (int rr = 0; rr < 2; ++rr) {
-                for (int k = 0; k < 4; ++k) x0[k] = x1[k] = vec_splats(0.0f);
-                dot_q8_0_x4_range(wp + (size_t)rr * nb * BB, qq, 0, nb4, x0, x1);
-                if (std::memcmp(&x0[0], &z0[2 * rr], 16) || std::memcmp(&x0[1], &z0[2 * rr + 1], 16)) bad2++;
-            }
         }
-        printf("q8_0 interleaved kernels (x4i, w2a2i) vs x4 range: %d mismatches  %s\n", bad2, bad2 ? "FAIL" : "OK");
+        printf("q8_0 interleaved kernel (x4i) vs x4 range: %d mismatches  %s\n", bad2, bad2 ? "FAIL" : "OK");
         if (bad2) fails++;
     }
     // repacked weights (dot_q32_x4r_range) vs the interleaved kernel, every format

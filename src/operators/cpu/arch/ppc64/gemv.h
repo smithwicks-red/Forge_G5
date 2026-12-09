@@ -612,44 +612,6 @@ static FORGE_PPC_INLINE void dot_q32_x4i_range(const uint8_t* row, const activat
     }
 }
 
-// Two weight rows against two activation rows on interleaved quants (the
-// activation loads serve two weight rows). acc[2 * r + k]: weight row r,
-// activation row k. Same exact sums and epilogue as dot_q32_x4i_range.
-template <int BB, int SHIFT, typename Body>
-static FORGE_PPC_INLINE void dot_q32_w2a2i_range(const uint8_t* row0, const uint8_t* row1,
-                                                 const activations_q8_32* const* q, int i0, int i1,
-                                                 __vector float* acc0, __vector float* acc1) {
-    const uint8_t* b0 = row0 + (size_t)(i0 / 4) * 4 * BB;
-    const uint8_t* b1 = row1 + (size_t)(i0 / 4) * 4 * BB;
-    const __vector signed int zero = vec_splats(0);
-    for (int i = i0; i < i1; i += 4, b0 += 4 * BB, b1 += 4 * BB) {
-        __vector unsigned char o0[8], o1[8];
-        q32_w_interleave<BB, Body>(b0, o0);
-        q32_w_interleave<BB, Body>(b1, o1);
-        const __vector float dw0 = ppc_half4_to_f32(b0, b0 + BB, b0 + 2 * BB, b0 + 3 * BB);
-        const __vector float dw1 = ppc_half4_to_f32(b1, b1 + BB, b1 + 2 * BB, b1 + 3 * BB);
-        const __vector float mw0 = q32_mw<BB, SHIFT>(b0), mw1 = q32_mw<BB, SHIFT>(b1);
-        const int8_t* qa = q[0]->qsi.data() + (size_t)i * 32;
-        const int8_t* qb = q[1]->qsi.data() + (size_t)i * 32;
-        __vector signed int t00 = zero, t01 = zero, t10 = zero, t11 = zero;
-#pragma GCC unroll 8
-        for (int j = 0; j < 8; ++j) {
-            const __vector signed char a = ppc_load_aligned(qa + 16 * j);
-            const __vector signed char b = ppc_load_aligned(qb + 16 * j);
-            t00 = ppc_msum_u8s8(o0[j], a, t00);
-            t10 = ppc_msum_u8s8(o1[j], a, t10);
-            t01 = ppc_msum_u8s8(o0[j], b, t01);
-            t11 = ppc_msum_u8s8(o1[j], b, t11);
-        }
-        const __vector signed int sa = vec_ld(0, q[0]->sum.data() + i), sb = vec_ld(0, q[1]->sum.data() + i);
-        const __vector float da = vec_ld(0, q[0]->d.data() + i), db = vec_ld(0, q[1]->d.data() + i);
-        q32_epi4_dw<SHIFT>(t00, sa, da, dw0, mw0, acc0[0], acc1[0]);
-        q32_epi4_dw<SHIFT>(t01, sb, db, dw0, mw0, acc0[1], acc1[1]);
-        q32_epi4_dw<SHIFT>(t10, sa, da, dw1, mw1, acc0[2], acc1[2]);
-        q32_epi4_dw<SHIFT>(t11, sb, db, dw1, mw1, acc0[3], acc1[3]);
-    }
-}
-
 // Repacked prefill weights (FORGE_PPC_Q32R). Each group of 4 blocks of a row
 // becomes one 16-byte-aligned record: the 8 block-interleaved quant vectors
 // exactly as q32_w_interleave builds them, then the 4 scales as fp32 (as
