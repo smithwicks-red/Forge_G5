@@ -18,6 +18,29 @@
 namespace forge {
 namespace ops {
 
+#ifdef USE_ALTIVEC
+static inline bool ppc_pattn() { return forge::cpu::g_ppc_pattn != 0; }
+#else
+static inline bool ppc_pattn() { return false; }
+#endif
+
+// True if every (query row, key) pair of the tile is masked out, so the tile
+// contributes nothing (the loop below would compute QK, find no valid entry
+// and continue). Skipping it is exact.
+static inline bool prefill_tile_dead(int i, int tile_q, int ic, int tile_kv, int q_len,
+                                     int kv_len, const float* mask_data, bool causal) {
+    if (mask_data) {
+        for (int tq = 0; tq < tile_q; ++tq) {
+            const float* mr = mask_data + (size_t)(i + tq) * kv_len + ic;
+            for (int tk = 0; tk < tile_kv; ++tk)
+                if (!(mr[tk] < -1e20f)) return false;
+        }
+        return true;
+    }
+    if (causal) return ic > kv_len - q_len + (i + tile_q - 1);
+    return false;
+}
+
 // Tiled prefill attention for a single query head.
 // Adapted from llama.cpp ggml_compute_forward_flash_attn_ext_tiled (ops.cpp:8706):
 //   - Q packed into BLOCK_Q rows, K packed transposed (K_f32[d*tile_kv + tk]),
@@ -68,10 +91,19 @@ static void flash_attn_prefill_head(
 
         for (int ic = 0; ic < kv_len; ic += BLOCK_KV) {
             const int tile_kv = BLOCK_KV < (kv_len - ic) ? BLOCK_KV : (kv_len - ic);
+            if (ppc_pattn() &&
+                prefill_tile_dead(i, tile_q, ic, tile_kv, q_len, kv_len, mask_data, causal))
+                continue;
 
             // Pack K tile transposed: K_f32[d*tile_kv + tk] = k[kv_h][ic+tk][d]
             // Stride is tile_kv (NOT BLOCK_KV): simd_gemm reads B with stride N
             // == tile_kv, and KQ rows below are indexed with the same stride.
+#ifdef USE_ALTIVEC
+            if (ppc_pattn() && (tile_kv & 3) == 0 && (head_dim & 3) == 0)
+                forge::cpu::attn_pack_kT_ppc(K_f32.data(), k_head + (size_t)ic * kv_stride, tile_kv,
+                                             head_dim, kv_stride);
+            else
+#endif
             for (int tk = 0; tk < tile_kv; ++tk) {
                 const float* kr = k_head + (size_t)(ic + tk) * kv_stride;
                 for (int d = 0; d < head_dim; ++d) K_f32[(size_t)d * tile_kv + tk] = kr[d];
@@ -80,6 +112,15 @@ static void flash_attn_prefill_head(
             forge::cpu::simd_gemm(KQ.data(), Q_q.data(), K_f32.data(), tile_q, head_dim, tile_kv);
 
             // scale + apply mask / causal
+#ifdef USE_ALTIVEC
+            if (ppc_pattn() && !mask_data) {
+                for (int tq = 0; tq < tile_q; ++tq) {
+                    const int q_abs = kv_len - q_len + (i + tq);
+                    forge::cpu::attn_scale_row_ppc(KQ.data() + (size_t)tq * tile_kv, tile_kv, scale,
+                                                   causal ? q_abs - ic : tile_kv);
+                }
+            } else
+#endif
             for (int tq = 0; tq < tile_q; ++tq) {
                 const int q_abs = kv_len - q_len + (i + tq);
                 float* row = KQ.data() + (size_t)tq * tile_kv;
@@ -101,6 +142,9 @@ static void flash_attn_prefill_head(
             for (int tq = 0; tq < tile_q; ++tq) {
                 float* row = KQ.data() + (size_t)tq * tile_kv;
                 float tile_max = -1e30f;
+#ifdef USE_ALTIVEC
+                if (ppc_pattn()) tile_max = forge::cpu::attn_tile_max_ppc(row, tile_kv); else
+#endif
                 for (int tk = 0; tk < tile_kv; ++tk) tile_max = std::max(tile_max, row[tk]);
                 if (tile_max == -1e30f) continue;  // fully masked row
                 any_valid = true;
@@ -115,6 +159,9 @@ static void flash_attn_prefill_head(
                 M[tq] = Mnew;
 
                 float row_sum = 0.0f;
+#ifdef USE_ALTIVEC
+                if (ppc_pattn()) row_sum = forge::cpu::attn_exp_row_ppc(row, tile_kv, Mnew); else
+#endif
                 for (int tk = 0; tk < tile_kv; ++tk) {
                     float e = std::exp(row[tk] - Mnew);
                     row[tk] = e;
@@ -194,7 +241,16 @@ static void flash_attn_prefill_head_partial(
 
         for (int ic = kv_lo; ic < kv_hi; ic += BLOCK_KV) {
             const int tile_kv = BLOCK_KV < (kv_hi - ic) ? BLOCK_KV : (kv_hi - ic);
+            if (ppc_pattn() &&
+                prefill_tile_dead(i, tile_q, ic, tile_kv, q_len, kv_len, mask_data, causal))
+                continue;
 
+#ifdef USE_ALTIVEC
+            if (ppc_pattn() && (tile_kv & 3) == 0 && (head_dim & 3) == 0)
+                forge::cpu::attn_pack_kT_ppc(K_f32.data(), k_head + (size_t)ic * kv_stride, tile_kv,
+                                             head_dim, kv_stride);
+            else
+#endif
             for (int tk = 0; tk < tile_kv; ++tk) {
                 const float* kr = k_head + (size_t)(ic + tk) * kv_stride;
                 for (int d = 0; d < head_dim; ++d) K_f32[(size_t)d * tile_kv + tk] = kr[d];
@@ -202,6 +258,15 @@ static void flash_attn_prefill_head_partial(
             std::memset(KQ.data(), 0, (size_t)BLOCK_Q * BLOCK_KV * sizeof(float));
             forge::cpu::simd_gemm(KQ.data(), Q_q.data(), K_f32.data(), tile_q, head_dim, tile_kv);
 
+#ifdef USE_ALTIVEC
+            if (ppc_pattn() && !mask_data) {
+                for (int tq = 0; tq < tile_q; ++tq) {
+                    const int q_abs = kv_len - q_len + (i + tq);
+                    forge::cpu::attn_scale_row_ppc(KQ.data() + (size_t)tq * tile_kv, tile_kv, scale,
+                                                   causal ? q_abs - ic : tile_kv);
+                }
+            } else
+#endif
             for (int tq = 0; tq < tile_q; ++tq) {
                 const int q_abs = kv_len - q_len + (i + tq);
                 float* row = KQ.data() + (size_t)tq * tile_kv;
@@ -222,6 +287,9 @@ static void flash_attn_prefill_head_partial(
             for (int tq = 0; tq < tile_q; ++tq) {
                 float* row = KQ.data() + (size_t)tq * tile_kv;
                 float tile_max = -1e30f;
+#ifdef USE_ALTIVEC
+                if (ppc_pattn()) tile_max = forge::cpu::attn_tile_max_ppc(row, tile_kv); else
+#endif
                 for (int tk = 0; tk < tile_kv; ++tk) tile_max = std::max(tile_max, row[tk]);
                 if (tile_max == -1e30f) continue;
                 any_valid = true;
@@ -234,6 +302,9 @@ static void flash_attn_prefill_head_partial(
                 }
                 M[tq] = Mnew;
                 float row_sum = 0.0f;
+#ifdef USE_ALTIVEC
+                if (ppc_pattn()) row_sum = forge::cpu::attn_exp_row_ppc(row, tile_kv, Mnew); else
+#endif
                 for (int tk = 0; tk < tile_kv; ++tk) {
                     float e = std::exp(row[tk] - Mnew);
                     row[tk] = e;
@@ -510,6 +581,9 @@ TensorPtr scaled_dot_product_attention_2d(const TensorPtr& q, const TensorPtr& k
         PERF_SCOPE("attention/qk_dot");
 
         constexpr int KV_CHUNK = 256;
+#ifdef USE_ALTIVEC
+        static_assert(KV_CHUNK <= forge::cpu::ATTN_DECODE_MAX_KEYS, "attn_decode_chunk_ppc s_buf");
+#endif
         const int num_kv_chunks = (kv_len + KV_CHUNK - 1) / KV_CHUNK;
 
         if (num_kv_chunks <= 1) {
@@ -518,6 +592,17 @@ TensorPtr scaled_dot_product_attention_2d(const TensorPtr& q, const TensorPtr& k
                 for (int h = h0; h < h1; ++h) {
                 const float* q_row = q_data + h * head_dim;
                 float* out_row = host_out.data() + h * head_dim;
+#ifdef USE_ALTIVEC
+                if (forge::cpu::g_ppc_attn && (head_dim & 3) == 0) {
+                    float m_v, l_v;
+                    forge::cpu::attn_decode_chunk_ppc(
+                        q_row, k_data + h * head_dim, v_data + h * head_dim,
+                        (int64_t)num_heads * head_dim, (int64_t)num_heads * head_dim, 0, kv_len,
+                        head_dim, scale, mask_data, &m_v, &l_v, out_row);
+                    forge::cpu::scale_f32(out_row, head_dim, 1.0f / (l_v + 1e-30f));
+                    continue;
+                }
+#endif
                 float max_val = -1e30f, sum_exp = 0.0f;
                 std::memset(out_row, 0, head_dim * sizeof(float));
                 for (int j = 0; j < kv_len; ++j) {
@@ -556,6 +641,16 @@ TensorPtr scaled_dot_product_attention_2d(const TensorPtr& q, const TensorPtr& k
                 const int j1 = std::min(j0 + KV_CHUNK, kv_len);
                 const int64_t base = (int64_t)hc * pstride;
 
+#ifdef USE_ALTIVEC
+                if (forge::cpu::g_ppc_attn && (head_dim & 3) == 0) {
+                    forge::cpu::attn_decode_chunk_ppc(
+                        q_row, k_data + h * head_dim, v_data + h * head_dim,
+                        (int64_t)num_heads * head_dim, (int64_t)num_heads * head_dim, j0, j1,
+                        head_dim, scale, mask_data, &partials[base], &partials[base + 1],
+                        partials.data() + base + 2);
+                    continue;
+                }
+#endif
                 float m_c = -1e30f;
                 float l_c = 0.0f;
                 float* acc = partials.data() + base + 2;
@@ -790,6 +885,9 @@ TensorPtr scaled_dot_product_attention_2d_gqa(const TensorPtr& q, const TensorPt
         PERF_SCOPE("attention/qk_dot");
 
         constexpr int KV_CHUNK = 256;
+#ifdef USE_ALTIVEC
+        static_assert(KV_CHUNK <= forge::cpu::ATTN_DECODE_MAX_KEYS, "attn_decode_chunk_ppc s_buf");
+#endif
         const int num_kv_chunks = (kv_len + KV_CHUNK - 1) / KV_CHUNK;
 
         if (num_kv_chunks <= 1) {
@@ -799,6 +897,17 @@ TensorPtr scaled_dot_product_attention_2d_gqa(const TensorPtr& q, const TensorPt
                 const int kv_h = h / kv_group_size;
                 const float* q_row = q_data + h * head_dim;
                 float* out_row = host_out.data() + h * head_dim;
+#ifdef USE_ALTIVEC
+                if (forge::cpu::g_ppc_attn && (head_dim & 3) == 0) {
+                    float m_v, l_v;
+                    forge::cpu::attn_decode_chunk_ppc(
+                        q_row, k_data + kv_h * head_dim, v_data + kv_h * head_dim,
+                        (int64_t)num_kv_heads * head_dim, (int64_t)num_kv_heads * head_dim, 0,
+                        kv_len, head_dim, scale, mask_data, &m_v, &l_v, out_row);
+                    forge::cpu::scale_f32(out_row, head_dim, 1.0f / (l_v + 1e-30f));
+                    continue;
+                }
+#endif
                 float max_val = -1e30f, sum_exp = 0.0f;
                 std::memset(out_row, 0, head_dim * sizeof(float));
                 for (int j = 0; j < kv_len; ++j) {
@@ -840,6 +949,17 @@ TensorPtr scaled_dot_product_attention_2d_gqa(const TensorPtr& q, const TensorPt
                 const int j1 = std::min(j0 + KV_CHUNK, kv_len);
                 const int64_t base = (int64_t)hc * pstride;
 
+#ifdef USE_ALTIVEC
+                if (forge::cpu::g_ppc_attn && (head_dim & 3) == 0) {
+                    forge::cpu::attn_decode_chunk_ppc(
+                        q_row, k_data + kv_h * head_dim, v_data + kv_h * head_dim,
+                        (int64_t)num_kv_heads * head_dim, (int64_t)num_kv_heads * head_dim, j0,
+                        j1,
+                        head_dim, scale, mask_data, &partials[base], &partials[base + 1],
+                        partials.data() + base + 2);
+                    continue;
+                }
+#endif
                 float m_c = -1e30f;
                 float l_c = 0.0f;
                 float* acc = partials.data() + base + 2;
