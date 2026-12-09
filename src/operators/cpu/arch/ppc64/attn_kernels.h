@@ -150,6 +150,16 @@ static FORGE_PPC_INLINE __vector float sg_ld(const float* p) {
     else return ppc_load(p);
 }
 
+// vspltw from a register. GCC lowers vec_splat of a freshly loaded vector to
+// lwz/stw/lvewx + vspltw (a load-hit-store per splat on the 970; job 039
+// measured simd_gemm at 1.44 MAC/cycle), so force the register form.
+template <int L>
+static FORGE_PPC_INLINE __vector float sg_splat(__vector float v) {
+    __vector float r;
+    __asm__("vspltw %0,%1,%2" : "=v"(r) : "v"(v), "i"(L));
+    return r;
+}
+
 template <bool AL, int R, int NV>
 static FORGE_PPC_INLINE void sg_kernel(float* C, const float* A, const float* B, int K, int N,
                                        int lda) {
@@ -159,14 +169,16 @@ static FORGE_PPC_INLINE void sg_kernel(float* C, const float* A, const float* B,
     int k = 0;
     for (; k + 3 < K; k += 4) {
         __vector float av[R];
-        for (int r = 0; r < R; ++r) av[r] = sg_ld<AL>(A + (size_t)r * lda + k);
+        for (int r = 0; r < R; ++r) {
+            av[r] = sg_ld<AL>(A + (size_t)r * lda + k);
+        }
 #define FORGE_SG_STEP(L)                                                                 \
         {                                                                                \
             const float* br = B + (size_t)(k + L) * N;                                   \
             __vector float bv[NV];                                                       \
             for (int v = 0; v < NV; ++v) bv[v] = sg_ld<AL>(br + 4 * v);                 \
             for (int r = 0; r < R; ++r) {                                                \
-                const __vector float a = vec_splat(av[r], L);                            \
+                const __vector float a = sg_splat<L>(av[r]);                             \
                 for (int v = 0; v < NV; ++v) acc[r][v] = vec_madd(a, bv[v], acc[r][v]); \
             }                                                                            \
         }
@@ -437,10 +449,10 @@ static inline void attn_decode_chunk_impl(const float* q, const float* k, const 
         for (; t < nkf; t += 4) {
             const __vector float pv = vec_ld(0, s_buf + t);
             const float* vr = vb + (int64_t)(j0 + t) * vstride;
-            attn_pv_row<A>(a, vr, nv, vec_splat(pv, 0));
-            attn_pv_row<A>(a, vr + vstride, nv, vec_splat(pv, 1));
-            attn_pv_row<A>(a, vr + 2 * vstride, nv, vec_splat(pv, 2));
-            attn_pv_row<A>(a, vr + 3 * vstride, nv, vec_splat(pv, 3));
+            attn_pv_row<A>(a, vr, nv, sg_splat<0>(pv));
+            attn_pv_row<A>(a, vr + vstride, nv, sg_splat<1>(pv));
+            attn_pv_row<A>(a, vr + 2 * vstride, nv, sg_splat<2>(pv));
+            attn_pv_row<A>(a, vr + 3 * vstride, nv, sg_splat<3>(pv));
         }
         for (; t < nk; ++t)
             attn_pv_row<A>(a, vb + (int64_t)(j0 + t) * vstride, nv, vec_splats(s_buf[t]));

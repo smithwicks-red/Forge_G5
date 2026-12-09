@@ -20,8 +20,4 @@ namespace forge {
 // `nbytes` is not a whole number of elements/blocks.
 bool byteswap_tensor_data(DataType dtype, void* data, size_t nbytes);
 
-// The element/block size byteswap_tensor_data works in for `dtype` (a split of
-// a tensor at multiples of it converts identically), or 0 if unsupported.
-size_t byteswap_block_bytes(DataType dtype);
-
 }  // namespace forge
