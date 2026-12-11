@@ -207,10 +207,7 @@ static inline float vec_dot_q8_0_q8_0_avx2(const uint8_t* w_row,
                                              int nb) {
     constexpr int BLOCK_BYTES = 34;
     __m256 acc = _mm256_setzero_ps();
-    const __m256i ones_epi8 = _mm256_set1_epi8(1);
     const __m256i ones_epi16 = _mm256_set1_epi16(1);
-    const __m256i xor_128 = _mm256_set1_epi8(static_cast<char>(0x80));
-    const __m256i mul_128 = _mm256_set1_epi32(128);
 
     for (int i = 0; i < nb; ++i) {
         const uint8_t* blk = w_row + (size_t)i * BLOCK_BYTES;
@@ -220,16 +217,16 @@ static inline float vec_dot_q8_0_q8_0_avx2(const uint8_t* w_row,
         float combined_scale = vdot::fp16_to_fp32(scale_bits) * act[i].d;
 
         __m256i q8_w = _mm256_loadu_si256((const __m256i*)(blk + 2));
-        __m256i q8_w_unsigned = _mm256_xor_si256(q8_w, xor_128);
         __m256i q8_act = _mm256_loadu_si256((const __m256i*)act[i].qs);
 
-        __m256i p16 = _mm256_maddubs_epi16(q8_w_unsigned, q8_act);
-        __m256i p32 = _mm256_madd_epi16(p16, ones_epi16);
-
-        __m256i q8_sum16 = _mm256_maddubs_epi16(ones_epi8, q8_act);
-        __m256i q8_sum32 = _mm256_madd_epi16(q8_sum16, ones_epi16);
-        __m256i correction = _mm256_mullo_epi32(q8_sum32, mul_128);
-        __m256i corrected = _mm256_sub_epi32(p32, correction);
+        // |w| x sign(act, w): maddubs is unsigned x signed with a saturating
+        // 16-bit pair sum. The old (w ^ 0x80) offset fed it up to 255*127*2,
+        // which saturates and corrupted Q8_0 dot products (e.g. qwen35
+        // ssm_alpha/ssm_beta). |w| <= 127 keeps every pair sum in range.
+        __m256i ax = _mm256_sign_epi8(q8_w, q8_w);
+        __m256i sy = _mm256_sign_epi8(q8_act, q8_w);
+        __m256i p16 = _mm256_maddubs_epi16(ax, sy);
+        __m256i corrected = _mm256_madd_epi16(p16, ones_epi16);
 
         __m256 sc = _mm256_set1_ps(combined_scale);
         acc = _mm256_fmadd_ps(sc, _mm256_cvtepi32_ps(corrected), acc);
