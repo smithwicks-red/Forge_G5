@@ -20,6 +20,24 @@
 namespace forge {
 
 namespace {
+// Distinct token ids in the repeat-penalty window (last `last_n` tokens of the
+// history, or all of it when last_n <= 0). The penalty is applied ONCE per
+// distinct token, as in llama.cpp (llama_sampler_penalties) and the CTRL paper.
+// Applying it once per occurrence compounds it (x1.1^k): digits, which are
+// single tokens, appear many times in a short window, so their logits were
+// divided by 2x or more and greedy decoding garbled arithmetic (Qwen3.5,
+// "x + (x + 1) = 1.50"). The CUDA kernel also raced on duplicate ids.
+std::vector<int32_t> penalty_window_unique(const std::vector<int32_t>& hist, int last_n) {
+    const int n = static_cast<int>(hist.size());
+    const int start = (last_n > 0 && last_n < n) ? (n - last_n) : 0;
+    std::vector<int32_t> ids(hist.begin() + start, hist.end());
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    return ids;
+}
+}  // namespace
+
+namespace {
 
 // Parallel wrappers around the single-threaded SIMD sampling kernels.
 // Decode logits are vocab-sized (e.g. 248K floats); the reduce/sort passes
@@ -239,12 +257,10 @@ int Sampler::sample_greedy(const TensorPtr& logits) {
         SET_PERF_CONTEXT(-1, "sampler", -1, "cuda", 1);
         if (config_.repeat_penalty != 1.0f && !token_history_.empty()) {
             PERF_SCOPE("sampler/repeat_penalty_gpu");
-            int n = static_cast<int>(token_history_.size());
-            int last_n = config_.repeat_last_n;
-            int start = (last_n > 0 && last_n < n) ? (n - last_n) : 0;
-            int hist_count = n - start;
+            auto ids = penalty_window_unique(token_history_, config_.repeat_last_n);
+            int hist_count = static_cast<int>(ids.size());
             ensure_token_history_buffer(hist_count);
-            cudaMemcpy(d_token_history_, token_history_.data() + start,
+            cudaMemcpy(d_token_history_, ids.data(),
                        hist_count * sizeof(int32_t), cudaMemcpyHostToDevice);
             cuda::launch_repeat_penalty(static_cast<float*>(logits->data()),
                                          d_token_history_,
@@ -321,12 +337,10 @@ int Sampler::sample_temperature(const TensorPtr& logits, float temperature) {
         {
             PERF_SCOPE("sampler/gumbel_gpu");
             if (config_.repeat_penalty != 1.0f && !token_history_.empty()) {
-                int n = static_cast<int>(token_history_.size());
-                int last_n = config_.repeat_last_n;
-                int start = (last_n > 0 && last_n < n) ? (n - last_n) : 0;
-                int hist_count = n - start;
+                auto ids = penalty_window_unique(token_history_, config_.repeat_last_n);
+                int hist_count = static_cast<int>(ids.size());
                 ensure_token_history_buffer(hist_count);
-                cudaMemcpy(d_token_history_, token_history_.data() + start,
+                cudaMemcpy(d_token_history_, ids.data(),
                            hist_count * sizeof(int32_t), cudaMemcpyHostToDevice);
                 cuda::launch_repeat_penalty(static_cast<float*>(logits->data()),
                                             d_token_history_,
@@ -497,12 +511,9 @@ const SamplerConfig& Sampler::config() const {
 
 void Sampler::apply_repeat_penalty(float* logits, int size) const {
     float penalty = config_.repeat_penalty;
-    int n = static_cast<int>(token_history_.size());
-    int last_n = config_.repeat_last_n;
     // last_n <= 0: use full history (legacy behavior); otherwise only the last N tokens.
-    int start = (last_n > 0 && last_n < n) ? (n - last_n) : 0;
-    for (int i = start; i < n; ++i) {
-        int32_t tid = token_history_[i];
+    // Each distinct token is penalized once (see penalty_window_unique).
+    for (int32_t tid : penalty_window_unique(token_history_, config_.repeat_last_n)) {
         if (tid >= 0 && tid < size) {
             if (logits[tid] > 0.0f) {
                 logits[tid] /= penalty;
