@@ -369,13 +369,7 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     gl_open();
     info();
-    glDisable(GL_DEPTH_TEST); glDisable(GL_DITHER);
-#ifdef GL_CLAMP_FRAGMENT_COLOR_ARB
-    if (strstr((const char *)glGetString(GL_EXTENSIONS), "GL_ARB_color_buffer_float")) {
-        glClampColorARB(GL_CLAMP_FRAGMENT_COLOR_ARB, GL_FALSE);
-        glClampColorARB(GL_CLAMP_READ_COLOR_ARB, GL_FALSE);
-    }
-#endif
+    gl_setup();
     gl_check("setup");
     printf("\n== raw rates\n");
     bus_rate();

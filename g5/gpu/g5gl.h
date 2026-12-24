@@ -104,6 +104,18 @@ static void gl_open(void) {
 static int gl_on_gpu(void) { return 1; }
 #endif
 
+/* Shader outputs and readbacks must not be clamped to 0..1. */
+static void gl_setup(void) {
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_DITHER);
+#ifdef GL_ARB_color_buffer_float
+    if (strstr((const char *)glGetString(GL_EXTENSIONS), "GL_ARB_color_buffer_float")) {
+        glClampColorARB(GL_CLAMP_FRAGMENT_COLOR_ARB, GL_FALSE);
+        glClampColorARB(GL_CLAMP_READ_COLOR_ARB, GL_FALSE);
+    }
+#endif
+}
+
 typedef struct { GLuint id; int w, h; GLenum ifmt; } Tex;
 
 static Tex tex_new(int w, int h, GLenum ifmt, GLenum type, const void *data) {

@@ -31,5 +31,7 @@ int main(void) {
         sprintf(nm, "conv_G%d", g); one(nm, conv_src(g, 0, 1));
         sprintf(nm, "conv_up_G%d", g); one(nm, conv_src(g, 1, 1));
     }
+    one("conv_in", conv_src(1, 0, 0));
+    one("conv_raw_G4", conv_src(4, 0, 0));
     return 0;
 }
