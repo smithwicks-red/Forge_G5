@@ -12,6 +12,8 @@
 //   spin_limit     PAUSE iterations before a worker parks on the condition
 //                  variable — short for many cheap threads, long for few fast
 //                  ones
+//   join_spin      iterations the calling thread polls for the workers to
+//                  finish before it parks (0 = park at once)
 //   pin            hard CPU pinning (off by default: it hurts P/E hybrids and
 //                  VMs, see the rationale in thread_pool.h)
 //
@@ -35,6 +37,7 @@ enum class ThreadPinMode {
 
 struct ThreadPoolPolicy {
     int spin_limit = 4096;
+    int join_spin = 0;
     ThreadPinMode pin = ThreadPinMode::None;
 };
 
@@ -57,6 +60,13 @@ inline ThreadPoolPolicy arch_policy_defaults() {
 #elif defined(FORGE_ARCH_PPC)
     // SMT-heavy parts expose many cheap hardware threads; a shorter spin would
     // be friendlier once measured.
+#    if !defined(USE_VSX)
+    // Dual G4/G5: one worker per physical core and nothing to share a core
+    // with, so polling at the join saves a condition-variable sleep and wake
+    // per kernel. The
+    // pool skips it when it has more threads than CPUs.
+    p.join_spin = 40000;
+#    endif
 #else
     // generic / scalar fallback
 #endif
@@ -64,7 +74,7 @@ inline ThreadPoolPolicy arch_policy_defaults() {
 }
 
 // Resolve the effective policy: architecture defaults, then environment
-// overrides (FORGE_POOL_SPIN / FORGE_PIN_THREADS).
+// overrides (FORGE_POOL_SPIN / FORGE_POOL_JOIN_SPIN / FORGE_PIN_THREADS).
 inline ThreadPoolPolicy make_policy() {
     ThreadPoolPolicy p = arch_policy_defaults();
 
@@ -72,6 +82,12 @@ inline ThreadPoolPolicy make_policy() {
         const int n = std::atoi(v);
         if (n >= 0) {
             p.spin_limit = n;
+        }
+    }
+    if (const char* v = std::getenv("FORGE_POOL_JOIN_SPIN")) {
+        const int n = std::atoi(v);
+        if (n >= 0) {
+            p.join_spin = n;
         }
     }
     if (const char* v = std::getenv("FORGE_PIN_THREADS")) {

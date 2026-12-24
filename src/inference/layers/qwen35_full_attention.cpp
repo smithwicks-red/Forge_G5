@@ -13,6 +13,10 @@
 #include "forge/logger.h"
 #include "forge/operators.h"
 
+#if defined(USE_ALTIVEC)
+#    include "cpu/arch/ppc64/ssm_kernels.h"
+#endif
+
 #ifdef USE_CUDA
 #    include <cuda_runtime.h>
 #endif
@@ -145,6 +149,16 @@ TensorPtr Qwen35FullAttention::attend_cpu(const TensorPtr& normed,
     // Gated attention: output = sigmoid(gate) * attn_out
     float* attn_data = static_cast<float*>(attn_out->data());
     const float* gate_data = static_cast<const float*>(gate->data());
+#if defined(USE_ALTIVEC)
+    if (cpu::g_ppc_ssm) {
+        const int total = seq_len * q_dim, n4 = total & ~3;
+        cpu::parallel_for_chunks(n4 / 4, 1024, [&](int g0, int g1) {
+            cpu::sigmoid_gate_f32_vec(gate_data + 4 * (size_t)g0, attn_data + 4 * (size_t)g0,
+                                      4 * (g1 - g0));
+        });
+        cpu::sigmoid_gate_f32_vec(gate_data + n4, attn_data + n4, total - n4);
+    } else
+#endif
     for (int i = 0; i < seq_len * q_dim; ++i) {
         attn_data[i] *= 1.0f / (1.0f + std::exp(-gate_data[i]));
     }

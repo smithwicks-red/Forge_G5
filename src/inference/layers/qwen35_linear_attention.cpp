@@ -15,6 +15,10 @@
 #include "forge/operators.h"
 #include "forge/perf_profiler.h"
 
+#if defined(USE_ALTIVEC)
+#    include "cpu/arch/ppc64/ssm_kernels.h"
+#endif
+
 #ifdef USE_CUDA
 #    include <cuda_runtime.h>
 #endif
@@ -146,6 +150,23 @@ void Qwen35LinearAttention::conv1d_cpu(const float* x_data, const float* weight_
                                        int d_conv) {
     int state_len = d_conv - 1;
 
+#if defined(USE_ALTIVEC)
+    if (cpu::conv1d_vec_ok(conv_channels, d_conv)) {
+        const auto run = [&](int s, int c0, int c1) {
+            const float* rows[4];
+            cpu::conv1d_taps(x_data, conv_state, s, conv_channels, d_conv, rows);
+            cpu::conv1d_row_f32_vec<false>(rows, d_conv, weight_data, c0, c1,
+                                           y_data + (size_t)s * conv_channels);
+        };
+        // One row is a few microseconds of work: not worth waking the pool.
+        cpu::parallel_for_chunks(seq_len, 4, [&](int s0, int s1) {
+            for (int s = s0; s < s1; ++s) run(s, 0, conv_channels);
+        });
+        cpu::conv1d_advance_state(x_data, conv_state, seq_len, conv_channels, d_conv);
+        return;
+    }
+#endif
+
     for (int s = 0; s < seq_len; ++s) {
         const float* x_row = x_data + s * conv_channels;
         float* y_row = y_data + s * conv_channels;
@@ -271,6 +292,87 @@ TensorPtr Qwen35LinearAttention::apply_cpu(const TensorPtr& normed,
     for (int i = 0; i < seq_len * num_v_heads; ++i) {
         beta_data[i] = 1.0f / (1.0f + std::exp(-beta_data[i]));
     }
+
+#if defined(USE_ALTIVEC)
+    // Vector path: conv1d + SiLU + per-head L2 norm per row, then the GDN
+    // recurrence head by head over the whole prompt (each head's state stays
+    // in cache), with the gated norm applied as each output row appears.
+    if (cpu::conv1d_vec_ok(conv_channels, d_conv) &&
+        cpu::gdn_vec_ok(memory_.ssm_state_cpu(seq_id, layer_idx), head_k_dim, head_v_dim)) {
+        TensorPtr w_cpu = ensure_cpu(lw.ssm_conv1d());
+        std::vector<float> w_buf;
+        const float* w = static_cast<const float*>(w_cpu->data());
+        if (w_cpu->dtype() != DataType::FP32) {
+            w_buf = load_conv_weight(w_cpu, d_conv, conv_channels);
+            w = w_buf.data();
+        }
+        const float* x = static_cast<const float*>(qkv_mixed->data());
+        float* cstate = memory_.conv_state_cpu(seq_id, layer_idx);
+        auto conv_t = std::make_shared<Tensor>(
+            DataType::FP32, std::vector<int64_t>{seq_len, conv_channels}, DeviceType::CPU);
+        float* conv = static_cast<float*>(conv_t->data());
+        const float eps = cfg.rms_norm_eps;
+        const auto conv_part = [&](int s, int c0, int c1) {
+            const float* rows[4];
+            cpu::conv1d_taps(x, cstate, s, conv_channels, d_conv, rows);
+            cpu::conv1d_row_f32_vec<true>(rows, d_conv, w, c0, c1,
+                                          conv + (size_t)s * conv_channels);
+        };
+        // Q and K heads are the first 2 * num_k_heads groups of the row.
+        const auto l2_part = [&](int s) {
+            for (int h = 0; h < 2 * num_k_heads; ++h) {
+                float* p = conv + (size_t)s * conv_channels + (size_t)h * head_k_dim;
+                float norm = 0.0f;
+                for (int d = 0; d < head_k_dim; ++d)
+                    norm += p[d] * p[d];
+                const float inv_norm = 1.0f / std::sqrt(norm + eps);
+                for (int d = 0; d < head_k_dim; ++d)
+                    p[d] *= inv_norm;
+            }
+        };
+        if (seq_len == 1) {
+            cpu::parallel_for_chunks(conv_channels / 4, 1024,
+                                     [&](int g0, int g1) { conv_part(0, 4 * g0, 4 * g1); });
+            l2_part(0);
+        } else {
+            cpu::parallel_for_chunks(seq_len, 1, [&](int s0, int s1) {
+                for (int s = s0; s < s1; ++s) {
+                    conv_part(s, 0, conv_channels);
+                    l2_part(s);
+                }
+            });
+        }
+        cpu::conv1d_advance_state(x, cstate, seq_len, conv_channels, d_conv);
+
+        std::vector<float> norm_w(head_v_dim, 1.0f);
+        auto norm_cpu = ensure_cpu(lw.ssm_norm());
+        if (norm_cpu->dtype() == DataType::FP32)
+            std::memcpy(norm_w.data(), norm_cpu->data(), head_v_dim * sizeof(float));
+
+        auto dn_out = std::make_shared<Tensor>(
+            DataType::FP32, std::vector<int64_t>{seq_len, value_dim}, DeviceType::CPU);
+        float* dn = static_cast<float*>(dn_out->data());
+        const float* zd = static_cast<const float*>(z->data());
+        float* state = memory_.ssm_state_cpu(seq_id, layer_idx);
+        const float scale = 1.0f / std::sqrt(static_cast<float>(head_k_dim));
+        cpu::parallel_for_chunks(num_v_heads, 1, [&](int h0, int h1) {
+            for (int hv = h0; hv < h1; ++hv) {
+                const int hk = hv % num_k_heads;
+                const size_t vo = (size_t)hv * head_v_dim;
+                cpu::gdn_head_run(state + vo * head_v_dim, head_v_dim, seq_len,
+                                  conv + (size_t)hk * head_k_dim,
+                                  conv + key_dim + (size_t)hk * head_k_dim, conv_channels,
+                                  conv + 2 * (size_t)key_dim + vo, conv_channels, alpha_data + hv,
+                                  beta_data + hv, num_v_heads, dn + vo, value_dim, scale,
+                                  [&](int s, float* o) {
+                                      cpu::gated_norm_f32_vec(o, zd + (size_t)s * value_dim + vo,
+                                                              norm_w.data(), head_v_dim, eps);
+                                  });
+            }
+        });
+        return ops::matmul_transB(restore_device(dn_out, lctx.device), lw.ssm_out());
+    }
+#endif
 
     // causal conv1d + SiLU
     auto conv_w = load_conv_weight(lw.ssm_conv1d(), d_conv, conv_channels);

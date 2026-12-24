@@ -118,6 +118,16 @@ static FORGE_PPC_INLINE typename ppc_detail::vec_of<T>::type ppc_load_aligned(co
 #    endif
 }
 
+// 16-byte store to a pointer known to be 16-byte aligned.
+template <typename V, typename T>
+static FORGE_PPC_INLINE void ppc_store_aligned(V v, T* p) {
+#    ifdef USE_VSX
+    vec_xst(v, 0, p);
+#    else
+    vec_st(v, 0, p);
+#    endif
+}
+
 // acc + 16 products u[i] * s[i] (unsigned x signed bytes), as 4 int32 partial
 // sums (vmsummbm: one instruction on every AltiVec/VSX CPU).
 static FORGE_PPC_INLINE __vector signed int ppc_msum_u8s8(__vector unsigned char u, __vector signed char s,
@@ -356,6 +366,9 @@ inline const int g_ppc_kqs = ppc_env_int("FORGE_PPC_KQS", 1, 0, 1);
 // from an interleaved activation panel, eight vmsummbm chains (bit-identical
 // to the W2 kernel). 0 = the per-row activation layout (A/B only).
 inline const int g_ppc_q32p = ppc_env_int("FORGE_PPC_Q32P", 1, 0, 1);
+// FORGE_PPC_SSM=1: vector kernels for the recurrent layers (conv1d, Gated Delta
+// Net, SiLU/sigmoid gates; ssm_kernels.h). 0 = the scalar loops.
+inline const int g_ppc_ssm = ppc_env_int("FORGE_PPC_SSM", 1, 0, 1);
 static inline int ppc_pf_bytes() { return g_ppc_pf_bytes; }
 static inline int ppc_gemv_rows() { return g_ppc_gemv_rows; }
 // Touch the cache lines that hold [p, p + SPAN) (128-byte lines on the 970).

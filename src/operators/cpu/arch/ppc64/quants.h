@@ -11,6 +11,7 @@
 // (unsigned x signed), like the unsigned x signed maddubs used on NEON.
 
 #include "ppc_simd.h"
+#include "elementwise_kernels.h"
 #include <cstring>
 #include <cmath>
 #include <vector>
@@ -466,6 +467,10 @@ static inline void fused_ffn_up_gemm_vsx(const float* a, const uint8_t* gate, co
     std::vector<float> g(N), u(N);
     gemm(a, gate, g.data(), 1, K, N);
     gemm(a, up, u.data(), 1, K, N);
+    if (g_ppc_ssm) {
+        silu_mul_f32_vec(g.data(), u.data(), out, N);
+        return;
+    }
     for (int n = 0; n < N; ++n) out[n] = (g[n] / (1.0f + std::exp(-g[n]))) * u[n];
 }
 template <typename GemmFn>

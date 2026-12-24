@@ -97,6 +97,10 @@ class ThreadPool {
 public:
     explicit ThreadPool(int nthreads)
         : nth_(nthreads < 1 ? 1 : nthreads) {
+        const unsigned hw = std::thread::hardware_concurrency();
+        if (hw == 0 || nth_ <= static_cast<int>(hw)) {
+            join_spin_ = thread_policy().join_spin;
+        }
         workers_.reserve(static_cast<size_t>(nth_ - 1));
         for (int i = 0; i < nth_ - 1; ++i) {
             workers_.emplace_back([this, i] { worker_loop(i); });
@@ -188,20 +192,24 @@ private:
             dr_ = 0;
         }
 
+        bool wake;
         {
             std::lock_guard<std::mutex> lk(mtx_);
             current_chunk_.store(nth_, std::memory_order_relaxed);
             done_.store(0, std::memory_order_relaxed);
             gen_.fetch_add(1, std::memory_order_release);  // wake workers
+            wake = sleepers_ > 0;
         }
-        cv_.notify_all();
+        if (wake) {
+            cv_.notify_all();
+        }
 
         // main thread participates as worker (nth_-1)
         run_chunks(nth_ - 1, /*count_as_done=*/false);
 
         // Wait until every worker finished its chunks.
         //
-        // NOTE: deliberately no spin here. dispatch() notifies the workers and
+        // NOTE: deliberately no spin here by default (join_spin == 0). dispatch() notifies the workers and
         // *then* runs the calling thread's own chunk, so the workers start
         // 10-50 us late (futex wake) and the calling thread almost always
         // finishes first. A join spin therefore never wins the race -- it burns
@@ -209,10 +217,20 @@ private:
         // a core (or the SMT sibling of a still-running worker). Measured on
         // Qwen2.5-7B decode: it made every GEMM ~68 us slower, costing ~1.9 s
         // over a 256-token run -- exactly cancelling the rms_norm savings.
+        // The exception is a policy with join_spin > 0: dual-CPU G4/G5 machines,
+        // where the worker is still spinning when the next kernel starts.
+        for (int spins = 0; spins < join_spin_; ++spins) {
+            // Relaxed while polling (acquire costs an isync per load on PowerPC);
+            // the second load is the one that synchronises with the workers.
+            if (done_.load(std::memory_order_relaxed) == nth_ - 1 &&
+                done_.load(std::memory_order_acquire) == nth_ - 1) {
+                return;
+            }
+        }
         std::unique_lock<std::mutex> lk(mtx_);
-        cv_done_.wait(lk, [&] {
-            return done_.load(std::memory_order_acquire) == nth_ - 1;
-        });
+        parked_.store(true);
+        cv_done_.wait(lk, [&] { return done_.load() == nth_ - 1; });
+        parked_.store(false);
     }
 
     void invoke(int ith, int i0, int i1) {
@@ -246,8 +264,10 @@ private:
         }
         // Report completion with a plain atomic so the fast path never takes the
         // mutex. Only the last worker touches it, and only to wake a main thread
-        // that already gave up spinning.
-        if (done_.fetch_add(1, std::memory_order_acq_rel) + 1 == nth_ - 1) {
+        // that already gave up spinning. Both sides use seq_cst (the main thread
+        // stores parked_ then reads done_; this side writes done_ then reads
+        // parked_), so at least one of them sees the other.
+        if (done_.fetch_add(1) + 1 == nth_ - 1 && parked_.load()) {
             std::lock_guard<std::mutex> lk(mtx_);
             cv_done_.notify_all();
         }
@@ -278,10 +298,12 @@ private:
             }
             // slow path: wait on the condition variable
             std::unique_lock<std::mutex> lk(mtx_);
+            ++sleepers_;
             cv_.wait(lk, [&] {
                 return stop_.load(std::memory_order_relaxed) ||
                        gen_.load(std::memory_order_relaxed) != mygen;
             });
+            --sleepers_;
             if (stop_.load(std::memory_order_relaxed)) {
                 return;
             }
@@ -357,6 +379,9 @@ private:
     std::atomic<int> gen_{0};
     std::atomic<int> done_{0};
     std::atomic<bool> stop_{false};
+    std::atomic<bool> parked_{false};  // calling thread waits on cv_done_
+    int sleepers_ = 0;                 // workers waiting on cv_ (guarded by mtx_)
+    int join_spin_ = 0;
     std::mutex mtx_;
     std::condition_variable cv_;
     std::condition_variable cv_done_;
