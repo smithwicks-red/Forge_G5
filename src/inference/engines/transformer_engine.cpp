@@ -1,5 +1,8 @@
 #include "forge/engines/transformer_engine.h"
 
+#ifdef FORGE_G5_GPU
+#    include "forge/g5_gpu.h"
+#endif
 #include <chrono>
 #include <algorithm>
 #include <cmath>
@@ -39,6 +42,16 @@ using forge::SyncScopeTimer;
 #include "cpu/common/thread_pool.h"
 
 namespace forge {
+
+// Logits for one position; an OpenGL card may share the work.
+static TensorPtr project_one(const TensorPtr& hidden, const TensorPtr& w) {
+#ifdef FORGE_G5_GPU
+    g5gpu::offer_head(w);
+    if (g5gpu::has_head(w)) return g5gpu::head(hidden, w);
+#endif
+    return ops::matmul_transB(hidden, w);
+}
+
 
 namespace {
 
@@ -1567,9 +1580,10 @@ TensorPtr TransformerEngine::forward_layers(const TensorPtr& hidden, const Forwa
             // every row (spec-decode verify, Python surface) set
             // return_all_logits explicitly.
             auto last_row = gather_rows(cur_hidden, {static_cast<int64_t>(seq_len) - 1});
-            logits = ops::matmul_transB(last_row, output_weight);
+            logits = project_one(last_row, output_weight);
         } else {
-            logits = ops::matmul_transB(cur_hidden, output_weight);
+            logits = seq_len == 1 ? project_one(cur_hidden, output_weight)
+                                  : ops::matmul_transB(cur_hidden, output_weight);
         }
     }
 

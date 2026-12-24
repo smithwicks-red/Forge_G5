@@ -23,10 +23,10 @@ int main(void) {
     char nm[32];
     gl_open();
     printf("%s\n", glGetString(GL_RENDERER));
-    one("q8_matvec", mv_src());
-    one("swiglu", swiglu_fs);
-    one("reduce14", reduce_src(14));
-    one("reduce76", reduce_src(76));
+    one("q8_matvec", q8_src());
+    one("swiglu", q8_swiglu_fs);
+    one("reduce14", q8_reduce_src(14));
+    one("reduce76", q8_reduce_src(76));
     for (g = 1; g <= 16; g *= 2) {
         sprintf(nm, "conv_G%d", g); one(nm, conv_src(g, 0, 1));
         sprintf(nm, "conv_up_G%d", g); one(nm, conv_src(g, 1, 1));

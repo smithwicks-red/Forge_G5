@@ -15,116 +15,34 @@
 
 static int quick, fails;
 
-/* ---------- Q8 matvec ----------
- * W texel (c, j) = weights of rows 4j..4j+3 at column c, stored as q+128.
- * One fragment = 4 rows x 32*NB columns; a second pass sums the pieces. */
-#define NB 2
-static char *mv_src(void) {
-    Str b = { 0 };
-    int k, t;
-    sp(&b, "#extension GL_ARB_texture_rectangle : enable\n"
-           "uniform sampler2DRect W,S,X;uniform vec2 band;\n"
-           "void main(){vec2 p=floor(gl_TexCoord[0].xy);float c=p.x*%d.0;float r=p.y+0.5;\n"
-           "vec4 o=vec4(0.0);vec4 a,x;float s;\n", 32 * NB);
-    /* band.x: first column of this W tile, so W column = c - band.x */
-    sp(&b, "float wc=c-band.x+0.5;float xc=c*0.25+0.5;float wr=r+band.y;\n");
-    for (k = 0; k < NB; k++) {
-        sp(&b, "a=vec4(0.0);s=0.0;\n");
-        for (t = 0; t < 8; t++) {
-            int c = k * 32 + t * 4;
-            sp(&b, "x=texture2DRect(X,vec2(0.5,xc+%d.0));s+=dot(x,vec4(1.0));\n", k * 8 + t);
-            sp(&b, "a+=texture2DRect(W,vec2(wc+%d.0,wr))*x.x;a+=texture2DRect(W,vec2(wc+%d.0,wr))*x.y;\n", c, c + 1);
-            sp(&b, "a+=texture2DRect(W,vec2(wc+%d.0,wr))*x.z;a+=texture2DRect(W,vec2(wc+%d.0,wr))*x.w;\n", c + 2, c + 3);
-        }
-        sp(&b, "o+=(a*255.0-vec4(128.0*s))*texture2DRect(S,vec2(p.x*%d.0+%d.5,r));\n", NB, k);
-    }
-    sp(&b, "gl_FragColor=o;}\n");
-    return b.s;
-}
-static char *reduce_src(int n) {
-    Str b = { 0 };
-    int i;
-    sp(&b, "#extension GL_ARB_texture_rectangle : enable\n"
-           "uniform sampler2DRect P;void main(){float y=gl_TexCoord[0].y;vec4 o=vec4(0.0);\n");
-    for (i = 0; i < n; i++) sp(&b, "o+=texture2DRect(P,vec2(%d.5,y));\n", i);
-    sp(&b, "gl_FragColor=o;}\n");
-    return b.s;
-}
-
-typedef struct {
-    int R, K, tiles, tilew;
-    Tex W[4], S, part;
-    signed char *q;
-    unsigned short *s; /* fp16 scale per (row, block) */
-    GLuint red;
-} Mat;
-static GLuint p_mv;
-
+/* ---------- Q8 matvec: random Q8_0 blocks, GPU copy, CPU reference */
+#include "q8_glsl.h"
+typedef struct { Q8Mat g; unsigned char *b; } Mat;
 static Mat mat_new(int R, int K) {
     Mat m;
-    int r, c, i, nb = K / 32;
-    char nm[32];
-    memset(&m, 0, sizeof m);
-    m.R = R; m.K = K;
-    m.tilew = K <= 4096 ? K : 2432; /* 4096 = texture size limit on these cards */
-    m.tiles = (K + m.tilew - 1) / m.tilew;
-    m.q = (signed char *)malloc((size_t)R * K);
-    m.s = (unsigned short *)malloc((size_t)R * nb * 2);
-    for (i = 0; i < R * K; i++) m.q[i] = (signed char)((int)(rnd() >> 8) % 255 - 127);
-    for (i = 0; i < R * nb; i++) m.s[i] = f2h(0.0005f + 0.0004f * rndf());
-    for (i = 0; i < m.tiles; i++) {
-        unsigned char *t = (unsigned char *)malloc((size_t)m.tilew * R);
-        for (r = 0; r < R; r++)
-            for (c = 0; c < m.tilew; c++)
-                t[((size_t)(r / 4) * m.tilew + c) * 4 + (r & 3)] =
-                    (unsigned char)(m.q[(size_t)r * K + i * m.tilew + c] + 128);
-        m.W[i] = tex_new(m.tilew, R / 4, GL_RGBA8, GL_UNSIGNED_BYTE, t);
-        free(t);
+    int i, j, nb = K / 32;
+    m.b = (unsigned char *)malloc((size_t)R * nb * Q8_BLOCK);
+    for (i = 0; i < R * nb; i++) {
+        unsigned char *q = m.b + (size_t)i * Q8_BLOCK;
+        unsigned short s = f2h(0.0005f + 0.0004f * rndf());
+        memcpy(q, &s, 2);
+        for (j = 0; j < 32; j++) q[2 + j] = (unsigned char)((int)(rnd() >> 8) % 255 - 127);
     }
-    {
-        unsigned short *t = (unsigned short *)malloc((size_t)R * nb * 2);
-        for (r = 0; r < R; r++)
-            for (c = 0; c < nb; c++) t[((size_t)(r / 4) * nb + c) * 4 + (r & 3)] = m.s[r * nb + c];
-        m.S = tex_new(nb, R / 4, GL_RGBA16F_ARB, GL_HALF_FLOAT_ARB, t);
-        free(t);
-    }
-    m.part = tex_new(nb / NB, R / 4, GL_RGBA32F_ARB, GL_FLOAT, NULL);
-    sprintf(nm, "reduce%d", nb / NB);
-    m.red = program(nm, reduce_src(nb / NB));
+    if (!q8_new(&m.g, R, K, m.b, (size_t)nb * Q8_BLOCK)) { printf("Q8 kernels not available on this driver\n"); fails++; }
     return m;
 }
-static void mat_free(Mat *m) {
-    int i;
-    for (i = 0; i < m->tiles; i++) tex_free(&m->W[i]);
-    tex_free(&m->S); tex_free(&m->part); free(m->q); free(m->s);
-}
-/* y = M x, both 1-texel-wide RGBA32F columns */
-static void mat_mul(Mat *m, Tex *x, Tex *y) {
-    int i;
-    glUseProgram(p_mv);
-    target(&m->part);
-    bind(1, &m->S); bind(2, x);
-    glUniform1i(U(p_mv, "W"), 0); glUniform1i(U(p_mv, "S"), 1); glUniform1i(U(p_mv, "X"), 2);
-    for (i = 0; i < m->tiles; i++) {
-        int f = m->tilew / 32 / NB;
-        bind(0, &m->W[i]);
-        glUniform2f(U(p_mv, "band"), (float)(i * m->tilew), 0.0f);
-        quad(i * f, 0, f, m->R / 4, (float)(i * f), 0);
-    }
-    glUseProgram(m->red);
-    target(y);
-    bind(0, &m->part);
-    glUniform1i(U(m->red, "P"), 0);
-    quad(0, 0, 1, m->R / 4, 0, 0);
-}
+static void mat_free(Mat *m) { q8_free(&m->g); free(m->b); }
 static void mat_ref(const Mat *m, const float *x, double *y) {
-    int r, b, i, nb = m->K / 32;
-    for (r = 0; r < m->R; r++) {
+    int r, b, i, nb = m->g.K / 32;
+    for (r = 0; r < m->g.R; r++) {
         double o = 0;
         for (b = 0; b < nb; b++) {
+            const unsigned char *q = m->b + ((size_t)r * nb + b) * Q8_BLOCK;
+            unsigned short s;
             double a = 0;
-            for (i = 0; i < 32; i++) a += (double)m->q[(size_t)r * m->K + b * 32 + i] * x[b * 32 + i];
-            o += a * h2f(m->s[r * nb + b]);
+            memcpy(&s, q, 2);
+            for (i = 0; i < 32; i++) a += (double)(signed char)q[2 + i] * x[b * 32 + i];
+            o += a * h2f(s);
         }
         y[r] = o;
     }
@@ -140,11 +58,6 @@ static void verdict(const char *n, double e, double lim) {
     printf("CHECK %-12s rel err %.2e  %s\n", n, e, ok ? "ok" : "WRONG");
     if (!ok) fails++;
 }
-
-static const char *swiglu_fs =
-    "#extension GL_ARB_texture_rectangle : enable\n"
-    "uniform sampler2DRect G,V;void main(){vec2 p=gl_TexCoord[0].xy;vec4 g=texture2DRect(G,p);\n"
-    "gl_FragColor=g/(1.0+exp(-g))*texture2DRect(V,p);}\n";
 
 /* ---------- CPU load for the "team" test: stream memory like decode does */
 static volatile int stop_flag;
@@ -169,14 +82,14 @@ static double ffn_ms(Mat *g, Mat *u, Mat *d, Tex *x, Tex *tg, Tex *tu, Tex *h, T
     t0 = now_s();
     for (i = 0; i < it; i++) {
         tex_put(x, GL_FLOAT, xi);
-        mat_mul(g, x, tg);
-        mat_mul(u, x, tu);
+        q8_mul(&g->g, x, tg, 0);
+        q8_mul(&u->g, x, tu, 0);
         glUseProgram(psw);
         target(h); bind(0, tg); bind(1, tu);
         glUniform1i(U(psw, "G"), 0); glUniform1i(U(psw, "V"), 1);
-        quad(0, 0, 1, g->R / 4, 0, 0);
-        mat_mul(d, h, y);
-        readback(y, 0, 0, 1, d->R / 4, GL_FLOAT, yo);
+        quad(0, 0, 1, g->g.R / 4, 0, 0);
+        q8_mul(&d->g, h, y, 0);
+        readback(y, 0, 0, 1, d->g.R / 4, GL_FLOAT, yo);
     }
     return 1e3 * (now_s() - t0) / it;
 }
@@ -379,10 +292,10 @@ int main(int argc, char **argv) {
     alu_rate();
 
     printf("\n== Q8_0 matrix kernels (Qwen2.5-0.5B FFN, %dx%d)\n", D, F);
-    p_mv = program("q8_matvec", mv_src());
-    psw = program("swiglu", swiglu_fs);
-    if (!p_mv || !psw) { fails++; goto conv; }
+    psw = program("swiglu", q8_swiglu_fs);
+    if (!psw) { fails++; goto conv; }
     g = mat_new(F, D); u = mat_new(F, D); d = mat_new(D, F);
+    if (fails) goto conv;
     x = tex_new(1, D / 4, GL_RGBA32F_ARB, GL_FLOAT, NULL);
     tg = tex_new(1, F / 4, GL_RGBA32F_ARB, GL_FLOAT, NULL);
     tu = tex_new(1, F / 4, GL_RGBA32F_ARB, GL_FLOAT, NULL);
@@ -390,7 +303,7 @@ int main(int argc, char **argv) {
     y = tex_new(1, D / 4, GL_RGBA32F_ARB, GL_FLOAT, NULL);
     for (i = 0; i < D; i++) xi[i] = rndf();
     tex_put(&x, GL_FLOAT, xi);
-    mat_mul(&g, &x, &tg);
+    q8_mul(&g.g, &x, &tg, 0);
     readback(&tg, 0, 0, 1, F / 4, GL_FLOAT, yo);
     mat_ref(&g, xi, rg);
     verdict("q8 matvec", relerr(yo, rg, F), 1e-5);

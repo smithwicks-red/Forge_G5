@@ -116,3 +116,15 @@ target_link_libraries(
 if(CUDAToolkit_FOUND)
   target_link_libraries(forge_ops PUBLIC $<$<BOOL:${USE_CUBLAS}>:CUDA::cublas>)
 endif()
+
+# OpenGL helper for the PCIe Power Mac G5 (see forge/g5_gpu.h). Off by default.
+option(FORGE_G5_GPU "Let an OpenGL card share Q8_0 decode work" OFF)
+if(FORGE_G5_GPU)
+  target_sources(forge_ops PRIVATE cpu/g5_gpu.cpp)
+  target_compile_definitions(forge_ops PUBLIC FORGE_G5_GPU)
+  if(APPLE)
+    target_link_libraries(forge_ops PUBLIC "-framework OpenGL")
+  else()
+    target_link_libraries(forge_ops PUBLIC EGL GL)
+  endif()
+endif()

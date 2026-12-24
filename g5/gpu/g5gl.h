@@ -15,11 +15,21 @@
 #include <OpenGL/glext.h>
 #else
 #define GL_GLEXT_PROTOTYPES
+#ifdef G5GL_OSMESA /* software Mesa, for big-endian runs under QEMU */
+#include <GL/osmesa.h>
+#else
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
+#endif
 #include <GL/gl.h>
 #include <GL/glext.h>
 #endif
+
+/* Messages: stdout for the tools; Forge points this at stderr. */
+#ifndef G5GL_LOG
+#define G5GL_LOG stdout
+#endif
+#define glog(...) fprintf(G5GL_LOG, __VA_ARGS__)
 
 #define RECT GL_TEXTURE_RECTANGLE_ARB
 #ifndef GL_RGBA32F_ARB
@@ -32,6 +42,7 @@
 #define GL_HALF_FLOAT_ARB 0x140B
 #endif
 
+static int g_quiet;
 static double now_s(void) {
     struct timeval t;
     gettimeofday(&t, NULL);
@@ -50,24 +61,22 @@ static void die(const char *fmt, ...) {
 
 static int gl_check(const char *what) {
     GLenum e = glGetError();
-    if (e) printf("GL ERROR 0x%x at %s\n", (unsigned)e, what);
+    if (e) glog("GL ERROR 0x%x at %s\n", (unsigned)e, what);
     return e != 0;
 }
 
+/* gl_try_open: 0 on success, else a reason. Never falls back to software. */
 #ifdef __APPLE__
 static CGLContextObj g_cgl;
-static void gl_open(void) {
-    /* NoRecovery: never fall back silently to Apple's software renderer. */
+static const char *gl_try_open(void) {
     CGLPixelFormatAttribute at[] = { kCGLPFAAccelerated, kCGLPFANoRecovery, kCGLPFAColorSize,
                                      (CGLPixelFormatAttribute)32, (CGLPixelFormatAttribute)0 };
     CGLPixelFormatObj pf = NULL;
     GLint n = 0;
     CGLError e = CGLChoosePixelFormat(at, &pf, &n);
-    if (e || !pf)
-        die("CGLChoosePixelFormat: %s (log in at the G5's screen first; "
-            "a login window or ssh alone may not give GPU access)", CGLErrorString(e));
+    if (e || !pf) return "no accelerated renderer (log in at the G5's screen first; ssh alone may not reach the GPU)";
     e = CGLCreateContext(pf, NULL, &g_cgl);
-    if (e) die("CGLCreateContext: %s", CGLErrorString(e));
+    if (e) return CGLErrorString(e);
     CGLSetCurrentContext(g_cgl);
     /* A tiny pbuffer gives the context a drawable; the work goes to FBOs. */
     {
@@ -77,7 +86,10 @@ static void gl_open(void) {
         if (!CGLCreatePBuffer(16, 16, GL_TEXTURE_2D, GL_RGBA, 0, &pb))
             CGLSetPBuffer(g_cgl, pb, 0, 0, scr);
     }
+    return NULL;
 }
+/* Make the context current on the calling thread. */
+static void gl_here(void) { if (CGLGetCurrentContext() != g_cgl) CGLSetCurrentContext(g_cgl); }
 /* 1 = the current draw state runs its fragment shader on the GPU. */
 static int gl_on_gpu(void) {
     GLint f = -1, v = -1;
@@ -85,24 +97,48 @@ static int gl_on_gpu(void) {
     CGLGetParameter(g_cgl, kCGLCPGPUVertexProcessing, &v);
     return f == 1;
 }
+#elif defined(G5GL_OSMESA)
+static OSMesaContext g_os;
+static unsigned char g_osbuf[16 * 16 * 4];
+static void gl_here(void) {
+    if (OSMesaGetCurrentContext() != g_os) OSMesaMakeCurrent(g_os, g_osbuf, GL_UNSIGNED_BYTE, 16, 16);
+}
+static const char *gl_try_open(void) {
+    g_os = OSMesaCreateContextExt(OSMESA_RGBA, 0, 0, 0, NULL);
+    if (!g_os || !OSMesaMakeCurrent(g_os, g_osbuf, GL_UNSIGNED_BYTE, 16, 16)) return "OSMesa failed";
+    return NULL;
+}
+static int gl_on_gpu(void) { return 0; }
 #else
-static void gl_open(void) {
+static EGLDisplay g_egl;
+static EGLContext g_ctx;
+static const char *gl_try_open(void) {
     PFNEGLGETPLATFORMDISPLAYEXTPROC gpd =
         (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
-    EGLDisplay d = gpd(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
     EGLint a[] = { EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT, EGL_NONE };
     EGLConfig c;
     EGLint n;
-    EGLContext x;
-    if (!eglInitialize(d, NULL, NULL)) die("eglInitialize 0x%x", eglGetError());
+    if (!gpd) return "no eglGetPlatformDisplayEXT";
+    g_egl = gpd(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
+    if (!eglInitialize(g_egl, NULL, NULL)) return "eglInitialize failed";
     eglBindAPI(EGL_OPENGL_API);
-    if (!eglChooseConfig(d, a, &c, 1, &n) || n < 1) c = (EGLConfig)0;
-    x = eglCreateContext(d, c, EGL_NO_CONTEXT, NULL);
-    if (!x) die("eglCreateContext 0x%x", eglGetError());
-    if (!eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, x)) die("eglMakeCurrent 0x%x", eglGetError());
+    if (!eglChooseConfig(g_egl, a, &c, 1, &n) || n < 1) c = (EGLConfig)0;
+    g_ctx = eglCreateContext(g_egl, c, EGL_NO_CONTEXT, NULL);
+    if (!g_ctx) return "eglCreateContext failed";
+    if (!eglMakeCurrent(g_egl, EGL_NO_SURFACE, EGL_NO_SURFACE, g_ctx)) return "eglMakeCurrent failed";
+    return NULL;
+}
+static void gl_here(void) {
+    eglBindAPI(EGL_OPENGL_API);
+    if (eglGetCurrentContext() != g_ctx) eglMakeCurrent(g_egl, EGL_NO_SURFACE, EGL_NO_SURFACE, g_ctx);
 }
 static int gl_on_gpu(void) { return 1; }
 #endif
+
+static void gl_open(void) {
+    const char *e = gl_try_open();
+    if (e) die("%s", e);
+}
 
 /* Shader outputs and readbacks must not be clamped to 0..1. */
 static void gl_setup(void) {
@@ -147,7 +183,7 @@ static int target(Tex *t) {
     glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, g_fbo);
     glFramebufferTexture2DEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, RECT, t->id, 0);
     s = glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT);
-    if (s != GL_FRAMEBUFFER_COMPLETE_EXT) { printf("FBO incomplete 0x%x\n", (unsigned)s); return 0; }
+    if (s != GL_FRAMEBUFFER_COMPLETE_EXT) { glog("FBO incomplete 0x%x\n", (unsigned)s); return 0; }
     return 1;
 }
 static void readback(Tex *t, int x, int y, int w, int h, GLenum type, void *out) {
@@ -195,13 +231,13 @@ static GLuint program(const char *name, const char *fs) {
     glShaderSource(v, 1, &vs, NULL); glCompileShader(v);
     glShaderSource(f, 1, &fs, NULL); glCompileShader(f);
     glGetShaderiv(f, GL_COMPILE_STATUS, &ok);
-    if (!ok) { glGetShaderInfoLog(f, sizeof log, NULL, log); printf("COMPILE FAIL %s: %s\n", name, log); return 0; }
+    if (!ok) { glGetShaderInfoLog(f, sizeof log, NULL, log); glog("COMPILE FAIL %s: %s\n", name, log); return 0; }
     glAttachShader(p, v); glAttachShader(p, f);
     glLinkProgram(p);
     glGetProgramiv(p, GL_LINK_STATUS, &ok);
     glGetProgramInfoLog(p, sizeof log, NULL, log);
-    if (!ok) { printf("LINK FAIL %s: %s\n", name, log); return 0; }
-    printf("  shader %-22s compiled in %.0f ms\n", name, 1e3 * (now_s() - t0));
+    if (!ok) { glog("LINK FAIL %s: %s\n", name, log); return 0; }
+    if (!g_quiet) glog("  shader %-22s compiled in %.0f ms\n", name, 1e3 * (now_s() - t0));
     gl_check(name);
     return p;
 }
