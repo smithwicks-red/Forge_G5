@@ -473,7 +473,17 @@ static inline void fused_ffn_up_gemm_vsx(const float* a, const uint8_t* gate, co
     gemm(a, gate, g.data(), M, K, N);
     gemm(a, up, u.data(), M, K, N);
     if (g_ppc_ssm) {
-        silu_mul_f32_vec(g.data(), u.data(), out, (int)total);
+        // Prompts: split in multiples of 4, so every element takes the same
+        // vector (or tail) code as in one call. One row stays on this thread.
+        const int n4 = (int)(total / 4) * 4;
+        const auto part = [&](int b, int n) {
+            silu_mul_f32_vec(g.data() + b, u.data() + b, out + b, n);
+        };
+        if (total >= 16384)
+            parallel_for_chunks(n4 / 4, 1024, [&](int g0, int g1) { part(4 * g0, 4 * (g1 - g0)); });
+        else
+            part(0, n4);
+        if ((size_t)n4 < total) part(n4, (int)total - n4);
         return;
     }
     for (size_t n = 0; n < total; ++n) out[n] = (g[n] / (1.0f + std::exp(-g[n]))) * u[n];
