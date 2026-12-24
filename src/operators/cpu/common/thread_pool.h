@@ -87,6 +87,21 @@
 namespace forge {
 namespace cpu {
 
+// AltiVec non-Java mode for the current thread: denormal operands and results
+// are flushed to zero. In Java mode the 970 handles them with a slow assist, and
+// they do turn up (softmax tails, near-silent activations). Per-thread state.
+inline void enable_vector_flush_to_zero() {
+#if defined(__powerpc__) || defined(__ppc__) || defined(__ppc64__) || defined(__POWERPC__)
+#    if defined(__ALTIVEC__) && !defined(__VSX__)
+    __vector unsigned int v;
+    const __vector unsigned int nj = {0, 0, 0, 0x00010000u};
+    __asm__ volatile("mfvscr %0" : "=v"(v));
+    v = v | nj;
+    __asm__ volatile("mtvscr %0" : : "v"(v));
+#    endif
+#endif
+}
+
 // How [0, n) is divided between the workers.
 enum class Partition {
     Static,   // one contiguous range per thread, no synchronisation (default)
@@ -97,6 +112,7 @@ class ThreadPool {
 public:
     explicit ThreadPool(int nthreads)
         : nth_(nthreads < 1 ? 1 : nthreads) {
+        enable_vector_flush_to_zero();  // the caller works as thread nth-1
         const unsigned hw = std::thread::hardware_concurrency();
         if (hw == 0 || nth_ <= static_cast<int>(hw)) {
             join_spin_ = thread_policy().join_spin;
@@ -275,6 +291,7 @@ private:
 
     void worker_loop(int ith) {
         pin_to_core(ith);
+        enable_vector_flush_to_zero();
         const int spin_limit = thread_policy().spin_limit;
         int mygen = 0;
         for (;;) {

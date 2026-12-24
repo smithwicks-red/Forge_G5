@@ -21,25 +21,6 @@ namespace cpu {
 
 #ifdef USE_ALTIVEC
 
-// Four sign-extended binary16 values -> binary32, exact for every finite
-// input. AltiVec may flush denormal operands, so subnormal halves are not
-// scaled up from a denormal float: they are built as 2^-14 + m*2^-24 and
-// 2^-14 is subtracted. (Inf/NaN weights are not expected and not preserved.)
-static FORGE_PPC_INLINE __vector float ppc_f16_widen4(__vector signed int h) {
-    const __vector unsigned int s13 = vec_splats(13u);
-    const __vector unsigned int mag = vec_splats(0x0fffe000u);
-    const __vector unsigned int sgn = vec_splats(0x80000000u);
-    const __vector unsigned int t = vec_sl((__vector unsigned int)h, s13);
-    const __vector unsigned int a = vec_and(t, mag);
-    const __vector unsigned int norm = vec_add(a, vec_splats(0x38000000u));
-    const __vector unsigned int bias = vec_splats(0x38800000u);  // 2^-14
-    const __vector float sub = vec_sub((__vector float)vec_or(a, bias), (__vector float)bias);
-    const __vector unsigned int is_sub =
-        (__vector unsigned int)vec_cmpgt(vec_splats(0x00800000u), a);
-    return (__vector float)vec_or(vec_sel(norm, (__vector unsigned int)sub, is_sub),
-                                  vec_and(t, sgn));
-}
-
 struct PpcSrcF32 {
     using T = float;
     static FORGE_PPC_INLINE void load8(const T* p, __vector float& x, __vector float& y) {

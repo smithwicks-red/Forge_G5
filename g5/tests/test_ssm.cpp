@@ -80,7 +80,30 @@ static void gdn(int n, int T) {
     snprintf(nm, sizeof nm, "gdn n %d T %d", n, T);
     check(nm, o == ro && posts == T && !memcmp(R.data(), s0, R.size() * 4));
 }
+// Speculative rounds: run T tokens on a scratch copy while recording updates,
+// then replay the first `keep` onto the untouched state. Must equal running
+// `keep` tokens directly.
+static void journal(int n, int T, int keep) {
+    std::vector<float> A((size_t)n * n), q((size_t)T * n), k(q), v(q), a(T), b(T), o(q);
+    fill(A, .3f); fill(q, .1f); fill(k, .1f); fill(v, 1.f); fill(b, .5f);
+    fill(a, .01f);
+    std::vector<float> B = A, C = A, d(q), g(T);
+    const float scale = 1.f / std::sqrt((float)n);
+    gdn_head_run(B.data(), n, T, q.data(), k.data(), n, v.data(), n, a.data(), b.data(), 1, o.data(), n, scale,
+                 [&](int s, float*, const float*, const float* delta, float decay) {
+                     std::memcpy(&d[(size_t)s * n], delta, n * sizeof(float));
+                     g[s] = decay;
+                 });
+    for (int t = 0; t < keep; ++t) gdn_replay_vec(A.data(), n, g[t], &k[(size_t)t * n], &d[(size_t)t * n]);
+    gdn_head_run(C.data(), n, keep, q.data(), k.data(), n, v.data(), n, a.data(), b.data(), 1, o.data(), n, scale,
+                 [](int, float*, const float*, const float*, float) {});
+    char nm[80];
+    snprintf(nm, sizeof nm, "journal n %d T %d keep %d", n, T, keep);
+    check(nm, A == C && (keep != T || A == B));
+}
 int main() {
+    for (int n : {32, 128})
+        for (int keep : {0, 1, 3, 4}) journal(n, 4, keep);
     for (int taps : {3, 4})
         for (int T : {1, 2, 3, 9})
             for (int off : {0, 1}) conv(taps, T, 64, off);
