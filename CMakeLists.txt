@@ -344,6 +344,7 @@ add_library(
   src/inference/engines/spark25_engine.cpp
   src/inference/engines/phimoe_engine.cpp
   src/inference/engines/bailingmoe3_engine.cpp
+  src/inference/engines/deepseek2_engine.cpp
   src/inference/engines/xing4_engine.cpp
   src/inference/engines/generic_engine.cpp
   src/inference/layers/norm_executor.cpp

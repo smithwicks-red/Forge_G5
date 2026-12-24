@@ -457,20 +457,8 @@ ModelConfig parse_bailingmoe3_config(ModelLoader& loader, const std::string& arc
     return cfg;
 }
 
-// Xing4.0 (China Telecom): DeepSeek-V3 style absorbed MLA + sigmoid-routed MoE,
-// wrapped in Manifold-Constrained Hyper-Connections (mHC): a 4-way residual
-// stream mixed per layer by hc_{attn,ffn}_{fn,scale,base} tensors (Sinkhorn-
-// normalized 4x4 combiner). Mirrors llama.cpp PR #29012 xing4_0.cpp.
-ModelConfig parse_xing4_0_config(ModelLoader& loader, const std::string& arch) {
-    auto cfg = parse_common_gguf_config(loader, arch);
-    cfg.tie_embeddings = false;  // separate output.weight (Q5_K)
-    cfg.ffn_type = FFNType::MoE;
-    cfg.ffn_activation = ActivationType::SiLU_GELU;
-    cfg.use_neox_rope = false;
-    cfg.rope_type = RopeType::Standard;  // NORM interleaved rope on the MLA pe part
-    cfg.use_mla = true;
-    cfg.use_ssm = false;
-
+// MLA dims and MoE routing keys, deepseek2 conventions (deepseek2, xing4_0).
+static void parse_mla_moe_keys(ModelLoader& loader, const std::string& arch, ModelConfig& cfg) {
     // MLA low-rank dims (deepseek2 conventions)
     cfg.kv_lora_rank = static_cast<int>(loader.get_metadata_int(arch + ".attention.kv_lora_rank", 0));
     cfg.q_lora_rank = static_cast<int>(loader.get_metadata_int(arch + ".attention.q_lora_rank", 0));
@@ -499,21 +487,10 @@ ModelConfig parse_xing4_0_config(ModelLoader& loader, const std::string& arch) {
         cfg.expert_shared_feed_forward_length = cfg.expert_feed_forward_length;
     cfg.leading_dense_block_count =
         static_cast<int>(loader.get_metadata_int(arch + ".leading_dense_block_count", 0));
+}
 
-    // mHC hyper-connections
-    cfg.hc_count = static_cast<int>(loader.get_metadata_int(arch + ".hyper_connection.count", 0));
-    cfg.hc_sinkhorn_iters = static_cast<int>(
-        loader.get_metadata_int(arch + ".hyper_connection.sinkhorn_iterations", 20));
-    cfg.hc_epsilon = static_cast<float>(
-        loader.get_metadata_float(arch + ".hyper_connection.epsilon", 1e-6f));
-    if (cfg.hc_count != 0 && cfg.hc_count != 4)
-        throw std::runtime_error("xing4_0: only hyper_connection.count == 4 is supported");
-
-    // nextn_predict_layers = 1 in the metadata but this GGUF carries NO MTP
-    // tensors (no blk.40.* / nextn.* weights), so trunk = block_count. Force 0:
-    // subtracting would silently drop a real layer.
-    cfg.n_nextn_layers = 0;
-
+// YaRN parameters of the MLA models (deepseek2, xing4_0).
+static void parse_yarn_keys(ModelLoader& loader, const std::string& arch, ModelConfig& cfg) {
     // YaRN rope scaling. llama.cpp applies the interpolated frequencies at
     // EVERY position (rope_yarn(): theta = freq_scale*theta_extrap blended by
     // the ext_factor ramp) — it is NOT a no-op below the original context.
@@ -530,7 +507,7 @@ ModelConfig parse_xing4_0_config(ModelLoader& loader, const std::string& arch) {
         cfg.rope_yarn_beta_slow =
             static_cast<float>(loader.get_metadata_float(arch + ".rope.scaling.yarn_beta_slow", 1.0));
         // The converter writes mscale_all_dim pre-multiplied by 0.1; llama.cpp
-        // cancels that in the xing4_0 loader (rope_yarn_log_mul /= 0.1f).
+        // cancels that in the model loader (rope_yarn_log_mul /= 0.1f).
         cfg.rope_yarn_log_mul = static_cast<float>(
                                     loader.get_metadata_float(arch + ".rope.scaling.yarn_log_multiplier", 0.0)) /
                                 0.1f;
@@ -542,8 +519,10 @@ ModelConfig parse_xing4_0_config(ModelLoader& loader, const std::string& arch) {
         };
         float attn = 1.0f;
         if (cfg.rope_yarn_ext_factor != 0.0f) {
-            if (cfg.rope_yarn_log_mul != 0.0f) {
-                // note: llama.cpp assumes mscale == 1.0f unless arch == DEEPSEEK2
+            if (arch == "deepseek2" && cfg.rope_yarn_log_mul != 0.0f &&
+                cfg.rope_yarn_log_mul != 1.0f) {
+                attn = 1.0f;  // mscale == mscale_all_dim: the cos/sin magnitude cancels
+            } else if (cfg.rope_yarn_log_mul != 0.0f) {
                 attn = get_mscale(factor, 1.0f) / get_mscale(factor, cfg.rope_yarn_log_mul);
             } else {
                 attn = get_mscale(factor, 1.0f);
@@ -551,16 +530,98 @@ ModelConfig parse_xing4_0_config(ModelLoader& loader, const std::string& arch) {
             // cancel the factor ggml's rope_yarn() re-applies
             attn *= 1.0f / (1.0f + 0.1f * std::log(factor));
         }
-        // rope.scaling.attn_factor is absent in this GGUF -> hparams value 1.0
+        // rope.scaling.attn_factor is absent in these GGUFs -> hparams value 1.0
         cfg.rope_yarn_attn_factor = attn;
 
-        LOG_INFO("xing4_0: YaRN enabled (factor " + std::to_string(factor) +
+        LOG_INFO(arch + ": YaRN enabled (factor " + std::to_string(factor) +
                  ", freq_scale " + std::to_string(cfg.rope_yarn_freq_scale) +
                  ", orig_ctx " + std::to_string(cfg.rope_yarn_orig_ctx) +
                  ", ext_factor " + std::to_string(cfg.rope_yarn_ext_factor) +
                  ", attn_factor " + std::to_string(cfg.rope_yarn_attn_factor) +
                  ", log_mul " + std::to_string(cfg.rope_yarn_log_mul) + ")");
     }
+}
+
+// llama.cpp "deepseek2" GGUFs; run by Deepseek2Engine. The absorbed attention is
+// ordinary attention over one KV head of kv_lora + rope_dim values, so that is
+// what num_kv_heads / head_dim describe here (and what sizes the KV cache).
+ModelConfig parse_deepseek2_config(ModelLoader& loader, const std::string& arch) {
+    auto cfg = parse_common_gguf_config(loader, arch);
+    cfg.tie_embeddings = gguf_ties_embeddings(loader);
+    cfg.ffn_type = FFNType::MoE;
+    cfg.rope_type = RopeType::Standard;
+    cfg.use_mla = true;
+    parse_mla_moe_keys(loader, arch, cfg);
+    // Files older than the split attn_k_b/attn_v_b give the head sizes as the
+    // plain key/value length.
+    if (cfg.mla_key_dim == 0) cfg.mla_key_dim = cfg.head_dim;
+    if (cfg.mla_value_dim == 0)
+        cfg.mla_value_dim = static_cast<int>(
+            loader.get_metadata_int(arch + ".attention.value_length", cfg.mla_key_dim));
+    if (cfg.kv_lora_rank <= 0 || cfg.rope_dimension_count <= 0 ||
+        cfg.rope_dimension_count % 2 != 0 || cfg.mla_key_dim <= cfg.rope_dimension_count)
+        throw std::runtime_error("deepseek2: missing or invalid MLA metadata");
+    if (cfg.n_expert <= 0 || cfg.n_expert_used <= 0 || cfg.n_expert_used > cfg.n_expert)
+        throw std::runtime_error("deepseek2: invalid expert_count / expert_used_count");
+
+    // MTP blocks (GLM-4.7-Flash) are counted in block_count but not run.
+    cfg.n_nextn_layers = 0;
+    cfg.num_layers -= static_cast<int>(loader.get_metadata_int(arch + ".nextn_predict_layers", 0));
+
+    // Files without the key predate it and are softmax, except early GLM-4.7-Flash.
+    cfg.moe_gating_func =
+        static_cast<int>(loader.get_metadata_int(arch + ".expert_gating_func", 0));
+    if (cfg.moe_gating_func == 0)
+        cfg.moe_gating_func =
+            (cfg.num_layers == 47 || cfg.num_layers == 48) && cfg.vocab_size == 154880 ? 2 : 1;
+    if (cfg.moe_gating_func != 1 && cfg.moe_gating_func != 2)
+        throw std::runtime_error("deepseek2: unsupported expert_gating_func");
+
+    if (loader.get_metadata_float(arch + ".attention.temperature_scale", 0.0) != 0.0)
+        throw std::runtime_error("deepseek2: attention temperature scaling is not supported");
+    const std::string scaling = loader.get_metadata_str(arch + ".rope.scaling.type", "none");
+    if (scaling == "yarn")
+        parse_yarn_keys(loader, arch, cfg);
+    else if (scaling != "none")
+        throw std::runtime_error("deepseek2: unsupported rope scaling type '" + scaling + "'");
+
+    cfg.num_kv_heads = 1;
+    cfg.head_dim = cfg.kv_lora_rank + cfg.rope_dimension_count;
+    cfg.use_gqa = true;
+    return cfg;
+}
+
+// Xing4.0 (China Telecom): DeepSeek-V3 style absorbed MLA + sigmoid-routed MoE,
+// wrapped in Manifold-Constrained Hyper-Connections (mHC): a 4-way residual
+// stream mixed per layer by hc_{attn,ffn}_{fn,scale,base} tensors (Sinkhorn-
+// normalized 4x4 combiner). Mirrors llama.cpp PR #29012 xing4_0.cpp.
+ModelConfig parse_xing4_0_config(ModelLoader& loader, const std::string& arch) {
+    auto cfg = parse_common_gguf_config(loader, arch);
+    cfg.tie_embeddings = false;  // separate output.weight (Q5_K)
+    cfg.ffn_type = FFNType::MoE;
+    cfg.ffn_activation = ActivationType::SiLU_GELU;
+    cfg.use_neox_rope = false;
+    cfg.rope_type = RopeType::Standard;  // NORM interleaved rope on the MLA pe part
+    cfg.use_mla = true;
+    cfg.use_ssm = false;
+
+    parse_mla_moe_keys(loader, arch, cfg);
+
+    // mHC hyper-connections
+    cfg.hc_count = static_cast<int>(loader.get_metadata_int(arch + ".hyper_connection.count", 0));
+    cfg.hc_sinkhorn_iters = static_cast<int>(
+        loader.get_metadata_int(arch + ".hyper_connection.sinkhorn_iterations", 20));
+    cfg.hc_epsilon = static_cast<float>(
+        loader.get_metadata_float(arch + ".hyper_connection.epsilon", 1e-6f));
+    if (cfg.hc_count != 0 && cfg.hc_count != 4)
+        throw std::runtime_error("xing4_0: only hyper_connection.count == 4 is supported");
+
+    // nextn_predict_layers = 1 in the metadata but this GGUF carries NO MTP
+    // tensors (no blk.40.* / nextn.* weights), so trunk = block_count. Force 0:
+    // subtracting would silently drop a real layer.
+    cfg.n_nextn_layers = 0;
+
+    parse_yarn_keys(loader, arch, cfg);
     return cfg;
 }
 

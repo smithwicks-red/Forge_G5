@@ -18,6 +18,7 @@
 #include "forge/arch_weight_inits.h"
 #include "forge/engine.h"
 #include "forge/engines/bailingmoe3_engine.h"
+#include "forge/engines/deepseek2_engine.h"
 #include "forge/engines/deepseek_engine.h"
 #include "forge/engines/dflash_engine.h"
 #include "forge/engines/gemma4_engine.h"
@@ -209,6 +210,15 @@ static EngineAutoRegister _eng_deepseek_v2(
 static ConfigParserAutoRegister _cfg_deepseek_v2("deepseek_v2", parse_deepseek_v2_config);
 static WeightInitAutoRegister _winit_deepseek_v2("deepseek_v2", init_mla_layer_weights);
 static ArchCapabilityAutoRegister _cap_deepseek_v2("deepseek_v2", ArchCapability{.use_mla = true});
+
+// llama.cpp's architecture name for DeepSeek V2/V3/R1 and relatives.
+static EngineAutoRegister _eng_deepseek2(
+    "deepseek2", [](Model& m, InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
+        return std::make_unique<Deepseek2Engine>(m, c);
+    });
+static ConfigParserAutoRegister _cfg_deepseek2("deepseek2", parse_deepseek2_config);
+static WeightInitAutoRegister _winit_deepseek2("deepseek2", init_deepseek2_layer_weights);
+static ArchCapabilityAutoRegister _cap_deepseek2("deepseek2", ArchCapability{.use_mla = true});
 
 static EngineAutoRegister _eng_deepseek_v3(
     "deepseek_v3", [](Model& m, InferenceContext& c) -> std::unique_ptr<InferenceEngine> {

@@ -304,6 +304,21 @@ void init_bailingmoe3_layer_weights(LayerWeightInitContext& ctx) {
     }
 }
 
+// llama.cpp deepseek2: MLA with a low-rank or (Lite) direct query projection,
+// split or combined KV up-projection, leading dense FFN then MoE.
+void init_deepseek2_layer_weights(LayerWeightInitContext& ctx) {
+    const std::string base = "layers." + std::to_string(ctx.layer_idx) + ".";
+    for (const char* key :
+         {"attn_norm", "ffn_norm", "wq", "wq_a", "attn_q_a_norm", "wq_b", "kv_a_proj", "kv_a_norm",
+          "kv_b_proj", "attn_k_b", "attn_v_b", "wo", "ffn_gate_inp", "ffn_exp_probs_b",
+          "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "ffn_gate_shexp", "ffn_up_shexp",
+          "ffn_down_shexp"})
+        load_if_present(ctx.store, ctx.lw, key, base + key);
+    load_if_present(ctx.store, ctx.lw, "w1", base + "gate_proj");
+    load_if_present(ctx.store, ctx.lw, "w2", base + "down_proj");
+    load_if_present(ctx.store, ctx.lw, "w3", base + "up_proj");
+}
+
 // Xing4.0: absorbed MLA (no attn_gate) + mHC hyper-connection tensors +
 // leading dense FFN / sigmoid-routed MoE with shared expert.
 void init_xing4_0_layer_weights(LayerWeightInitContext& ctx) {
