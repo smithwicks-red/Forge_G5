@@ -401,6 +401,11 @@ bool Tokenizer::load_from_gguf(const std::string& path) {
             unk_id_ = it->second;
     }
 
+    if (model_type_ == TokenizerModelType::BPE && pre_type_ != "gemma4" &&
+        !bpe_pretokenizer_known(pre_type_)) {
+        LOG_WARN("Tokenizer: unknown pre-tokenizer '" + pre_type_ +
+                 "', using the default word split; output may be degraded");
+    }
     LOG_INFO("Tokenizer loaded: model=" + tok_model + " pre=" + (pre_type_.empty() ? "<unspecified>" : pre_type_) +
              " vocab_size=" + std::to_string(vocab_.tokens.size()) + " bos=" + std::to_string(bos_id_) +
              " eos=" + std::to_string(eos_id_) + " merges=" + std::to_string(tok_merges.size()));
