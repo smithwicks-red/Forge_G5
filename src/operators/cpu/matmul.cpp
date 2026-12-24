@@ -1087,6 +1087,18 @@ TensorPtr matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr&
                 cpu::gemv_bf16_transB_avx2(a_data, static_cast<const uint16_t*>(b->data()), o_data,
                                             M, K, N);
 #else
+#if defined(USE_ALTIVEC)
+            if (cpu::g_ppc_dense) {
+                PERF_SCOPE("matmul_transB/f16_gemm_altivec");
+                const uint16_t* w = static_cast<const uint16_t*>(b->data());
+                if (b->dtype() == DataType::FP16)
+                    cpu::gemm_dense_transB_ppc<cpu::PpcSrcF16>(a_data, w, o_data, M, K, N);
+                else
+                    cpu::gemm_dense_transB_ppc<cpu::PpcSrcBF16>(a_data, w, o_data, M, K, N);
+                apply_bias(out, bias, M, N);
+                return out;
+            }
+#endif
             // Scalar reference, same widening, so the path still works without AVX2.
             PERF_SCOPE("matmul_transB/f16_gemv_scalar");
             cpu::parallel_for(M, [&](int m) {
@@ -1121,7 +1133,11 @@ TensorPtr matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr&
             forge::cpu::gemv_fp32_transB_neon(a_data, static_cast<const float*>(b->data()), o_data, M, K, N);
 #elif defined(USE_ALTIVEC)
             PERF_SCOPE("matmul_transB/fp32_gemv_vsx");
-            cpu::gemv_fp32_transB_vsx(a_data, static_cast<const float*>(b->data()), o_data, M, K, N);
+            if (cpu::g_ppc_dense)
+                cpu::gemm_dense_transB_ppc<cpu::PpcSrcF32>(
+                    a_data, static_cast<const float*>(b->data()), o_data, M, K, N);
+            else
+                cpu::gemv_fp32_transB_vsx(a_data, static_cast<const float*>(b->data()), o_data, M, K, N);
 #else
             PERF_SCOPE("matmul_transB/fp32_gemv_scalar");
             const float* b_data = static_cast<const float*>(b->data());

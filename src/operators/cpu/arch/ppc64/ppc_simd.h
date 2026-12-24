@@ -369,6 +369,9 @@ inline const int g_ppc_q32p = ppc_env_int("FORGE_PPC_Q32P", 1, 0, 1);
 // FORGE_PPC_SSM=1: vector kernels for the recurrent layers (conv1d, Gated Delta
 // Net, SiLU/sigmoid gates; ssm_kernels.h). 0 = the scalar loops.
 inline const int g_ppc_ssm = ppc_env_int("FORGE_PPC_SSM", 1, 0, 1);
+// FORGE_PPC_DENSE=1: threaded AltiVec kernels for FP32/FP16/BF16 weights
+// (dense_kernels.h). 0 = the previous loops (FP16/BF16 scalar).
+inline const int g_ppc_dense = ppc_env_int("FORGE_PPC_DENSE", 1, 0, 1);
 static inline int ppc_pf_bytes() { return g_ppc_pf_bytes; }
 static inline int ppc_gemv_rows() { return g_ppc_gemv_rows; }
 // Touch the cache lines that hold [p, p + SPAN) (128-byte lines on the 970).

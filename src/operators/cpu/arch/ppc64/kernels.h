@@ -16,6 +16,8 @@
 #include "vec_dot.h"
 #include "gemv.h"
 #include "gemm.h"
+#include "dense_kernels.h"
+#include "ssm_kernels.h"
 #include "quants.h"
 
 namespace forge {
