@@ -64,6 +64,37 @@ static TensorPtr inverse_neox_permute_rows(const TensorPtr& tensor, int num_head
     return result;
 }
 
+// Copy of rows [row_begin, row_end) of a 2-D weight, for GGUFs that fuse several
+// projections into one tensor. GGUF quants encode along dim 1, so row ranges
+// stay block-aligned.
+static TensorPtr copy_rows(const TensorPtr& t, int64_t row_begin, int64_t row_end) {
+    const int64_t K = t->shape()[1];
+    const DataType dt = t->dtype();
+    size_t row_bytes;
+    if (is_quantized_type(dt)) {
+        if (K % dtype_block_elements(dt) != 0) {
+            LOG_ERROR("fused weight: K=" + std::to_string(K) + " not aligned to quant block");
+            return nullptr;
+        }
+        row_bytes = (size_t)(K / dtype_block_elements(dt)) * dtype_block_size(dt);
+    } else {
+        row_bytes = (size_t)K * dtype_size(dt);
+    }
+    auto out = std::make_shared<Tensor>(dt, std::vector<int64_t>{row_end - row_begin, K},
+                                        t->device());
+    const uint8_t* src =
+        static_cast<const uint8_t*>(t->data()) + static_cast<size_t>(row_begin) * row_bytes;
+    const size_t bytes = static_cast<size_t>(row_end - row_begin) * row_bytes;
+#ifdef USE_CUDA
+    if (t->device() == DeviceType::CUDA) {
+        cudaMemcpy(out->data(), src, bytes, cudaMemcpyDeviceToDevice);
+        return out;
+    }
+#endif
+    std::memcpy(out->data(), src, bytes);
+    return out;
+}
+
 std::string Model::detect_format(const std::string& path) {
     auto loader = ModelLoaderRegistry::instance().create_loader(path);
     if (loader)
@@ -616,6 +647,16 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
                 weight_store_.set("output_bias", ob);
         }
 
+        // RoPE frequency factors: Llama 3.1+ (rope_freqs) and Phi LongRoPE
+        // (rope_factors_long/short). Always small FP32 vectors, kept on the CPU.
+        if (config_.rope_type == RopeType::NeoX) {
+            for (const char* name : {"rope_freqs", "rope_factors_long", "rope_factors_short"}) {
+                auto t = load_tensor(std::string(name) + ".weight", DeviceType::CPU);
+                if (t)
+                    weight_store_.set(name, t);
+            }
+        }
+
         // Gemma4 per-layer embedding weights (model-level, not per-blk)
         if (config_.arch_type == "gemma4" || config_.arch_type == "gemma-embedding2") {
             auto ple = load_tensor("per_layer_token_embd.weight", first_layer_dev);
@@ -732,49 +773,14 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
                 // output gate [n_head, n_embd]; wo ← attn_output [n_embd, n_embd_q].
                 auto qkv = load_tensor(blk + ".attn_qkv.weight", layer_dev);
                 if (qkv && qkv->shape().size() == 2) {
-                    auto split_rows = [&](int64_t row_begin, int64_t row_end) -> TensorPtr {
-                        const int64_t K = qkv->shape()[1];
-                        DataType dt = qkv->dtype();
-                        size_t row_bytes;
-                        if (is_quantized_type(dt)) {
-                            if (K % dtype_block_elements(dt) != 0) {
-                                LOG_ERROR("spark2_5: attn_qkv K=" + std::to_string(K) +
-                                          " not aligned to quant block");
-                                return nullptr;
-                            }
-                            row_bytes =
-                                (size_t)(K / dtype_block_elements(dt)) * dtype_block_size(dt);
-                        } else {
-                            row_bytes = (size_t)K * dtype_size(dt);
-                        }
-                        auto out = std::make_shared<Tensor>(
-                            dt, std::vector<int64_t>{row_end - row_begin, K}, qkv->device());
-                        const uint8_t* src = static_cast<const uint8_t*>(qkv->data()) +
-                                             static_cast<size_t>(row_begin) * row_bytes;
-                        uint8_t* dst = static_cast<uint8_t*>(out->data());
-                        size_t bytes = static_cast<size_t>(row_end - row_begin) * row_bytes;
-                        if (qkv->device() == DeviceType::CUDA) {
-#ifdef USE_CUDA
-                            cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToDevice);
-#else
-                            // A CUDA tensor cannot exist without CUDA compiled in, but
-                            // the branch is still type-checked on PPC64LE/other hosts
-                            // with no CUDA toolkit.
-                            std::memcpy(dst, src, bytes);
-#endif
-                        } else {
-                            std::memcpy(dst, src, bytes);
-                        }
-                        return out;
-                    };
                     const int64_t n_q =
                         static_cast<int64_t>(config_.num_heads) * config_.head_dim;
                     const int64_t n_kv =
                         static_cast<int64_t>(config_.num_kv_heads) * config_.head_dim;
                     if (qkv->shape()[0] == n_q + 2 * n_kv) {
-                        weight_store_.set(base + ".wq", split_rows(0, n_q));
-                        weight_store_.set(base + ".wk", split_rows(n_q, n_q + n_kv));
-                        weight_store_.set(base + ".wv", split_rows(n_q + n_kv, qkv->shape()[0]));
+                        weight_store_.set(base + ".wq", copy_rows(qkv, 0, n_q));
+                        weight_store_.set(base + ".wk", copy_rows(qkv, n_q, n_q + n_kv));
+                        weight_store_.set(base + ".wv", copy_rows(qkv, n_q + n_kv, qkv->shape()[0]));
                     } else {
                         LOG_ERROR("spark2_5: unexpected attn_qkv shape " +
                                   std::to_string(qkv->shape()[0]) + "x" +
@@ -783,6 +789,40 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
                 }
                 set_if(base + ".attn_gate", blk + ".attn_gate.weight");
                 set_if(base + ".wo", blk + ".attn_output.weight");
+            } else if (config_.arch_type == "phi3") {
+                // Phi-3 / Phi-4: fused attn_qkv [n_q + 2*n_kv, n_embd] and fused
+                // ffn_up [2*n_ff, n_embd] (gate rows first, then up). Older
+                // conversions with separate tensors go through the set_if calls.
+                auto qkv = load_tensor(blk + ".attn_qkv.weight", layer_dev);
+                if (qkv && qkv->ndim() == 2) {
+                    const int64_t n_q =
+                        static_cast<int64_t>(config_.num_heads) * config_.head_dim;
+                    const int64_t n_kv =
+                        static_cast<int64_t>(config_.num_kv_heads) * config_.head_dim;
+                    if (qkv->shape()[0] == n_q + 2 * n_kv) {
+                        weight_store_.set(base + ".wq", copy_rows(qkv, 0, n_q));
+                        weight_store_.set(base + ".wk", copy_rows(qkv, n_q, n_q + n_kv));
+                        weight_store_.set(base + ".wv",
+                                          copy_rows(qkv, n_q + n_kv, n_q + 2 * n_kv));
+                    } else {
+                        LOG_ERROR("phi3: unexpected attn_qkv shape " +
+                                  std::to_string(qkv->shape()[0]) + "x" +
+                                  std::to_string(qkv->shape()[1]));
+                    }
+                } else {
+                    set_if(base + ".wq", blk + ".attn_q.weight");
+                    set_if(base + ".wk", blk + ".attn_k.weight");
+                    set_if(base + ".wv", blk + ".attn_v.weight");
+                }
+                set_if(base + ".wo", blk + ".attn_output.weight");
+
+                auto up = weight_store_.get(base + ".up_proj");
+                if (up && !weight_store_.has(base + ".gate_proj") &&
+                    up->shape()[0] == 2 * static_cast<int64_t>(config_.intermediate_dim)) {
+                    const int64_t n_ff = config_.intermediate_dim;
+                    weight_store_.set(base + ".gate_proj", copy_rows(up, 0, n_ff));
+                    weight_store_.set(base + ".up_proj", copy_rows(up, n_ff, 2 * n_ff));
+                }
             } else if (config_.arch_type == "qwen3vl") {
                 // Qwen3-VL: standard GQA with QK-norm and MRoPE
                 set_if(base + ".wq", blk + ".attn_q.weight");

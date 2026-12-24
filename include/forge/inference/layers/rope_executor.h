@@ -21,6 +21,12 @@ public:
     void set_rope_freqs(TensorPtr freqs) { rope_freqs_ = std::move(freqs); }
     const TensorPtr& rope_freqs() const { return rope_freqs_; }
 
+    // Per-dimension frequency divisors shipped with the model: rope_freqs.weight
+    // (Llama 3.1+) or the LongRoPE pair rope_factors_{long,short}.weight (Phi).
+    // For the LongRoPE pair, n_ctx picks the set (long above cfg.rope_orig_ctx),
+    // like llama.cpp's get_rope_factors(). Cheap to call again with the same n_ctx.
+    void select_model_factors(const WeightStore& store, const ModelConfig& cfg, int n_ctx);
+
     Result apply(const TensorPtr& q, const TensorPtr& k, const ModelConfig& cfg, int64_t start_pos,
                  int seq_len, DeviceType dev);
 
@@ -36,6 +42,7 @@ private:
 
     TensorPtr rope_freqs_;
     TensorPtr rope_freqs_cpu_;
+    int factors_n_ctx_ = -1;  // n_ctx of the last select_model_factors()
 };
 
 }  // namespace forge

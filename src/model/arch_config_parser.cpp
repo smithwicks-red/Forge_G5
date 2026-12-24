@@ -77,6 +77,24 @@ static ModelConfig parse_common_gguf_config(ModelLoader& loader, const std::stri
     return cfg;
 }
 
+// GGUFs that tie the LM head to the embedding ship no output.weight (Llama-3.2
+// 1B/3B, Phi-4-mini). llama.cpp reuses token_embd whenever it is missing.
+static bool gguf_ties_embeddings(ModelLoader& loader) {
+    return !loader.has_tensor("output.weight");
+}
+
+// Phi-3 family RoPE: rope.dimension_count may cover only part of the head
+// (Phi-4-mini: 96 of 128), and LongRoPE models scale the rotated Q/K by
+// rope.scaling.attn_factor. The factor tensors are chosen by RopeExecutor.
+static void parse_phi_rope(ModelLoader& loader, const std::string& arch, ModelConfig& cfg) {
+    cfg.rope_dimension_count =
+        static_cast<int>(loader.get_metadata_int(arch + ".rope.dimension_count", cfg.head_dim));
+    cfg.rope_attn_factor =
+        static_cast<float>(loader.get_metadata_float(arch + ".rope.scaling.attn_factor", 1.0));
+    cfg.rope_orig_ctx = static_cast<int>(loader.get_metadata_int(
+        arch + ".rope.scaling.original_context_length", cfg.max_seq_len));
+}
+
 // ============================================================================
 // Architecture-specific config parsers (named functions)
 // ============================================================================
@@ -86,6 +104,7 @@ ModelConfig parse_llama_config(ModelLoader& loader, const std::string& arch) {
     cfg.use_neox_rope = true;
     cfg.rope_type = RopeType::NeoX;
     cfg.ffn_type = FFNType::SiLUGated;
+    cfg.tie_embeddings = gguf_ties_embeddings(loader);
     return cfg;
 }
 
@@ -190,6 +209,7 @@ ModelConfig parse_mistral_config(ModelLoader& loader, const std::string& arch) {
     cfg.use_neox_rope = true;
     cfg.rope_type = RopeType::NeoX;
     cfg.ffn_type = FFNType::SiLUGated;
+    cfg.tie_embeddings = gguf_ties_embeddings(loader);
     return cfg;
 }
 
@@ -546,9 +566,13 @@ ModelConfig parse_xing4_0_config(ModelLoader& loader, const std::string& arch) {
 
 ModelConfig parse_phi3_config(ModelLoader& loader, const std::string& arch) {
     auto cfg = parse_common_gguf_config(loader, arch);
-    cfg.use_neox_rope = true;
+    // Phi-3 weights are stored in the half-split layout already (see phimoe
+    // below), so the rows must not be un-permuted: use_neox_rope stays false.
+    cfg.use_neox_rope = false;
     cfg.rope_type = RopeType::NeoX;
     cfg.ffn_type = FFNType::SiLUGated;
+    cfg.tie_embeddings = gguf_ties_embeddings(loader);
+    parse_phi_rope(loader, arch, cfg);
     return cfg;
 }
 
@@ -566,6 +590,7 @@ ModelConfig parse_phimoe_config(ModelLoader& loader, const std::string& arch) {
     cfg.n_expert = static_cast<int>(loader.get_metadata_int(arch + ".expert_count", 0));
     cfg.n_expert_used = static_cast<int>(loader.get_metadata_int(arch + ".expert_used_count", 0));
     cfg.n_ff_exp = static_cast<int>(loader.get_metadata_int(arch + ".feed_forward_length", 0));
+    parse_phi_rope(loader, arch, cfg);
     // phimoe uses full attention (sliding_window metadata exists but is NOT used).
     // Do NOT read attention.sliding_window.
     return cfg;
