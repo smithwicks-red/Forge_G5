@@ -125,6 +125,22 @@ static FORGE_PPC_INLINE __vector signed int ppc_msum_u8s8(__vector unsigned char
     return vec_msum(s, u, acc);
 }
 
+// vspltw from a register, lane L in memory order. GCC lowers vec_splat of a
+// float vector it can see being computed to an extract + rebuild: on AltiVec
+// that is stvx / lwz / stw / lvewx + vspltw, two store-forwarded loads (load-
+// hit-store flushes on the 970) per splat. Never use vec_splat on __vector
+// float in a hot loop here.
+template <int L>
+static FORGE_PPC_INLINE __vector float ppc_vspltw(__vector float v) {
+#    if defined(__LITTLE_ENDIAN__)
+    return vec_splat(v, L);  // vspltw numbers lanes big-endian
+#    else
+    __vector float r;
+    __asm__("vspltw %0,%1,%2" : "=v"(r) : "v"(v), "i"(L));
+    return r;
+#    endif
+}
+
 // Sum of the four int32 lanes.
 static inline int ppc_hsum_i32(__vector signed int v) {
     return vec_extract(vec_sums(v, vec_splats(0)), 3);
@@ -184,6 +200,18 @@ static FORGE_PPC_INLINE float ppc_hsum_f32(__vector float v) {
     v = vec_add(v, vec_sld(v, v, 8));
     v = vec_add(v, vec_sld(v, v, 4));
     return vec_extract(v, 0);
+}
+
+// *p broadcast to all four lanes straight from memory (no GPR/FPR). p is
+// 4-byte aligned.
+static FORGE_PPC_INLINE __vector float ppc_splat_f32_at(const float* p) {
+#    ifdef __LITTLE_ENDIAN__
+    return vec_splats(*p);
+#    else
+    __vector float v = vec_lde(0, p);
+    v = vec_perm(v, v, vec_lvsl(0, p));
+    return ppc_vspltw<0>(v);
+#    endif
 }
 
 // The host-order fp16 at p in halfword lane 0, via lvehx + lvsl/vperm: memory
@@ -287,6 +315,17 @@ inline const int g_ppc_q32w2 = ppc_env_int("FORGE_PPC_Q32W2", 1, 0, 1);
 inline const int g_ppc_qact = ppc_env_int("FORGE_PPC_QACT", 1, 0, 1);
 inline const int g_ppc_mt = ppc_env_int("FORGE_PPC_MT", 32, 4, 64);
 inline const int g_ppc_nt = ppc_env_int("FORGE_PPC_NT", 32, 1, 64);
+// FORGE_PPC_KQ1I=1: integer-epilogue one-row K-quant kernels (decode);
+// 0 = the float-epilogue *_block_vepi kernels (A/B only).
+inline const int g_ppc_kq1i = ppc_env_int("FORGE_PPC_KQ1I", 1, 0, 1);
+// FORGE_PPC_KQS=1: K-quant prefill kernels with the four rows' vmsummbm chains
+// interleaved (latency-scheduled); same integer sums and float operations as
+// the KQX4 kernels, bit-identical. 0 = the KQX4 order (A/B only).
+inline const int g_ppc_kqs = ppc_env_int("FORGE_PPC_KQS", 1, 0, 1);
+// FORGE_PPC_Q32P=1: with repacked weights, 2 weight rows x 4 activation rows
+// from an interleaved activation panel, eight vmsummbm chains (bit-identical
+// to the W2 kernel). 0 = the per-row activation layout (A/B only).
+inline const int g_ppc_q32p = ppc_env_int("FORGE_PPC_Q32P", 1, 0, 1);
 static inline int ppc_pf_bytes() { return g_ppc_pf_bytes; }
 static inline int ppc_gemv_rows() { return g_ppc_gemv_rows; }
 // Touch the cache lines that hold [p, p + SPAN) (128-byte lines on the 970).
