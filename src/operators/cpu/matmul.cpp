@@ -365,6 +365,16 @@ TensorPtr matmul(const TensorPtr& a, const TensorPtr& b, const TensorPtr& bias) 
 // Reduces OpenMP fork/join overhead and redundant Q8_K quantization.
 // ============================================================================
 
+#ifdef FORGE_PPC_LOWBIT_KERNELS
+// Every weight has the dtype and shape of the first (mixed-precision experts do not).
+static bool same_layout(const std::vector<TensorPtr>& weights) {
+    for (const auto& w : weights)
+        if (w->dtype() != weights[0]->dtype() || w->shape() != weights[0]->shape())
+            return false;
+    return true;
+}
+#endif
+
 TensorPtr matmul_transB_shared_input(const TensorPtr& input,
                                       const std::vector<TensorPtr>& weights) {
     if (weights.empty()) return nullptr;
@@ -425,6 +435,16 @@ TensorPtr matmul_transB_shared_input(const TensorPtr& input,
     }
 #elif defined(USE_NEON) || defined(USE_ALTIVEC)
     {
+#ifdef FORGE_PPC_LOWBIT_KERNELS
+        if (M == 1 && same_layout(weights)) {
+            std::vector<const uint8_t*> w_ptrs;
+            for (const auto& w : weights)
+                w_ptrs.push_back(static_cast<const uint8_t*>(w->data()));
+            if (cpu::gemv_lowbit_multi(dt, static_cast<const float*>(input->data()), true,
+                                       w_ptrs.data(), n_w, o_data, K, N))
+                return out;
+        }
+#endif
         auto dot_fn = cpu::get_dot_q8k_fn(dt);
         for (int w = 1; w < n_w && dot_fn; ++w) {
             if (weights[w]->dtype() != dt ||
@@ -536,6 +556,16 @@ TensorPtr matmul_transB_batched_pairs(const TensorPtr& inputs,
     }
 #elif defined(USE_NEON) || defined(USE_ALTIVEC)
     {
+#ifdef FORGE_PPC_LOWBIT_KERNELS
+        if (same_layout(weights)) {
+            std::vector<const uint8_t*> w_ptrs;
+            for (const auto& w : weights)
+                w_ptrs.push_back(static_cast<const uint8_t*>(w->data()));
+            if (cpu::gemv_lowbit_multi(dt, static_cast<const float*>(inputs->data()), false,
+                                       w_ptrs.data(), n_pairs, o_data, K, N))
+                return out;
+        }
+#endif
         auto dot_fn = cpu::get_dot_q8k_fn(dt);
         for (int p = 1; p < n_pairs && dot_fn; ++p) {
             if (weights[p]->dtype() != dt ||
@@ -929,6 +959,11 @@ TensorPtr matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr&
                 PERF_SCOPE("matmul_transB/q5_1_gemv_vsx");
                 cpu::gemv_q5_1_transB_vsx(a_data, static_cast<const uint8_t*>(b->data()),
                                            o_data, M, K, N);
+#ifdef FORGE_PPC_LOWBIT_KERNELS
+            } else if (cpu::gemm_lowbit(b->dtype(), a_data, static_cast<const uint8_t*>(b->data()),
+                                        o_data, M, K, N)) {
+                // IQ*, Q2_K, Q3_K (big-endian AltiVec): done by the condition.
+#endif
             } else if (b->dtype() == DataType::IQ2_S) {
                 PERF_SCOPE("matmul_transB/iq2_s_q8k_fused_gemv_vsx");
                 cpu::gemv_iq2_s_q8k_transB_vsx(a_data, static_cast<const uint8_t*>(b->data()),

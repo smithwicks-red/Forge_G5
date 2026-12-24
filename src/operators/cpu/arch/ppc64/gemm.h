@@ -5,6 +5,7 @@
 // for AltiVec too). All compute out = a @ w^T, a is [M, K], w is [N, K]
 // quantized.
 
+#include "lowbit.h"
 #include "ppc_simd.h"
 #include <cstring>
 #include <cmath>
@@ -998,9 +999,15 @@ static void gemm_kquant_ppc(const float* a, const uint8_t* w, float* out, int M,
 }
 
 static void gemm_q2_K_vsx(const float* a, const uint8_t* w, float* o, int M, int K, int N) {
+#ifdef FORGE_PPC_LOWBIT_KERNELS
+    if (gemm_lowbit(DataType::Q2_K, a, w, o, M, K, N)) return;
+#endif
     gemm_kquant_ppc<dot_q2_K_block_ppc>(a, w, o, M, K, N, 84);
 }
 static void gemm_q3_K_vsx(const float* a, const uint8_t* w, float* o, int M, int K, int N) {
+#ifdef FORGE_PPC_LOWBIT_KERNELS
+    if (gemm_lowbit(DataType::Q3_K, a, w, o, M, K, N)) return;
+#endif
     gemm_kquant_ppc<dot_q3_K_block_ppc>(a, w, o, M, K, N, 110);
 }
 static void gemm_q4_K_vsx(const float* a, const uint8_t* w, float* o, int M, int K, int N) {
