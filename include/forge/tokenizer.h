@@ -92,12 +92,8 @@ private:
     // BPE encoding
     std::vector<int32_t> encode_bpe(const std::string& text, bool add_bos, bool add_eos) const;
 
-    // Byte-level BPE pre-tokenization (GPT-2 style)
+    // Word split before BPE, by tokenizer.ggml.pre
     std::vector<std::string> bpe_pre_tokenize(const std::string& text) const;
-
-    // spark2_5 pre-tokenization (CJK grouping, 1-3 digit numbers, etc.)
-    // Used when tokenizer.ggml.pre == "spark2_5".
-    std::vector<std::string> bpe_pre_tokenize_spark25(const std::string& text) const;
 
     // Apply BPE merges to a word
     std::vector<std::string> bpe_apply(const std::vector<std::string>& word) const;

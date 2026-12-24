@@ -294,7 +294,9 @@ endif()
 target_link_libraries(forge_model PUBLIC forge_core)
 
 # ---- Tokenizer library (static) ----
-add_library(forge_tokenizer STATIC src/tokenizer/tokenizer.cpp)
+add_library(forge_tokenizer STATIC
+  src/tokenizer/tokenizer.cpp
+  src/tokenizer/bpe_pretokenizer.cpp)
 target_include_directories(forge_tokenizer
                            PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(forge_tokenizer PUBLIC forge_core)
