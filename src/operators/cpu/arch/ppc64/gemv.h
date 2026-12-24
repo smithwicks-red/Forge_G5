@@ -148,25 +148,42 @@ struct activations_q8_32 {
         const vf half = vec_splats(0.5f), nhalf = vec_splats(-0.5f);
         const vf hi = vec_splats(127.0f), lo = vec_splats(-128.0f);
         const __vector signed int izero = vec_splats(0);
+        typedef __vector unsigned int vu;
+        const vu sm = vec_splats(0x7fffffffu);
+        // Pass 1: |x| max per block, as an unsigned max of the sign-cleared bit
+        // patterns (order-preserving for non-negative floats, and blind to
+        // VSCR[NJ], which would flush denormals in vmaxfp).
+        scratch_vec<float> am((size_t)nb * 4), rid(nb);
         for (int i = 0; i < nb; ++i) {
             const float* p = a + (size_t)i * 32;
-            vf x[8];
-            for (int j = 0; j < 8; ++j) x[j] = ppc_load(p + 4 * j);
-            // |x| max as an unsigned max of the sign-cleared bit patterns
-            // (order-preserving for non-negative floats, and blind to
-            // VSCR[NJ], which would flush denormals in vmaxfp).
-            typedef __vector unsigned int vu;
-            const vu sm = vec_splats(0x7fffffffu);
-            vu u[8];
-            for (int j = 0; j < 8; ++j) u[j] = vec_and((vu)x[j], sm);
-            vu m = vec_max(vec_max(vec_max(u[0], u[1]), vec_max(u[2], u[3])),
-                           vec_max(vec_max(u[4], u[5]), vec_max(u[6], u[7])));
-            m = vec_max(m, vec_sld(m, m, 8));
-            m = vec_max(m, vec_sld(m, m, 4));
-            alignas(16) float mm[4];
-            vec_st((vf)m, 0, mm);
-            const float amax = mm[0];
+            vu m0 = vec_and((vu)ppc_load(p), sm), m1 = vec_and((vu)ppc_load(p + 4), sm);
+            vu m2 = vec_and((vu)ppc_load(p + 8), sm), m3 = vec_and((vu)ppc_load(p + 12), sm);
+            m0 = vec_max(m0, vec_and((vu)ppc_load(p + 16), sm));
+            m1 = vec_max(m1, vec_and((vu)ppc_load(p + 20), sm));
+            m2 = vec_max(m2, vec_and((vu)ppc_load(p + 24), sm));
+            m3 = vec_max(m3, vec_and((vu)ppc_load(p + 28), sm));
+            m0 = vec_max(vec_max(m0, m1), vec_max(m2, m3));
+            m0 = vec_max(m0, vec_sld(m0, m0, 8));
+            m0 = vec_max(m0, vec_sld(m0, m0, 4));
+            vec_st((vf)m0, 0, am.data() + (size_t)i * 4);
+        }
+        // Pass 2: the scalar divides, away from the stores above and the loads
+        // below (each would be a load-hit-store on the 970 if done per block).
+        // Blocks with a tiny max are marked with rid = 0 and d < 0.
+        for (int i = 0; i < nb; ++i) {
+            const float amax = am[(size_t)i * 4];
+            const float dd = amax / 127.0f;
             if (amax > 0.0f && amax < 0x1p-60f) {
+                d[i] = -1.0f;
+                rid[i] = 0.0f;
+            } else {
+                d[i] = dd;
+                rid[i] = (amax > 0.0f) ? (1.0f / dd) : 0.0f;
+            }
+        }
+        for (int i = 0; i < nb; ++i) {
+            const float* p = a + (size_t)i * 32;
+            if (d[i] < 0.0f) {
                 // Tiny block: AltiVec may flush denormal inputs (VSCR[NJ]) where the
                 // scalar code multiplies them by a huge or infinite 1/d. Keep the
                 // scalar result exactly.
@@ -179,13 +196,11 @@ struct activations_q8_32 {
                 sum[i] = s;
                 continue;
             }
-            const float dd = amax / 127.0f;
-            const float id = (amax > 0.0f) ? (1.0f / dd) : 0.0f;
-            d[i] = dd;
-            const vf idv = vec_splats(id);
+            const vf idv = ppc_splat_f32_at(rid.data() + i);
             __vector signed int q[8];
+#pragma GCC unroll 8
             for (int j = 0; j < 8; ++j) {
-                vf y = vec_madd(x[j], idv, nzero);
+                vf y = vec_madd(ppc_load(p + 4 * j), idv, nzero);
                 y = vec_add(y, vec_sel(nhalf, half, (__vector __bool int)vec_cmpge(y, zero)));
                 y = vec_max(vec_min(y, hi), lo);
                 q[j] = vec_cts(y, 0);
@@ -196,9 +211,7 @@ struct activations_q8_32 {
             vec_st(b0, 0, o);
             vec_st(b1, 16, o);
             const __vector signed int s4 = vec_sums(vec_sum4s(b1, vec_sum4s(b0, izero)), izero);
-            alignas(16) int ss[4];
-            vec_st(s4, 0, ss);
-            sum[i] = ss[3];
+            vec_ste(vec_splat(s4, 3), 0, sum.data() + i);
         }
     }
 #endif
@@ -402,7 +415,8 @@ static FORGE_PPC_INLINE float q32_tail(const uint8_t* blk, const int8_t* qa, con
 }
 
 template <int BB, int SHIFT, typename Body>
-static FORGE_PPC_INLINE float dot_q32_row_vepi(const uint8_t* blk, const activations_q8_32& q8, Body body) {
+static FORGE_PPC_INLINE void dot_q32_row_vepi_st(const uint8_t* blk, const activations_q8_32& q8, Body body,
+                                                 float* out) {
     const int nb = q8.nb;
     const int pf = ppc_pf_bytes();
     const int8_t* qa = q8.qs.data();
@@ -417,7 +431,16 @@ static FORGE_PPC_INLINE float dot_q32_row_vepi(const uint8_t* blk, const activat
         q32_epi4<BB, SHIFT>(blk, t, vec_ld(0, q8.sum.data() + i), vec_ld(0, q8.d.data() + i), acc0,
                             acc1);
     }
-    return ppc_hsum_f32(vec_add(acc0, acc1)) + q32_tail<BB, SHIFT>(blk, qa, q8, i, body);
+    if (i == nb)  // the usual case: no scalar tail, result stored from the VR
+        ppc_hsum_store(vec_add(acc0, acc1), out);
+    else
+        *out = ppc_hsum_f32(vec_add(acc0, acc1)) + q32_tail<BB, SHIFT>(blk, qa, q8, i, body);
+}
+template <int BB, int SHIFT, typename Body>
+static FORGE_PPC_INLINE float dot_q32_row_vepi(const uint8_t* blk, const activations_q8_32& q8, Body body) {
+    float r;
+    dot_q32_row_vepi_st<BB, SHIFT>(blk, q8, body, &r);
+    return r;
 }
 
 // Two weight rows per pass: the activation quants, sums and scales are loaded
@@ -812,9 +835,203 @@ static FORGE_PPC_INLINE void q32_x4_finish(const uint8_t* row, const activations
                q32_tail<BB, SHIFT>(blk, q[k]->qs.data() + (size_t)i * 32, *q[k], i, Body{});
 }
 
+// ---------------------------------------------------------------------------
+// Panel kernel (FORGE_PPC_Q32P): repacked weights x interleaved activations.
+//
+// An activation panel holds four rows (missing ones are zero). Per group of
+// four blocks: 8 x 4 quant vectors (word-interleaved as in
+// activations_q8_32::interleave, row index fastest), four int32 vectors
+// -(sum(a) << SHIFT), four vectors of scales: 640 bytes read front to back.
+// Two weight rows x four activation rows run as eight independent vmsummbm
+// chains, one instruction of each per step, which covers the instruction's
+// latency; the older W2 kernel ran four chains and lost about half its cycles
+// to dependencies. The offset correction is the chain's start value. Integer
+// sums and float operations per (row, row) pair equal dot_q32_w2x4r_range's.
+// ---------------------------------------------------------------------------
+constexpr int Q32_PANEL_GROUP = 640;
+
+template <int SHIFT>
+static inline void q32_panel_pack(const activations_q8_32* const* q, int nb4, uint8_t* dst) {
+    typedef __vector unsigned int vui;
+    const __vector signed int zero = vec_splats(0);
+    const __vector unsigned int sh = vec_splats((unsigned int)SHIFT);
+    for (int i = 0; i < nb4; i += 4, dst += Q32_PANEL_GROUP) {
+        for (int r = 0; r < 4; ++r) {
+            uint8_t* o = dst + 16 * r;
+            if (q[r] == nullptr) {
+                for (int j = 0; j < 10; ++j) vec_st(zero, 64 * j, (int*)o);
+                continue;
+            }
+            const int8_t* src = q[r]->qs.data() + (size_t)i * 32;
+            for (int half = 0; half < 2; ++half) {
+                const vui w0 = (vui)vec_ld(16 * half, src), w1 = (vui)vec_ld(32 + 16 * half, src);
+                const vui w2 = (vui)vec_ld(64 + 16 * half, src), w3 = (vui)vec_ld(96 + 16 * half, src);
+                const vui m0 = vec_mergeh(w0, w2), m1 = vec_mergeh(w1, w3);
+                const vui m2 = vec_mergel(w0, w2), m3 = vec_mergel(w1, w3);
+                uint8_t* oh = o + 256 * half;
+                vec_st(vec_mergeh(m0, m1), 0, (unsigned int*)oh);
+                vec_st(vec_mergel(m0, m1), 64, (unsigned int*)oh);
+                vec_st(vec_mergeh(m2, m3), 128, (unsigned int*)oh);
+                vec_st(vec_mergel(m2, m3), 192, (unsigned int*)oh);
+            }
+            vec_st(vec_sub(zero, vec_sl(vec_ld(0, q[r]->sum.data() + i), sh)), 512, (int*)o);
+            vec_st(vec_ld(0, q[r]->d.data() + i), 576, (float*)o);
+        }
+    }
+}
+
+// ng block groups of weight rows g0 (and g1 when TWO) against panel p.
+// acc[0..3]: row g0 x activation rows 0..3, acc[4..7]: row g1.
+template <bool TWO>
+static FORGE_PPC_NOSCHED void q32_panel_kernel(const uint8_t* g0, const uint8_t* g1, const uint8_t* p,
+                                               int ng, __vector float* acc) {
+    typedef __vector signed int vi;
+    typedef __vector signed char vc;
+    typedef __vector unsigned char vuc;
+    typedef __vector float vf;
+    const vf nz = vec_splats(-0.0f);
+    vf a0 = acc[0], a1 = acc[1], a2 = acc[2], a3 = acc[3];
+    vf b0 = nz, b1 = nz, b2 = nz, b3 = nz;
+    if (TWO) { b0 = acc[4]; b1 = acc[5]; b2 = acc[6]; b3 = acc[7]; }
+    for (; ng > 0; --ng, g0 += 144, g1 += 144, p += Q32_PANEL_GROUP) {
+        vi s0 = vec_ld(512, (const int*)p), s1 = vec_ld(528, (const int*)p);
+        vi s2 = vec_ld(544, (const int*)p), s3 = vec_ld(560, (const int*)p);
+        vi t0 = s0, t1 = s1, t2 = s2, t3 = s3;
+#pragma GCC unroll 8
+        for (int j = 0; j < 8; ++j) {
+            const int8_t* pj = (const int8_t*)p + 64 * j;
+            const vuc w0 = vec_ld(16 * j, g0);
+            const vuc w1 = TWO ? vec_ld(16 * j, g1) : w0;
+            const vc x0 = vec_ld(0, pj), x1 = vec_ld(16, pj), x2 = vec_ld(32, pj), x3 = vec_ld(48, pj);
+            s0 = ppc_msum_u8s8(w0, x0, s0);
+            if (TWO) t0 = ppc_msum_u8s8(w1, x0, t0);
+            s1 = ppc_msum_u8s8(w0, x1, s1);
+            if (TWO) t1 = ppc_msum_u8s8(w1, x1, t1);
+            s2 = ppc_msum_u8s8(w0, x2, s2);
+            if (TWO) t2 = ppc_msum_u8s8(w1, x2, t2);
+            s3 = ppc_msum_u8s8(w0, x3, s3);
+            if (TWO) t3 = ppc_msum_u8s8(w1, x3, t3);
+        }
+        const vf dw0 = vec_ld(128, (const float*)g0);
+        const vf dw1 = TWO ? vec_ld(128, (const float*)g1) : dw0;
+        const vf d0 = vec_ld(576, (const float*)p), d1 = vec_ld(592, (const float*)p);
+        const vf d2 = vec_ld(608, (const float*)p), d3 = vec_ld(624, (const float*)p);
+        const vf f0 = vec_ctf(s0, 0), f1 = vec_ctf(s1, 0), f2 = vec_ctf(s2, 0), f3 = vec_ctf(s3, 0);
+        const vf k0 = vec_madd(dw0, d0, nz), k1 = vec_madd(dw0, d1, nz);
+        const vf k2 = vec_madd(dw0, d2, nz), k3 = vec_madd(dw0, d3, nz);
+        if (TWO) {
+            const vf h0 = vec_ctf(t0, 0), h1 = vec_ctf(t1, 0), h2 = vec_ctf(t2, 0), h3 = vec_ctf(t3, 0);
+            const vf l0 = vec_madd(dw1, d0, nz), l1 = vec_madd(dw1, d1, nz);
+            const vf l2 = vec_madd(dw1, d2, nz), l3 = vec_madd(dw1, d3, nz);
+            a0 = vec_madd(f0, k0, a0);
+            a1 = vec_madd(f1, k1, a1);
+            a2 = vec_madd(f2, k2, a2);
+            a3 = vec_madd(f3, k3, a3);
+            b0 = vec_madd(h0, l0, b0);
+            b1 = vec_madd(h1, l1, b1);
+            b2 = vec_madd(h2, l2, b2);
+            b3 = vec_madd(h3, l3, b3);
+        } else {
+            a0 = vec_madd(f0, k0, a0);
+            a1 = vec_madd(f1, k1, a1);
+            a2 = vec_madd(f2, k2, a2);
+            a3 = vec_madd(f3, k3, a3);
+        }
+    }
+    acc[0] = a0; acc[1] = a1; acc[2] = a2; acc[3] = a3;
+    if (TWO) { acc[4] = b0; acc[5] = b1; acc[6] = b2; acc[7] = b3; }
+}
+
+// out[M, N] = a[M, K] * w^T from the repacked rows wr (q32r_get): the L1-blocked
+// loop order of gemv_q32_transB_ppc over activation panels.
+template <int BB, int SHIFT, typename Body>
+static inline void gemm_q32_panel(const float* a, const uint8_t* w, const uint8_t* wr, size_t rrow,
+                                  float* out, int M, int K, int N) {
+    const int nb = K / 32, nb4 = nb & ~3, ng = nb4 / 4, np = (M + 3) / 4;
+    const size_t row_bytes = (size_t)nb * BB, pbytes = (size_t)ng * Q32_PANEL_GROUP;
+    scratch_vec<uint8_t> pan((size_t)np * pbytes);
+    std::vector<std::unique_ptr<activations_q8_32>> q8(M);
+    cpu::parallel_for_chunks(np, 1, [&](int p0, int p1) {
+        for (int p = p0; p < p1; ++p) {
+            const activations_q8_32* qq[4];
+            for (int r = 0; r < 4; ++r) {
+                const int m = 4 * p + r;
+                if (m < M) q8[m].reset(new activations_q8_32(a + (size_t)m * K, K));
+                qq[r] = m < M ? q8[m].get() : nullptr;
+            }
+            q32_panel_pack<SHIFT>(qq, nb4, pan.data() + (size_t)p * pbytes);
+            if (nb4 == nb)  // no tail blocks: the panel has everything
+                for (int r = 0; r < 4 && 4 * p + r < M; ++r) q8[4 * p + r].reset();
+        }
+    });
+    const int MT = g_ppc_mt / 4, NT = g_ppc_nt, CB = g_ppc_kb;  // panels, rows, block groups
+    cpu::parallel_for_chunks(N, NT, [&](int n0, int n1) {
+        std::unique_ptr<__vector float[]> buf(new __vector float[(size_t)4 * MT * NT]);
+        for (int nt = n0; nt < n1; nt += NT) {
+            const int nt1 = nt + NT < n1 ? nt + NT : n1, nw = nt1 - nt;
+            for (int pt = 0; pt < np; pt += MT) {
+                const int pt1 = pt + MT < np ? pt + MT : np;
+                for (int k = 0; k < (pt1 - pt) * nw * 4; ++k) buf[k] = vec_splats(0.0f);
+                for (int g = 0; g < ng; g += CB) {
+                    const int cg = g + CB < ng ? CB : ng - g;
+                    for (int p = pt; p < pt1; ++p) {
+                        const uint8_t* pp = pan.data() + (size_t)p * pbytes + (size_t)g * Q32_PANEL_GROUP;
+                        __vector float* A = buf.get() + (size_t)(p - pt) * nw * 4;
+                        int n = nt;
+                        for (; n + 2 <= nt1; n += 2, A += 8) {
+                            const uint8_t* g0 = wr + (size_t)n * rrow + (size_t)g * 144;
+                            q32_panel_kernel<true>(g0, g0 + rrow, pp, cg, A);
+                        }
+                        if (n < nt1) {
+                            const uint8_t* g0 = wr + (size_t)n * rrow + (size_t)g * 144;
+                            q32_panel_kernel<false>(g0, g0, pp, cg, A);
+                        }
+                    }
+                }
+                const __vector float z = vec_splats(0.0f);
+                for (int p = pt; p < pt1; ++p) {
+                    const __vector float* A = buf.get() + (size_t)(p - pt) * nw * 4;
+                    const int rows = M - 4 * p < 4 ? M - 4 * p : 4;
+                    float* o = out + (size_t)4 * p * N;
+                    auto red = [&](int n) {
+                        const __vector float* v = A + (size_t)(n - nt) * 4;
+                        return ppc_reduce4_f32(vec_add(v[0], z), vec_add(v[1], z), vec_add(v[2], z),
+                                               vec_add(v[3], z));
+                    };
+                    int n = nt;
+                    if (rows == 4)
+                        for (; n + 4 <= nt1; n += 4)
+                            ppc_store_4x4t(red(n), red(n + 1), red(n + 2), red(n + 3), o + n, N);
+                    for (; n < nt1; ++n) {
+                        alignas(16) float r[4];
+                        vec_st(red(n), 0, r);
+                        for (int k = 0; k < rows; ++k) o[(size_t)k * N + n] = r[k];
+                    }
+                    if (nb4 != nb)
+                        for (int k = 0; k < rows; ++k) {
+                            const activations_q8_32& q = *q8[4 * p + k];
+                            for (n = nt; n < nt1; ++n)
+                                o[(size_t)k * N + n] += q32_tail<BB, SHIFT>(
+                                    w + (size_t)n * row_bytes + (size_t)nb4 * BB,
+                                    q.qs.data() + (size_t)nb4 * 32, q, nb4, Body{});
+                        }
+                }
+            }
+        }
+    });
+}
+
 #    define FORGE_PPC_Q32_VEPI(fmt, BB, SHIFT, BODY)                                              \
         static FORGE_PPC_INLINE float dot_##fmt##_row_vepi(const uint8_t* blk, const activations_q8_32& q8) { \
             return dot_q32_row_vepi<BB, SHIFT>(blk, q8, BODY{});                                \
+        }                                                                                       \
+        static FORGE_PPC_INLINE void dot_##fmt##_row_st(const uint8_t* blk, const activations_q8_32& q8, \
+                                                        float* out) {                           \
+            dot_q32_row_vepi_st<BB, SHIFT>(blk, q8, BODY{}, out);                               \
+        }                                                                                       \
+        static inline void fmt##_panel(const float* a, const uint8_t* w, const uint8_t* wr,     \
+                                       size_t rrow, float* out, int M, int K, int N) {          \
+            gemm_q32_panel<BB, (SHIFT < 0 ? 0 : SHIFT), BODY>(a, w, wr, rrow, out, M, K, N);    \
         }                                                                                       \
         static FORGE_PPC_INLINE void dot_##fmt##_rows2_vepi(const uint8_t* b0, const uint8_t* b1,         \
                                                   const activations_q8_32& q8, float* r0,       \
@@ -869,6 +1086,8 @@ FORGE_PPC_Q32_VEPI(q5_1, 24, -1, q5_body<4>)
 #    define FORGE_PPC_X4RRANGE(fmt) dot_##fmt##_x4r_range
 #    define FORGE_PPC_Q32RGET(fmt) fmt##_q32r_get
 #    define FORGE_PPC_W2X4R(fmt) dot_##fmt##_w2x4r_range
+#    define FORGE_PPC_PANEL(fmt) fmt##_panel
+#    define FORGE_PPC_ROWST(fmt) dot_##fmt##_row_st
 #else
 #    define FORGE_PPC_ROWDOT(fmt) dot_##fmt##_row_ppc
 #    define FORGE_PPC_ROWDOT2(fmt) nullptr
@@ -879,6 +1098,8 @@ FORGE_PPC_Q32_VEPI(q5_1, 24, -1, q5_body<4>)
 #    define FORGE_PPC_X4RRANGE(fmt) nullptr
 #    define FORGE_PPC_Q32RGET(fmt) nullptr
 #    define FORGE_PPC_W2X4R(fmt) nullptr
+#    define FORGE_PPC_PANEL(fmt) nullptr
+#    define FORGE_PPC_ROWST(fmt) nullptr
 #endif  // !__LITTLE_ENDIAN__
 
 // out[M, N] = a[M, K] * w[N, K]^T for the 32-element block formats.
@@ -897,6 +1118,9 @@ using Q32X4Range = void (*)(const uint8_t*, const activations_q8_32* const*, int
                             __vector float*, __vector float*);
 using Q32X4Finish = void (*)(const uint8_t*, const activations_q8_32* const*,
                              const __vector float*, const __vector float*, float*);
+using Q32RowSt = void (*)(const uint8_t*, const activations_q8_32&, float*);
+// Q4_0, Q5_0 and Q8_0 only (no per-block minimum term).
+using Q32Panel = void (*)(const float*, const uint8_t*, const uint8_t*, size_t, float*, int, int, int);
 using Q32RGet = const uint8_t* (*)(const uint8_t*, int, int, size_t*);
 using Q32W2X4R = void (*)(const uint8_t*, const uint8_t*, const activations_q8_32* const*, int, int,
                           __vector float*, __vector float*);
@@ -904,7 +1128,8 @@ using Q32W2X4R = void (*)(const uint8_t*, const uint8_t*, const activations_q8_3
 template <float (*RowDot)(const uint8_t*, const activations_q8_32&), Q32RowDot2 RowDot2 = nullptr,
           Q32RowDotX4 RowDotX4 = nullptr, Q32X4Range X4Range = nullptr,
           Q32X4Finish X4Finish = nullptr, Q32X4Range X4iRange = nullptr,
-          Q32X4Range X4rRange = nullptr, Q32RGet RGet = nullptr, Q32W2X4R W2X4r = nullptr>
+          Q32X4Range X4rRange = nullptr, Q32RGet RGet = nullptr, Q32W2X4R W2X4r = nullptr,
+          Q32RowSt RowSt = nullptr, Q32Panel Panel = nullptr>
 static inline void gemv_q32_transB_ppc(const float* a, const uint8_t* w, float* out, int M,
                                        int K, int N, int block_bytes) {
     const size_t row_bytes = (size_t)(K / 32) * block_bytes;
@@ -917,6 +1142,8 @@ static inline void gemv_q32_transB_ppc(const float* a, const uint8_t* w, float* 
                 for (; n + 2 <= n1; n += 2)
                     RowDot2(w + (size_t)n * row_bytes, w + (size_t)(n + 1) * row_bytes, q8, out + n,
                             out + n + 1);
+            if (RowSt != nullptr)
+                for (; n < n1; ++n) RowSt(w + (size_t)n * row_bytes, q8, out + n);
             for (; n < n1; ++n)
                 out[n] = RowDot(w + (size_t)n * row_bytes, q8);
         });
@@ -926,15 +1153,19 @@ static inline void gemv_q32_transB_ppc(const float* a, const uint8_t* w, float* 
     // L1-blocked order; bit-identical, fewer permutes and adds per block group.
     const bool inter = X4iRange != nullptr && X4Range != nullptr && g_ppc_prefill_x4 &&
                        g_ppc_q32_order == 1 && g_ppc_q32i;
+    // FORGE_PPC_Q32R: repacked weights (built on first use) for the
+    // interleaved kernels; bit-identical to them.
+    size_t rrow = 0;
+    const uint8_t* wr = (inter && X4rRange != nullptr && RGet != nullptr) ? RGet(w, K, N, &rrow) : nullptr;
+    if (wr != nullptr && Panel != nullptr && g_ppc_q32p) {
+        Panel(a, w, wr, rrow, out, M, K, N);
+        return;
+    }
     std::vector<std::unique_ptr<activations_q8_32>> q8(M);
     cpu::parallel_for(M, [&](int m) {
         q8[m].reset(new activations_q8_32(a + (size_t)m * K, K));
         if (inter) q8[m]->interleave();
     });
-    // FORGE_PPC_Q32R: repacked weights (built on first use) for the
-    // interleaved kernel; bit-identical to it.
-    size_t rrow = 0;
-    const uint8_t* wr = (inter && X4rRange != nullptr && RGet != nullptr) ? RGet(w, K, N, &rrow) : nullptr;
     const bool w2 = wr != nullptr && W2X4r != nullptr && g_ppc_q32w2;
     if (X4Range != nullptr && g_ppc_prefill_x4 && g_ppc_q32_order == 1) {
         // L1-blocked order (FORGE_PPC_Q32ORD=1), as in gemm_kquant_vepi: K
@@ -1050,7 +1281,8 @@ static inline void gemv_q4_0_transB_vsx(const float* a, const uint8_t* w,
                         FORGE_PPC_ROWDOTX4(q4_0), FORGE_PPC_X4RANGE(q4_0),
                         FORGE_PPC_X4FINISH(q4_0), FORGE_PPC_X4IRANGE(q4_0),
                         FORGE_PPC_X4RRANGE(q4_0), FORGE_PPC_Q32RGET(q4_0),
-                        FORGE_PPC_W2X4R(q4_0)>(a, w, out, M, K, N, 18);
+                        FORGE_PPC_W2X4R(q4_0),
+                        FORGE_PPC_ROWST(q4_0), FORGE_PPC_PANEL(q4_0)>(a, w, out, M, K, N, 18);
 }
 
 // Q8_0 block = 34 bytes: d[2](fp16) + qs[32](signed int8)
@@ -1060,7 +1292,8 @@ static inline void gemv_q8_0_transB_vsx(const float* a, const uint8_t* w,
                         FORGE_PPC_ROWDOTX4(q8_0), FORGE_PPC_X4RANGE(q8_0),
                         FORGE_PPC_X4FINISH(q8_0), FORGE_PPC_X4IRANGE(q8_0),
                         FORGE_PPC_X4RRANGE(q8_0), FORGE_PPC_Q32RGET(q8_0),
-                        FORGE_PPC_W2X4R(q8_0)>(a, w, out, M, K, N, 34);
+                        FORGE_PPC_W2X4R(q8_0),
+                        FORGE_PPC_ROWST(q8_0), FORGE_PPC_PANEL(q8_0)>(a, w, out, M, K, N, 34);
 }
 
 // Q4_1 block = 20 bytes: d[2] + m[2] (fp16) + qs[16]; q = d * nibble + m
@@ -1070,7 +1303,8 @@ static inline void gemv_q4_1_transB_vsx(const float* a, const uint8_t* w,
                         FORGE_PPC_ROWDOTX4(q4_1), FORGE_PPC_X4RANGE(q4_1),
                         FORGE_PPC_X4FINISH(q4_1), FORGE_PPC_X4IRANGE(q4_1),
                         FORGE_PPC_X4RRANGE(q4_1), FORGE_PPC_Q32RGET(q4_1),
-                        FORGE_PPC_W2X4R(q4_1)>(a, w, out, M, K, N, 20);
+                        FORGE_PPC_W2X4R(q4_1),
+                        FORGE_PPC_ROWST(q4_1)>(a, w, out, M, K, N, 20);
 }
 
 // Q5_0 block = 22 bytes: d[2](fp16) + qh[4](bit5) + qs[16](nibbles); value = 5bit - 16
@@ -1080,7 +1314,8 @@ static inline void gemv_q5_0_transB_vsx(const float* a, const uint8_t* w,
                         FORGE_PPC_ROWDOTX4(q5_0), FORGE_PPC_X4RANGE(q5_0),
                         FORGE_PPC_X4FINISH(q5_0), FORGE_PPC_X4IRANGE(q5_0),
                         FORGE_PPC_X4RRANGE(q5_0), FORGE_PPC_Q32RGET(q5_0),
-                        FORGE_PPC_W2X4R(q5_0)>(a, w, out, M, K, N, 22);
+                        FORGE_PPC_W2X4R(q5_0),
+                        FORGE_PPC_ROWST(q5_0), FORGE_PPC_PANEL(q5_0)>(a, w, out, M, K, N, 22);
 }
 
 // Q5_1 block = 24 bytes: d[2](fp16) + m[2](fp16) + qh[4](bit5) + qs[16](nibbles)
@@ -1090,7 +1325,8 @@ static inline void gemv_q5_1_transB_vsx(const float* a, const uint8_t* w,
                         FORGE_PPC_ROWDOTX4(q5_1), FORGE_PPC_X4RANGE(q5_1),
                         FORGE_PPC_X4FINISH(q5_1), FORGE_PPC_X4IRANGE(q5_1),
                         FORGE_PPC_X4RRANGE(q5_1), FORGE_PPC_Q32RGET(q5_1),
-                        FORGE_PPC_W2X4R(q5_1)>(a, w, out, M, K, N, 24);
+                        FORGE_PPC_W2X4R(q5_1),
+                        FORGE_PPC_ROWST(q5_1)>(a, w, out, M, K, N, 24);
 }
 
 #endif // USE_ALTIVEC

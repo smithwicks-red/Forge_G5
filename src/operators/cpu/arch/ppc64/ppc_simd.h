@@ -202,6 +202,36 @@ static FORGE_PPC_INLINE float ppc_hsum_f32(__vector float v) {
     return vec_extract(v, 0);
 }
 
+// *o = ppc_hsum_f32(v) without the vector -> FPR round trip.
+static FORGE_PPC_INLINE void ppc_hsum_store(__vector float v, float* o) {
+#    ifdef __LITTLE_ENDIAN__
+    *o = ppc_hsum_f32(v);
+#    else
+    v = vec_add(v, vec_sld(v, v, 8));
+    v = vec_add(v, vec_sld(v, v, 4));
+    vec_ste(ppc_vspltw<0>(v), 0, o);
+#    endif
+}
+
+// Lane j = ppc_hsum_f32(a_j), same additions in the same order.
+static FORGE_PPC_INLINE __vector float ppc_reduce4_f32(__vector float a0, __vector float a1,
+                                                      __vector float a2, __vector float a3) {
+    const __vector float s = vec_add(vec_mergeh(a0, a2), vec_mergel(a0, a2));
+    const __vector float t = vec_add(vec_mergeh(a1, a3), vec_mergel(a1, a3));
+    return vec_add(vec_mergeh(s, t), vec_mergel(s, t));
+}
+
+// r[j] = lane j of the four result vectors: out[j * stride + i] = v_i[j].
+static FORGE_PPC_INLINE void ppc_store_4x4t(__vector float v0, __vector float v1, __vector float v2,
+                                            __vector float v3, float* o, size_t stride) {
+    const __vector float a = vec_mergeh(v0, v2), b = vec_mergel(v0, v2);
+    const __vector float c = vec_mergeh(v1, v3), d = vec_mergel(v1, v3);
+    ppc_store(vec_mergeh(a, c), o);
+    ppc_store(vec_mergel(a, c), o + stride);
+    ppc_store(vec_mergeh(b, d), o + 2 * stride);
+    ppc_store(vec_mergel(b, d), o + 3 * stride);
+}
+
 // *p broadcast to all four lanes straight from memory (no GPR/FPR). p is
 // 4-byte aligned.
 static FORGE_PPC_INLINE __vector float ppc_splat_f32_at(const float* p) {

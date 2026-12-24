@@ -914,8 +914,8 @@ typedef __vector float kq_vf;
 // One weight row x one activation row. bs8: [nb][8] int16, the activation sums
 // of the eight 32-element sub-blocks (Q4_K/Q5_K; activations_q8_K::bs8); bs16: [nb][16], the
 // 16-element sums (Q6_K). d4: [nb][4] replicated activation scales.
-using KQuantRow1 = float (*)(const uint8_t* x, const int8_t* q, const int16_t* bs16,
-                             const int16_t* bs8, const float* d4, int nb, int pf);
+using KQuantRow1 = void (*)(const uint8_t* x, const int8_t* q, const int16_t* bs16,
+                             const int16_t* bs8, const float* d4, int nb, int pf, float* out);
 
 // The sub-block minimums in activations_q8_K::bs8 order (0, 4, 1, 5, ...), so
 // each vmsumshm lane holds the same two products as kq4_imin's.
@@ -925,8 +925,8 @@ static FORGE_PPC_INLINE kq_vss kq_mn_order(kq_vss mn) {
 }
 
 template <bool A, bool Q5>
-static FORGE_PPC_INLINE float kq45_row1(const uint8_t* x, const int8_t* q, const int16_t* bs8,
-                                        const float* d4, int nb, int pf) {
+static FORGE_PPC_INLINE void kq45_row1(const uint8_t* x, const int8_t* q, const int16_t* bs8,
+                                       const float* d4, int nb, int pf, float* out) {
     const int BB = Q5 ? 176 : 144, QS = Q5 ? 48 : 16;
     const kq_vuc m4 = vec_splats((unsigned char)15), s4 = vec_splats((unsigned char)4);
     const kq_vuc m16 = vec_splats((unsigned char)16);
@@ -976,17 +976,19 @@ static FORGE_PPC_INLINE float kq45_row1(const uint8_t* x, const int8_t* q, const
         }
         kq4_iapply(h, is, vec_msum(vec_ld(0, bs8), kq_mn_order(h.mn), z), d4, acc);
     }
-    return ppc_hsum_f32(acc);
+    ppc_hsum_store(acc, out);
 }
 template <bool A>
-static FORGE_PPC_NOSCHED float q4_K_row1(const uint8_t* x, const int8_t* q, const int16_t*,
-                                         const int16_t* bs8, const float* d4, int nb, int pf) {
-    return kq45_row1<A, false>(x, q, bs8, d4, nb, pf);
+static FORGE_PPC_NOSCHED void q4_K_row1(const uint8_t* x, const int8_t* q, const int16_t*,
+                                        const int16_t* bs8, const float* d4, int nb, int pf,
+                                        float* out) {
+    kq45_row1<A, false>(x, q, bs8, d4, nb, pf, out);
 }
 template <bool A>
-static FORGE_PPC_NOSCHED float q5_K_row1(const uint8_t* x, const int8_t* q, const int16_t*,
-                                         const int16_t* bs8, const float* d4, int nb, int pf) {
-    return kq45_row1<A, true>(x, q, bs8, d4, nb, pf);
+static FORGE_PPC_NOSCHED void q5_K_row1(const uint8_t* x, const int8_t* q, const int16_t*,
+                                        const int16_t* bs8, const float* d4, int nb, int pf,
+                                        float* out) {
+    kq45_row1<A, true>(x, q, bs8, d4, nb, pf, out);
 }
 
 // Group g of half h of a Q6_K block: the four 16-element sub-blocks' unsigned
@@ -1014,8 +1016,8 @@ static FORGE_PPC_INLINE kq_vf q6_d(const uint8_t* x) {
         (__vector unsigned int)vec_mergeh(vec_splats((unsigned short)0), hd)));
 }
 
-static FORGE_PPC_NOSCHED float q6_K_row1(const uint8_t* x, const int8_t* q, const int16_t* bs,
-                                         const int16_t*, const float* d4, int nb, int pf) {
+static FORGE_PPC_NOSCHED void q6_K_row1(const uint8_t* x, const int8_t* q, const int16_t* bs,
+                                        const int16_t*, const float* d4, int nb, int pf, float* out) {
     const kq_vsi z = vec_splats(0);
     const kq_vf nz = vec_splats(-0.0f);
     const __vector unsigned int five = vec_splats(5u);
@@ -1060,7 +1062,7 @@ static FORGE_PPC_NOSCHED float q6_K_row1(const uint8_t* x, const int8_t* q, cons
         const kq_vsi tot = vec_sub(is, vec_sl(off, five));
         acc = vec_madd(vec_ctf(tot, 0), vec_madd(q6_d(x), vec_ld(0, d4), nz), acc);
     }
-    return ppc_hsum_f32(acc);
+    ppc_hsum_store(acc, out);
 }
 
 // Four activation rows, chains interleaved across the rows.
@@ -1303,7 +1305,7 @@ static void kq_tiled(const activations_q8_K& q8, const uint8_t* w, float* out, i
                                                       D4 ? q8.scale4(m + 3, i) : q8.d.data() + (size_t)(m + 3) * nb + i};
                                 BlockX4(row + (size_t)i * block_bytes, qq, bb, dd, acc);
                             }
-                            for (int r = 0; r < 4; ++r) out[(size_t)(m + r) * N + n] = ppc_hsum_f32(acc[r]);
+                            for (int r = 0; r < 4; ++r) ppc_hsum_store(acc[r], out + (size_t)(m + r) * N + n);
                         }
                     for (; m < mt1; ++m) {
                         const float* dm = q8.d.data() + (size_t)m * nb;
@@ -1338,8 +1340,8 @@ static void gemm_kquant_vepi(const float* a, const uint8_t* w, float* out, int M
         if (Row1 != nullptr && g_ppc_kq1i) {
             cpu::parallel_for_chunks(N, 4, [&](int n0, int n1) {
                 for (int n = n0; n < n1; ++n)
-                    out[n] = Row1(w + (size_t)n * row_bytes, q8.q(0, 0), q8.bs(0, 0), q8.bs8(0, 0),
-                                  q8.scale4(0, 0), nb, pf);
+                    Row1(w + (size_t)n * row_bytes, q8.q(0, 0), q8.bs(0, 0), q8.bs8(0, 0),
+                         q8.scale4(0, 0), nb, pf, out + n);
             });
             return;
         }

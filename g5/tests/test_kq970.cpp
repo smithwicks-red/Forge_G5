@@ -81,7 +81,8 @@ int main() {
             }
             for (int r = 0; r < 4; ++r, ++n) {
                 bad4 += std::memcmp(&ai[r], &as[r], 16) != 0;
-                const float r1 = f.row1(x, q8.q(r, 0), q8.bs(r, 0), q8.bs8(r, 0), q8.scale4(r, 0), nb, t & 1 ? 768 : 0);
+                float r1;
+                f.row1(x, q8.q(r, 0), q8.bs(r, 0), q8.bs8(r, 0), q8.scale4(r, 0), nb, t & 1 ? 768 : 0, &r1);
                 const float e = ppc_hsum_f32(ai[r]);
                 bad1 += std::memcmp(&r1, &e, 4) != 0;
                 if (r == 0) { worst = std::max(worst, std::fabs(r1 - ref)); rms += ref * ref; }
