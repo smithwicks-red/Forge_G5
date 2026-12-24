@@ -159,6 +159,16 @@ static void quantize_row_q8_K(const float* src, block_q8_K* dst, int k) {
     }
 }
 
+// True if the 32 activations are all zero. A row of 32-element blocks (IQ4_NL)
+// may end inside a 256-element q8_K block: what follows it in memory is another
+// row, or no weight at all, and its scale may decode to Inf/NaN, so it must be
+// skipped rather than multiplied by the zero padding.
+static inline bool q8k_zero32(const int8_t* q) {
+    uint64_t v[4];
+    std::memcpy(v, q, sizeof(v));
+    return (v[0] | v[1] | v[2] | v[3]) == 0;
+}
+
 // Round-robin parallel_for: chunks are handed out by work stealing, so an
 // uneven `fn` cost per chunk still balances across threads.
 template <typename Fn>

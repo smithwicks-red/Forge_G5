@@ -762,7 +762,8 @@ static inline float dot_iq4_nl_q8_K_avx2(const uint8_t* iq4nl_row,
         const uint8_t* block_ptr = iq4nl_row + (size_t)bi * (QK_K / IQ4_NL_BLOCK_EL) * IQ4_NL_BLOCK_SIZE;
         float block_acc = 0.0f;
 
-        for (int sb = 0; sb < QK_K / IQ4_NL_BLOCK_EL; ++sb) {
+        for (int sb = 0; sb < QK_K / IQ4_NL_BLOCK_EL; ++sb, block_ptr += IQ4_NL_BLOCK_SIZE) {
+            if (cpu::q8k_zero32(q8d + sb * 32)) continue;
             float d = cpu::fp16_to_float_scalar(*reinterpret_cast<const uint16_t*>(block_ptr));
             const uint8_t* qs = block_ptr + 2;
 
@@ -793,7 +794,6 @@ static inline float dot_iq4_nl_q8_K_avx2(const uint8_t* iq4nl_row,
             const int sum = _mm_cvtsi128_si32(h);
 
             block_acc += d * (float)sum;
-            block_ptr += IQ4_NL_BLOCK_SIZE;
         }
 
         acc += d_q8 * block_acc;
