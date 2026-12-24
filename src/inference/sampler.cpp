@@ -113,81 +113,73 @@ cpu::parallel_for_chunks_ex(n, 1, [&](int t, int nth, int g0, int g1) {
     forge::cpu::scale_normalize_f32(data, n, inv);
 }
 
-void parallel_build_pairs(std::vector<std::pair<float, int>>& indexed, const float* probs,
-                          int n) {
-    int nt = cpu::get_num_threads();
-    if (nt > 1 && n >= kSamplerParallelMinN) {
-cpu::parallel_for(n, [&](int i) {
-            indexed[i] = {probs[i], i};
-        });
-        return;
-    }
-    for (int i = 0; i < n; ++i) indexed[i] = {probs[i], i};
+using ProbIdx = std::pair<float, int>;
+
+// Descending probability; equal probabilities keep the lower token id first.
+inline bool prob_before(const ProbIdx& a, const ProbIdx& b) {
+    return a.first > b.first || (a.first == b.first && a.second < b.second);
 }
 
-// Chunked top-k selection + merge. Writes the global top-k (descending) into out.
-// Each chunk uses nth_element (O(N/T)) + sort of the k survivors, which is
-// asymptotically cheaper than a full partial_sort per chunk.
-void parallel_top_k_pairs(std::vector<std::pair<float, int>>& indexed,
-                          std::vector<std::pair<float, int>>& out, int n, int k) {
-    auto desc = [](const auto& a, const auto& b) { return a.first > b.first; };
-    int nt = cpu::get_num_threads();
+// True if any of p[0..16) is greater than t.
+inline bool any_gt_16(const float* p, float t) {
+#if defined(USE_ALTIVEC) && !defined(USE_VSX)
+    const __vector float vt = vec_splats(t);
+    const __vector unsigned int m =
+        vec_or(vec_or((__vector unsigned int)vec_cmpgt(forge::cpu::ppc_load(p), vt),
+                      (__vector unsigned int)vec_cmpgt(forge::cpu::ppc_load(p + 4), vt)),
+               vec_or((__vector unsigned int)vec_cmpgt(forge::cpu::ppc_load(p + 8), vt),
+                      (__vector unsigned int)vec_cmpgt(forge::cpu::ppc_load(p + 12), vt)));
+    return vec_any_ne(m, vec_splats(0u));
+#else
+    bool any = false;
+    for (int i = 0; i < 16; ++i) any |= p[i] > t;
+    return any;
+#endif
+}
+
+// The k best of probs[b, e), unsorted (a heap whose front is the worst kept).
+// Once the heap is full, whole blocks below its threshold are skipped, so this
+// is one streaming read of the vocabulary and a few hundred heap updates.
+void top_k_range(const float* probs, int b, int e, int k, std::vector<ProbIdx>& heap) {
+    heap.clear();
+    int i = b;
+    for (; i < e && static_cast<int>(heap.size()) < k; ++i) heap.push_back({probs[i], i});
+    std::make_heap(heap.begin(), heap.end(), prob_before);
+    if (i >= e) return;
+    float t = heap.front().first;
+    const auto offer = [&](int j) {
+        if (probs[j] > t) {
+            std::pop_heap(heap.begin(), heap.end(), prob_before);
+            heap.back() = {probs[j], j};
+            std::push_heap(heap.begin(), heap.end(), prob_before);
+            t = heap.front().first;
+        }
+    };
+    for (; i + 16 <= e; i += 16) {
+        if (any_gt_16(probs + i, t))
+            for (int j = i; j < i + 16; ++j) offer(j);
+    }
+    for (; i < e; ++i) offer(i);
+}
+
+// Global top-k, descending, into out.
+void parallel_top_k(const float* probs, std::vector<ProbIdx>& out, int n, int k) {
+    const int nt = cpu::get_num_threads();
     if (nt > 1 && n >= kSamplerParallelMinN && k < n) {
-        out.resize(static_cast<size_t>(nt) * k);
-cpu::parallel_for_chunks_ex(n, 1, [&](int t, int nth, int g0, int g1) {
-            int b = g0, e = g1;
-            int c = std::min(k, e - b);
-            std::nth_element(indexed.begin() + b, indexed.begin() + b + c, indexed.begin() + e,
-                             desc);
-            std::sort(indexed.begin() + b, indexed.begin() + b + c, desc);
-            std::copy(indexed.begin() + b, indexed.begin() + b + c,
-                      out.begin() + static_cast<size_t>(t) * k);
-        }
-    );
-        std::partial_sort(out.begin(), out.begin() + k, out.end(), desc);
+        std::vector<std::vector<ProbIdx>> part(nt);
+        cpu::parallel_for_chunks_ex(n, 16, [&](int t, int, int g0, int g1) {
+            top_k_range(probs, g0, g1, k, part[t]);
+        });
+        out.clear();
+        for (const auto& p : part) out.insert(out.end(), p.begin(), p.end());
+    } else {
+        top_k_range(probs, 0, n, k, out);
+    }
+    if (static_cast<int>(out.size()) > k) {
+        std::nth_element(out.begin(), out.begin() + k, out.end(), prob_before);
         out.resize(k);
-        return;
     }
-    std::nth_element(indexed.begin(), indexed.begin() + k, indexed.end(), desc);
-    std::sort(indexed.begin(), indexed.begin() + k, desc);
-    out.assign(indexed.begin(), indexed.begin() + k);
-}
-
-// Full descending merge sort (chunked std::sort + k-way merge).
-void parallel_full_sort_pairs(std::vector<std::pair<float, int>>& src,
-                              std::vector<std::pair<float, int>>& dst, int n) {
-    auto desc = [](const auto& a, const auto& b) { return a.first > b.first; };
-    int nt = cpu::get_num_threads();
-    if (nt > 1 && n >= kSamplerParallelMinN) {
-        std::vector<std::pair<int, int>> ranges(nt);
-cpu::parallel_for_chunks_ex(n, 1, [&](int t, int nth, int g0, int g1) {
-            int b = g0, e = g1;
-            ranges[t] = {b, e};
-            std::sort(src.begin() + b, src.begin() + e, desc);
-        }
-    );
-        std::vector<int> pos(nt, 0);
-        for (int i = 0; i < n; ++i) {
-            int best = -1;
-            std::pair<float, int> best_pair;
-            for (int t = 0; t < nt; ++t) {
-                int b = ranges[t].first;
-                int p = pos[t];
-                if (p < ranges[t].second - b) {
-                    const auto& cand = src[b + p];
-                    if (best < 0 || cand.first > best_pair.first) {
-                        best = t;
-                        best_pair = cand;
-                    }
-                }
-            }
-            dst[i] = best_pair;
-            ++pos[best];
-        }
-        return;
-    }
-    std::sort(src.begin(), src.end(), desc);
-    dst.assign(src.begin(), src.end());
+    std::sort(out.begin(), out.end(), prob_before);
 }
 
 }  // namespace
@@ -246,7 +238,6 @@ void Sampler::ensure_token_history_buffer(int n) {
 void Sampler::ensure_scratch(int vocab_size) {
     logits_scratch_.resize(vocab_size);
     probs_scratch_.resize(vocab_size);
-    indexed_scratch_.resize(vocab_size);
 }
 
 int Sampler::sample_greedy(const TensorPtr& logits) {
@@ -416,79 +407,55 @@ int Sampler::temperature_sample_impl(const float* logits_in, int vocab_size, flo
                                              inv_temp);
         parallel_scale_normalize_f32(probs.data(), vocab_size, 1.0f / sum);
 
-        // Sorted (prob, index) pairs for top_k / top_p filtering.
-        // After top_k, holds the (already normalized) top-k in descending order.
-        std::vector<std::pair<float, int>> top_sorted;
-        float inv_top = 1.0f;
+        // Kept candidates in descending order. The filters only ever keep a
+        // few tokens, so nothing below touches the whole vocabulary again.
+        std::vector<ProbIdx>& kept = kept_scratch_;
+        kept.clear();
+        const auto renormalize = [&] {
+            float total = 0.0f;
+            for (const auto& c : kept) total += c.first;
+            const float inv = 1.0f / total;
+            for (auto& c : kept) c.first *= inv;
+        };
+        bool filtered = false;
 
-        if (config_.top_k > 0) {
-            std::vector<std::pair<float, int>>& indexed = indexed_scratch_;
-            int k = config_.top_k;
-            if (k > vocab_size) k = vocab_size;
-
-            parallel_build_pairs(indexed, probs.data(), vocab_size);
-            parallel_top_k_pairs(indexed, top_sorted, vocab_size, k);
-
-            std::fill(probs.begin(), probs.end(), 0.0f);
-            float top_sum = 0.0f;
-            for (int i = 0; i < k; ++i) {
-                probs[top_sorted[i].second] = top_sorted[i].first;
-                top_sum += top_sorted[i].first;
-            }
-            inv_top = 1.0f / top_sum;
-            parallel_scale_normalize_f32(probs.data(), vocab_size, inv_top);
+        if (config_.top_k > 0 && config_.top_k < vocab_size) {
+            parallel_top_k(probs.data(), kept, vocab_size, config_.top_k);
+            renormalize();
+            filtered = true;
         }
 
         if (config_.top_p < 1.0f) {
-            int cutoff = vocab_size;
-            std::vector<std::pair<float, int>> full_sorted;
-
-            if (!top_sorted.empty()) {
-                // top_k was applied first: probs only has k non-zero entries and
-                // top_sorted holds them descending (pre-normalization). Reuse it,
-                // accumulating the normalized cumulative probability (cutoff <= k).
+            // Without top_k, look at the best 256 first and widen only if their
+            // mass does not reach top_p.
+            for (int k = filtered ? static_cast<int>(kept.size()) : std::min(256, vocab_size);;
+                 k = static_cast<int>(std::min<int64_t>(int64_t{k} * 8, vocab_size))) {
+                if (!filtered) parallel_top_k(probs.data(), kept, vocab_size, k);
                 float acc = 0.0f;
-                int lim = static_cast<int>(top_sorted.size());
-                for (int i = 0; i < lim; ++i) {
-                    acc += top_sorted[i].first * inv_top;
-                    if (acc > config_.top_p) {
-                        cutoff = i + 1;
-                        break;
-                    }
+                size_t cutoff = 0;
+                for (size_t i = 0; i < kept.size() && cutoff == 0; ++i) {
+                    acc += kept[i].first;
+                    if (acc > config_.top_p) cutoff = i + 1;
                 }
-                std::fill(probs.begin(), probs.end(), 0.0f);
-                float top_p_sum = 0.0f;
-                for (int i = 0; i < cutoff && i < lim; ++i) {
-                    probs[top_sorted[i].second] = top_sorted[i].first;
-                    top_p_sum += top_sorted[i].first;
-                }
-                parallel_scale_normalize_f32(probs.data(), vocab_size, 1.0f / top_p_sum);
-            } else {
-                std::vector<std::pair<float, int>>& indexed = indexed_scratch_;
-                parallel_build_pairs(indexed, probs.data(), vocab_size);
-                full_sorted.resize(vocab_size);
-                parallel_full_sort_pairs(indexed, full_sorted, vocab_size);
-
-                float cumsum = 0.0f;
-                for (int i = 0; i < vocab_size; ++i) {
-                    cumsum += full_sorted[i].first;
-                    if (cumsum > config_.top_p) {
-                        cutoff = i + 1;
-                        break;
-                    }
-                }
-                std::fill(probs.begin(), probs.end(), 0.0f);
-                float top_p_sum = 0.0f;
-                for (int i = 0; i < cutoff; ++i) {
-                    probs[full_sorted[i].second] = full_sorted[i].first;
-                    top_p_sum += full_sorted[i].first;
-                }
-                parallel_scale_normalize_f32(probs.data(), vocab_size, 1.0f / top_p_sum);
+                if (cutoff) kept.resize(cutoff);
+                if (cutoff || filtered || k == vocab_size) break;
             }
+            renormalize();
+            filtered = true;
         }
 
-        float r = next_uniform();
+        const float r = next_uniform();
         float cumsum = 0.0f;
+        if (filtered) {
+            // Walk in token-id order, as a scan over the full vocabulary would.
+            std::sort(kept.begin(), kept.end(),
+                      [](const ProbIdx& a, const ProbIdx& b) { return a.second < b.second; });
+            for (const auto& c : kept) {
+                cumsum += c.first;
+                if (cumsum >= r) return c.second;
+            }
+            return kept.back().second;
+        }
         for (int i = 0; i < vocab_size; ++i) {
             cumsum += probs[i];
             if (cumsum >= r)

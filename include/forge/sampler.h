@@ -86,7 +86,7 @@ private:
 
     std::vector<float> logits_scratch_;
     std::vector<float> probs_scratch_;
-    std::vector<std::pair<float, int>> indexed_scratch_;
+    std::vector<std::pair<float, int>> kept_scratch_;
 
     void* cuda_argmax_buf_ = nullptr;
     int32_t* d_token_history_ = nullptr;

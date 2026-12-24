@@ -26,118 +26,60 @@ static inline __vector float vector_tanh_vsx(__vector float z) {
     return ppc_div(e2z - one, e2z + one);
 }
 
-// ---- softcap_and_argmax_f32 ----
-// Applies tanh softcap in-place, returns index of max.
-static inline int softcap_and_argmax_f32(float* logits, int n, float cap) {
-    float inv_cap = 1.0f / cap;
-    int best = 0;
-    float best_val = -__builtin_huge_valf();
-
-    int i = 0;
-    for (; i + 3 < n; i += 4) {
-        __vector float v = ppc_load((const float*)(logits + i));
-        __vector float z = v * vec_splats(inv_cap);
-
-        // tanh(z) = (exp(2z)-1)/(exp(2z)+1) via Cephes exp
-        __vector float tanh_z = vector_tanh_vsx(z);
-
-        __vector float result = tanh_z * vec_splats(cap);
-        ppc_store(result, (float*)(logits + i));
-
-        // Find max within this vector
-        union { __vector float vf; float f[4]; } u;
-        u.vf = result;
-        for (int j = 0; j < 4; ++j) {
-            if (u.f[j] > best_val) { best_val = u.f[j]; best = i + j; }
-        }
-    }
-    for (; i < n; ++i) {
-        logits[i] = std::tanh(logits[i] / cap) * cap;
-        if (logits[i] > best_val) { best_val = logits[i]; best = i; }
-    }
-    return best;
-}
-
-// ---- argmax_f32 ----
-static inline int argmax_f32(const float* data, int n) {
-    int best = 0;
-    float best_val = data[0];
-
-    int i = 1;
-    for (; i + 3 < n; i += 4) {
-        __vector float v = ppc_load((const float*)(data + i));
-        __vector float max_vec = vec_max(v, vec_splats(best_val));
-        // Check if any element in this vector exceeds current best
-        float max_v;
-        {
-            union { __vector float vf; float f[4]; } um;
-            um.vf = max_vec;
-            max_v = um.f[0];
-            if (um.f[1] > max_v) max_v = um.f[1];
-            if (um.f[2] > max_v) max_v = um.f[2];
-            if (um.f[3] > max_v) max_v = um.f[3];
-        }
-        if (max_v > best_val) {
-            // Find the exact index within this vector
-            union { __vector float vf; float f[4]; } u;
-            u.vf = v;
-            for (int j = 0; j < 4; ++j) {
-                if (u.f[j] > best_val) { best_val = u.f[j]; best = i + j; }
-            }
-        }
-    }
-    for (; i < n; ++i) {
-        if (data[i] > best_val) { best_val = data[i]; best = i; }
-    }
-    return best;
-}
-
 // ---- max_f32 ----
 static inline float max_f32(const float* data, int n) {
-    __vector float max_v = vec_splats(data[0]);
+    float result = data[0];
     int i = 0;
-    for (; i + 3 < n; i += 4) {
-        __vector float v = ppc_load((const float*)(data + i));
-        max_v = vec_max(max_v, v);
+    if (n >= 16) {
+        __vector float m0 = ppc_load(data), m1 = m0, m2 = m0, m3 = m0;
+        for (; i + 15 < n; i += 16) {
+            m0 = vec_max(m0, ppc_load(data + i));
+            m1 = vec_max(m1, ppc_load(data + i + 4));
+            m2 = vec_max(m2, ppc_load(data + i + 8));
+            m3 = vec_max(m3, ppc_load(data + i + 12));
+        }
+        alignas(16) float f[4];
+        ppc_store_aligned(vec_max(vec_max(m0, m1), vec_max(m2, m3)), f);
+        for (float v : f) result = v > result ? v : result;
     }
-    union { __vector float vf; float f[4]; } u;
-    u.vf = max_v;
-    float result = u.f[0];
-    if (u.f[1] > result) result = u.f[1];
-    if (u.f[2] > result) result = u.f[2];
-    if (u.f[3] > result) result = u.f[3];
-    for (; i < n; ++i) {
-        if (data[i] > result) result = data[i];
-    }
+    for (; i < n; ++i) result = data[i] > result ? data[i] : result;
     return result;
 }
 
-// ---- softcap_and_max_f32 ----
+// ---- argmax_f32: index of the first maximum ----
+// Two streaming passes with no vector <-> scalar traffic: a running scalar best
+// per vector costs load-hit-store flushes on every step on the 970.
+static inline int argmax_f32(const float* data, int n) {
+    const float best = max_f32(data, n);
+    const __vector float vb = vec_splats(best);
+    int i = 0;
+    for (; i + 15 < n; i += 16) {
+        const __vector unsigned int e0 = (__vector unsigned int)vec_cmpeq(ppc_load(data + i), vb);
+        const __vector unsigned int e1 = (__vector unsigned int)vec_cmpeq(ppc_load(data + i + 4), vb);
+        const __vector unsigned int e2 = (__vector unsigned int)vec_cmpeq(ppc_load(data + i + 8), vb);
+        const __vector unsigned int e3 = (__vector unsigned int)vec_cmpeq(ppc_load(data + i + 12), vb);
+        if (vec_any_ne(vec_or(vec_or(e0, e1), vec_or(e2, e3)), vec_splats(0u))) break;
+    }
+    for (; i < n; ++i)
+        if (data[i] == best) return i;
+    return 0;
+}
+
+// ---- softcap: logits = tanh(logits / cap) * cap, in place ----
+static inline void softcap_f32(float* data, int n, float cap) {
+    const __vector float inv = vec_splats(1.0f / cap), vc = vec_splats(cap);
+    int i = 0;
+    for (; i + 3 < n; i += 4)
+        ppc_store(vector_tanh_vsx(ppc_load(data + i) * inv) * vc, data + i);
+    for (; i < n; ++i) data[i] = std::tanh(data[i] / cap) * cap;
+}
+static inline int softcap_and_argmax_f32(float* logits, int n, float cap) {
+    softcap_f32(logits, n, cap);
+    return argmax_f32(logits, n);
+}
 static inline float softcap_and_max_f32(float* data, int n, float cap) {
-    float inv_cap = 1.0f / cap;
-    // Handle element 0 separately
-    data[0] = std::tanh(data[0] / cap) * cap;
-    float best_val = data[0];
-
-    int i = 1;
-    for (; i + 3 < n; i += 4) {
-        __vector float v = ppc_load((const float*)(data + i));
-        __vector float z = v * vec_splats(inv_cap);
-        __vector float tanh_z = vector_tanh_vsx(z);
-        __vector float result = tanh_z * vec_splats(cap);
-        ppc_store(result, (float*)(data + i));
-
-        union { __vector float vf; float f[4]; } u;
-        u.vf = result;
-        for (int j = 0; j < 4; ++j) {
-            if (u.f[j] > best_val) best_val = u.f[j];
-        }
-    }
-    for (; i < n; ++i) {
-        data[i] = std::tanh(data[i] / cap) * cap;
-        if (data[i] > best_val) best_val = data[i];
-    }
-    return best_val;
+    softcap_f32(data, n, cap);
+    return max_f32(data, n);
 }
 
 // ---- exp_and_sum_f32 (fast-exp approximation, ~1.5% error) ----

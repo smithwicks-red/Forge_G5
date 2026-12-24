@@ -462,31 +462,50 @@ static inline DotQ8KFn get_dot_q8k_fn(DataType dt) {
 }
 
 // K-quant fused wrappers reuse the format-correct VSX GEMM implementations.
+// All M rows go to the kernel in one call: some engines (Qwen3.5 full
+// attention, LFM2, the llama graph) use the fused entry points for prompts too,
+// and one call per row would bypass the multi-row prefill kernels.
 template <typename GemmFn>
-static inline void fused_ffn_up_gemm_vsx(const float* a, const uint8_t* gate, const uint8_t* up, float* out, int K, int N, GemmFn gemm) {
-    std::vector<float> g(N), u(N);
-    gemm(a, gate, g.data(), 1, K, N);
-    gemm(a, up, u.data(), 1, K, N);
+static inline void fused_ffn_up_gemm_vsx(const float* a, const uint8_t* gate, const uint8_t* up,
+                                         float* out, int K, int N, int M, GemmFn gemm) {
+    const size_t total = (size_t)M * N;
+    std::vector<float> g(total), u(total);
+    gemm(a, gate, g.data(), M, K, N);
+    gemm(a, up, u.data(), M, K, N);
     if (g_ppc_ssm) {
-        silu_mul_f32_vec(g.data(), u.data(), out, N);
+        silu_mul_f32_vec(g.data(), u.data(), out, (int)total);
         return;
     }
-    for (int n = 0; n < N; ++n) out[n] = (g[n] / (1.0f + std::exp(-g[n]))) * u[n];
+    for (size_t n = 0; n < total; ++n) out[n] = (g[n] / (1.0f + std::exp(-g[n]))) * u[n];
 }
 template <typename GemmFn>
-static inline void fused_qkv_gemm_vsx(const float* a, const uint8_t* q, const uint8_t* k, const uint8_t* v, float* oq, float* ok, float* ov, int K, int Nq, int Nk, int Nv, GemmFn gemm) {
-    gemm(a, q, oq, 1, K, Nq); gemm(a, k, ok, 1, K, Nk); gemm(a, v, ov, 1, K, Nv);
+static inline void fused_residual_gemm_vsx(const float* a, const uint8_t* w, const float* r,
+                                           float* o, int K, int N, int M, GemmFn gemm) {
+    std::vector<float> dot((size_t)M * N);
+    gemm(a, w, dot.data(), M, K, N);
+    add_f32_vec(r, dot.data(), o, M * N);
 }
-template <typename GemmFn>
-static inline void fused_residual_gemm_vsx(const float* a, const uint8_t* w, const float* r, float* o, int K, int N, GemmFn gemm) {
-    std::vector<float> dot(N); gemm(a, w, dot.data(), 1, K, N);
-    for (int n = 0; n < N; ++n) o[n] = r[n] + dot[n];
-}
-#define FORGE_VSX_FUSED_K(NAME, GEMM) \
-static inline void gemv_##NAME##_fused_ffn_up_vsx(const float* a, const uint8_t* g, const uint8_t* u, float* o, int K, int N) { fused_ffn_up_gemm_vsx(a,g,u,o,K,N,GEMM); } \
-static inline void gemv_##NAME##_fused_qkv_vsx(const float* a, const uint8_t* q, const uint8_t* k, const uint8_t* v, float* oq, float* ok, float* ov, int K, int Nq, int Nk, int Nv) { fused_qkv_gemm_vsx(a,q,k,v,oq,ok,ov,K,Nq,Nk,Nv,GEMM); } \
-static inline void gemv_##NAME##_ffn_down_residual_vsx(const float* a, const uint8_t* w, const float* r, float* o, int K, int N) { fused_residual_gemm_vsx(a,w,r,o,K,N,GEMM); } \
-static inline void gemv_##NAME##_attn_proj_residual_vsx(const float* a, const uint8_t* w, const float* r, float* o, int K, int N) { fused_residual_gemm_vsx(a,w,r,o,K,N,GEMM); }
+#define FORGE_VSX_FUSED_K(NAME, GEMM)                                                              \
+    static inline void gemv_##NAME##_fused_ffn_up_vsx(const float* a, const uint8_t* g,            \
+                                                      const uint8_t* u, float* o, int K, int N,    \
+                                                      int M) {                                     \
+        fused_ffn_up_gemm_vsx(a, g, u, o, K, N, M, GEMM);                                          \
+    }                                                                                              \
+    static inline void gemv_##NAME##_fused_qkv_vsx(                                                \
+        const float* a, const uint8_t* q, const uint8_t* k, const uint8_t* v, float* oq,           \
+        float* ok, float* ov, int K, int Nq, int Nk, int Nv, int M) {                              \
+        GEMM(a, q, oq, M, K, Nq);                                                                  \
+        GEMM(a, k, ok, M, K, Nk);                                                                  \
+        GEMM(a, v, ov, M, K, Nv);                                                                  \
+    }                                                                                              \
+    static inline void gemv_##NAME##_ffn_down_residual_vsx(                                        \
+        const float* a, const uint8_t* w, const float* r, float* o, int K, int N, int M) {         \
+        fused_residual_gemm_vsx(a, w, r, o, K, N, M, GEMM);                                        \
+    }                                                                                              \
+    static inline void gemv_##NAME##_attn_proj_residual_vsx(                                       \
+        const float* a, const uint8_t* w, const float* r, float* o, int K, int N, int M) {         \
+        fused_residual_gemm_vsx(a, w, r, o, K, N, M, GEMM);                                        \
+    }
 FORGE_VSX_FUSED_K(q2_K, gemm_q2_K_vsx)
 FORGE_VSX_FUSED_K(q3_K, gemm_q3_K_vsx)
 FORGE_VSX_FUSED_K(q4_K, gemm_q4_K_vsx)
