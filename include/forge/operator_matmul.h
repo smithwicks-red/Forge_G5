@@ -199,6 +199,9 @@ TensorPtr dequantize_q4_1_weight(const TensorPtr& q_weight);
 // Dequantize any quantized weight to FP32 (returns original if already FP32)
 TensorPtr dequantize_weight(const TensorPtr& weight);
 
+// Any CPU weight (quantized, FP16, BF16) as FP32; FP32 is returned unchanged.
+TensorPtr weight_to_fp32(const TensorPtr& weight);
+
 // Quantize FP32 weight to Q8_0 / Q4_0 format
 TensorPtr quantize_q8_0_weight(const TensorPtr& fp32_weight);
 TensorPtr quantize_q4_0_weight(const TensorPtr& fp32_weight);

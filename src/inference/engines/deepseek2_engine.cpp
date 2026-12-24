@@ -7,7 +7,6 @@
 #include <stdexcept>
 #include <string>
 
-#include "cpu/common/thread_pool.h"
 #include "cpu/gdn.h"
 #include "forge/inference/layers/yarn_rope.h"
 #include "forge/operators.h"
@@ -119,37 +118,23 @@ Deepseek2Engine::MlaHeads Deepseek2Engine::split_heads(const LayerWeights& lw,
         throw std::runtime_error(where + ": attn_kv_b missing or of unexpected shape");
 
     const DataType dt = kv->dtype();
-    const auto row_fn = dt == DataType::FP32 ? nullptr : get_dequant_row_fn(dt);
-    if (dt != DataType::FP32 && !row_fn)
+    const auto full = ops::weight_to_fp32(kv);
+    if (full->dtype() != DataType::FP32)
         throw std::runtime_error(where + ": unsupported attn_kv_b dtype " + dtype_name(dt));
     const size_t row_bytes = kv->nbytes() / static_cast<size_t>(kv->shape()[0]);
-    uint8_t* base = static_cast<uint8_t*>(kv->data());
-    const bool to_q8 = is_quantized_type(dt) && nope_dim_ % 32 == 0;
-
-    cpu::parallel_for_chunks(H, 1, [&](int h0, int h1) {
-        std::vector<float> rows(static_cast<size_t>(nope_dim_) * L);
-        for (int h = h0; h < h1; ++h) {
-            uint8_t* head = base + static_cast<size_t>(h) * per_head * row_bytes;
-            for (int r = 0; r < nope_dim_; ++r) {
-                float* dst = rows.data() + static_cast<size_t>(r) * L;
-                if (row_fn)
-                    row_fn(head + static_cast<size_t>(r) * row_bytes, dst, L, 0);
-                else
-                    std::memcpy(dst, head + static_cast<size_t>(r) * row_bytes, row_bytes);
-            }
-            auto kb = new_f32(L, nope_dim_);
-            float* k = f32(kb);
+    for (int h = 0; h < H; ++h) {
+        const size_t first = static_cast<size_t>(h) * per_head;
+        const float* key = f32(full) + first * L;
+        auto kb = new_f32(L, nope_dim_);
+        for (int c = 0; c < L; ++c)
             for (int r = 0; r < nope_dim_; ++r)
-                for (int c = 0; c < L; ++c)
-                    k[static_cast<size_t>(c) * nope_dim_ + r] = rows[static_cast<size_t>(r) * L + c];
-            out.kb[h] = kb;
-            out.vb[h] = std::make_shared<Tensor>(
-                Tensor::from_buffer(head + static_cast<size_t>(nope_dim_) * row_bytes, dt,
-                                    {v_dim_, L}, DeviceType::CPU, false));
-        }
-    });
-    if (to_q8)
-        for (auto& kb : out.kb) kb = ops::quantize_q8_0_weight(kb);
+                f32(kb)[static_cast<size_t>(c) * nope_dim_ + r] = key[static_cast<size_t>(r) * L + c];
+        const bool to_q8 = is_quantized_type(dt) && nope_dim_ % 32 == 0;
+        out.kb[h] = to_q8 ? ops::quantize_q8_0_weight(kb) : kb;
+        uint8_t* value = static_cast<uint8_t*>(kv->data()) + (first + nope_dim_) * row_bytes;
+        out.vb[h] = std::make_shared<Tensor>(
+            Tensor::from_buffer(value, dt, {v_dim_, L}, DeviceType::CPU, false));
+    }
     return out;
 }
 

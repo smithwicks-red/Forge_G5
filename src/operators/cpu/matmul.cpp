@@ -58,22 +58,35 @@ TensorPtr dequantize_weight(const TensorPtr& weight) {
     return fp32_weight;
 }
 
-// Scalar fp32 → fp16 conversion (truncation; matches pre-arch-split reference)
+TensorPtr weight_to_fp32(const TensorPtr& weight) {
+    const bool f16 = weight && weight->dtype() == DataType::FP16;
+    if (!f16 && !(weight && weight->dtype() == DataType::BF16))
+        return dequantize_weight(weight);
+    auto out = std::make_shared<Tensor>(DataType::FP32, weight->shape(), DeviceType::CPU);
+    const uint16_t* in = static_cast<const uint16_t*>(weight->data());
+    float* o = static_cast<float*>(out->data());
+    const int64_t row = weight->shape().back();
+    cpu::parallel_for_chunks(static_cast<int>(weight->numel() / row), 64, [&](int r0, int r1) {
+        for (int64_t i = r0 * row; i < r1 * row; ++i)
+            o[i] = f16 ? cpu::wgt_f16_scalar(in[i]) : cpu::wgt_bf16_scalar(in[i]);
+    });
+    return out;
+}
+
+// Scalar fp32 → fp16, rounded to nearest even. Subnormals matter: a Q8_0 block
+// whose largest weight is below 127 * 2^-14 (0.0078) has a subnormal scale, and
+// flushing that to zero erased the block.
 static inline uint16_t fp32_to_fp16_bits(float f) {
     uint32_t x;
     memcpy(&x, &f, sizeof(x));
-    uint32_t sign = (x >> 16) & 0x8000U;
-    int32_t exponent = static_cast<int32_t>((x >> 23) & 0xFF) - 127 + 15;
-    uint32_t mantissa = (x >> 13) & 0x3FFU;
-
-    if (exponent <= 0) {
-        // Zero or subnormal — round to zero for simplicity
-        return static_cast<uint16_t>(sign);
-    } else if (exponent >= 0x1F) {
-        // Overflow to infinity
-        return static_cast<uint16_t>(sign | 0x7C00U);
-    }
-    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exponent) << 10) | mantissa);
+    const uint32_t sign = (x >> 16) & 0x8000U;
+    const float a = std::fabs(f);
+    if (!(a < 65520.0f)) return static_cast<uint16_t>(sign | (a != a ? 0x7E00U : 0x7C00U));
+    if (a < 6.103515625e-05f)  // 2^-14: units of 2^-24; 1024 carries into the first normal
+        return static_cast<uint16_t>(sign | static_cast<uint32_t>(std::nearbyint(a * 16777216.0f)));
+    x &= 0x7FFFFFFFU;
+    const uint32_t odd = (x >> 13) & 1U;
+    return static_cast<uint16_t>(sign | ((x - 0x38000000U + 0xFFFU + odd) >> 13));
 }
 
 // Type-specific dequantize: Q4_0 weight tensor → FP32

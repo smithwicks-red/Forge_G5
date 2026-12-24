@@ -426,6 +426,10 @@ bool GgufModel::load(const std::string& path) {
             offset += 8;
             tensor_infos[i].dims[d] = static_cast<int64_t>(dim);
         }
+        // llama.cpp writes every tensor with 4 dimensions since late 2026; drop the
+        // padding so that shapes read as they do from older files.
+        auto& dims = tensor_infos[i].dims;
+        while (ndim == 4 && dims.size() > 1 && dims.back() == 1) dims.pop_back();
 
         uint32_t dtype_val;
         rd(dtype_val, offset);
