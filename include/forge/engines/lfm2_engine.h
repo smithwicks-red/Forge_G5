@@ -57,6 +57,11 @@ private:
     struct ConvStateEntry {
         TensorPtr state;
         int64_t next_pos = 0;
+        // Last kConvHistRows conv inputs (row for position p at p % kConvHistRows),
+        // so a short rewind (speculative decoding dropping rejected tokens) can
+        // rebuild the window instead of restarting from zeros. CPU path only.
+        std::vector<float> hist;
+        int64_t hist_from = 0;  // hist holds positions [hist_from, next_pos)
         bool valid = false;
     };
     float* conv_state(int seq_id, int layer_idx, int64_t start_pos, int seq_len, DeviceType dev,

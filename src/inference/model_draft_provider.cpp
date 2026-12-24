@@ -11,6 +11,7 @@
 #include "forge/engine.h"
 #include "forge/gguf_model.h"
 #include "forge/inference/forward_request.h"
+#include "forge/inference/layers/qwen35_recurrent_memory.h"
 #include "forge/kv_cache.h"
 #include "forge/logger.h"
 #include "forge/model.h"
@@ -73,6 +74,9 @@ struct ModelDraftProvider::Impl {
     int vocab_size = 0;
     float p_min = 0.0f;
     int64_t committed_len = 0;
+    // Candidates fed to the draft model since the confirmed prefix; their KV rows
+    // (and recurrent updates) are kept if the target accepts them.
+    std::vector<int32_t> fed;
     bool draft_active = false;
     bool valid = false;
     // Logits predicting the token right after the confirmed prefix
@@ -123,6 +127,7 @@ struct ModelDraftProvider::Impl {
         sampler.clear_history();
         committed_len = 0;
         draft_active = false;
+        fed.clear();
         pending_logits.clear();
     }
 
@@ -155,12 +160,37 @@ struct ModelDraftProvider::Impl {
         return logits;
     }
 
-    void abort_draft() {
-        if (draft_active && ctx->engine()->kv_cache()) {
-            ctx->engine()->kv_cache()->rollback(committed_len);
+    // Recurrent draft models (Qwen3.5) also have to forget rejected tokens.
+    void start_draft() {
+        fed.clear();
+        draft_active = true;
+        if (auto* rmem = ctx->engine()->recurrent_memory()) {
+            if (rmem->tentative_supported())
+                rmem->begin_tentative(0);
+            else
+                rmem->snapshot(0);
         }
-        draft_active = false;
     }
+
+    // Keep the first n_keep fed candidates, drop the rest. Returns how many
+    // were kept (0 when a recurrent model can only go back to the prefix).
+    int end_draft(int n_keep) {
+        if (!draft_active) return 0;
+        draft_active = false;
+        if (auto* rmem = ctx->engine()->recurrent_memory()) {
+            if (rmem->tentative_supported()) {
+                rmem->commit_tentative(0, n_keep);
+            } else {
+                rmem->rollback(0);
+                n_keep = 0;
+            }
+        }
+        if (auto* kv = ctx->engine()->kv_cache()) kv->rollback(committed_len + n_keep);
+        fed.clear();
+        return n_keep;
+    }
+
+    void abort_draft() { end_draft(0); }
 };
 
 ModelDraftProvider::ModelDraftProvider(const SpeculativeConfig& spec,
@@ -187,7 +217,7 @@ std::vector<int32_t> ModelDraftProvider::draft(int32_t last_token, int n_draft) 
     if (!valid() || n_draft <= 0) return result;
 
     impl_->abort_draft();
-    impl_->draft_active = true;
+    impl_->start_draft();
 
     // Invariant: draft KV == confirmed prefix [0, committed_len), and
     // pending_logits predicts the token at committed_len. The first candidate
@@ -195,6 +225,7 @@ std::vector<int32_t> ModelDraftProvider::draft(int32_t last_token, int n_draft) 
     // already the last row of the confirmed prefix).
     constexpr int kVocabRow = 1;
     const float* row = impl_->pending_logits.data();
+    TensorPtr last_logits;
     for (int i = 0; i < n_draft; ++i) {
         if (!row) {
             impl_->abort_draft();
@@ -209,12 +240,18 @@ std::vector<int32_t> ModelDraftProvider::draft(int32_t last_token, int n_draft) 
             static_cast<int32_t>(impl_->sampler.sample_ptr(row, impl_->vocab_size));
         result.push_back(next);
 
+        // The last candidate is not fed: nothing is predicted from it, and
+        // accept() feeds it if the target confirms it.
+        if (i + 1 == n_draft) break;
+
         // Feed the candidate to get logits for the following position.
         auto logits = impl_->feed_one(next, impl_->committed_len + i);
         if (!logits || logits->shape()[0] < kVocabRow) {
             impl_->abort_draft();
             return {};
         }
+        impl_->fed.push_back(next);
+        last_logits = logits;  // row points into it
         row = static_cast<const float*>(logits->data());
     }
 
@@ -225,15 +262,22 @@ std::vector<int32_t> ModelDraftProvider::draft(int32_t last_token, int n_draft) 
 void ModelDraftProvider::accept(const std::vector<int32_t>& tokens) {
     if (!valid() || tokens.empty()) return;
 
-    // Discard every speculative row so the draft KV returns to the confirmed
-    // prefix before replaying target-confirmed tokens.
-    impl_->abort_draft();
+    // Candidates that were fed and then confirmed are already in the draft
+    // model's state; only what follows them has to be computed.
+    size_t match = 0;
+    while (match < impl_->fed.size() && match < tokens.size() &&
+           impl_->fed[match] == tokens[match])
+        ++match;
+    if (match == tokens.size()) --match;  // pending_logits needs the last row
+    const int kept = impl_->end_draft(static_cast<int>(match));
+    impl_->committed_len += kept;
 
-    if (!impl_->feed(tokens, impl_->committed_len)) {
+    const std::vector<int32_t> rest(tokens.begin() + kept, tokens.end());
+    if (!impl_->feed(rest, impl_->committed_len)) {
         impl_->valid = false;
         return;
     }
-    impl_->committed_len += static_cast<int64_t>(tokens.size());
+    impl_->committed_len += static_cast<int64_t>(rest.size());
 }
 
 void ModelDraftProvider::reset() {

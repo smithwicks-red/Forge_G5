@@ -190,6 +190,19 @@ static inline void gdn_flush_vec(float* S, int n, const float* k, const float* d
     }
 }
 
+// One recorded token: S = S * g + k d^T (see Qwen35RecurrentMemory's journal).
+static inline void gdn_replay_vec(float* S, int n, float g, const float* k, const float* d) {
+    const __vector float nz = vec_splats(-0.0f), vg = vec_splats(g);
+    for (int j = 0; j < n; ++j) {
+        float* r = S + (size_t)j * n;
+        const __vector float kj = ppc_splat_f32_at(k + j);
+        for (int i = 0; i < n; i += 4)
+            ppc_store_aligned(vec_madd(kj, ppc_load_aligned(d + i),
+                                       vec_madd(ppc_load_aligned(r + i), vg, nz)),
+                              r + i);
+    }
+}
+
 static inline bool gdn_vec_ok(const float* state, int head_k_dim, int head_v_dim) {
     return g_ppc_ssm && head_k_dim == head_v_dim && head_v_dim <= 512 && head_v_dim % 4 == 0 &&
            (reinterpret_cast<uintptr_t>(state) & 15) == 0;
@@ -197,8 +210,8 @@ static inline bool gdn_vec_ok(const float* state, int head_k_dim, int head_v_dim
 
 // All tokens of one head: the state stays in the L2 cache for the whole prompt
 // instead of being streamed from memory once per token. q/k/v/o advance by
-// their stride per token, gate/beta by ab_stride. post(s, o) runs after each
-// token's output row is written.
+// their stride per token, gate/beta by ab_stride. After each token's output row
+// is written, post(s, o, k, delta, decay) runs with that token's state update.
 template <typename Post>
 static inline void gdn_head_run(float* S, int n, int seq_len, const float* q, const float* k,
                                 size_t qk_stride, const float* v, size_t v_stride,
@@ -219,7 +232,7 @@ static inline void gdn_head_run(float* S, int n, int seq_len, const float* q, co
             delta[i] = (v[i] - sk[i]) * b;
             o[i] = (sq[i] + delta[i] * kq) * scale;
         }
-        post(s, o);
+        post(s, o, k, delta, g);
         kp = k;
         q += qk_stride;
         k += qk_stride;

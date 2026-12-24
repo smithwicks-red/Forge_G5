@@ -266,7 +266,7 @@ void NgramModProvider::reset() {
 SpecVerifyResult verify_draft_tokens(
     const float* logits_all, int vocab_size,
     const std::vector<int32_t>& draft_tokens,
-    Sampler& sampler, const SpeculativeConfig& config) {
+    Sampler& sampler, const SpeculativeConfig& config, bool probe_ranks) {
     (void)config;
 
     SpecVerifyResult result;
@@ -324,7 +324,8 @@ SpecVerifyResult verify_draft_tokens(
             // This must rank the drafted token inside the TARGET's row, not the
             // target's own sampled token inside the target's row -- the latter is
             // the argmax by construction and reports a meaningless "#1" always.
-            rank_and_prob(i, draft_tokens[i]);
+            // Two passes over the vocabulary with a double exp: only on request.
+            if (probe_ranks) rank_and_prob(i, draft_tokens[i]);
             result.draft_rank_of_truth = draft_rank_probe_;
             result.draft_prob_of_truth = draft_prob_probe_;
             return result;

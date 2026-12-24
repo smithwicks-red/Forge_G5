@@ -105,6 +105,10 @@ public:
 
 private:
     int fd_ = -1;
+    // Fill dst (mapped_size_ bytes, zeroed) with the tensor payloads at their
+    // file offsets, in host byte order. Used when the file's order differs.
+    bool read_and_convert(uint8_t* dst) const;
+
     void* mapped_data_ = nullptr;
     size_t mapped_size_ = 0;
     // File byte order differs from the host's (a little-endian GGUF on a

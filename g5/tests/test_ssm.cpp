@@ -54,7 +54,7 @@ static void gdn(int n, int T) {
     const float scale = 1.f / std::sqrt((float)n);
     int posts = 0;
     gdn_head_run(s0, n, T, q.data(), k.data(), n, v.data(), n, a.data(), b.data(), 1, o.data(), n,
-                 scale, [&](int, float*) { posts++; });
+                 scale, [&](int, float*, const float*, const float*, float) { posts++; });
     std::vector<float> sk(n), sq(n), d(n);
     for (int t = 0; t < T; ++t) {
         const float g = std::exp(a[t]);

@@ -1,3 +1,5 @@
+#include <cstring>
+#include <cmath>
 #include "forge/inference/layers/qwen35_recurrent_memory.h"
 
 #include <algorithm>
@@ -111,6 +113,7 @@ Qwen35RecurrentMemory::PerSeqState& Qwen35RecurrentMemory::ensure_seq(int seq_id
 
     PerSeqState seq;
     seq.cpu.assign(num_layers_, CpuState{});
+    seq.journal.assign(num_layers_, LayerJournal{});
     for (int s = 0; s < kSnapshotSlots; ++s)
         seq.cpu_snap[s].assign(num_layers_, CpuState{});
 #ifdef USE_CUDA
@@ -123,11 +126,8 @@ Qwen35RecurrentMemory::PerSeqState& Qwen35RecurrentMemory::ensure_seq(int seq_id
     for (int layer_idx : linear_layer_idx_) {
         seq.cpu[layer_idx].conv_state.assign(conv_state_size, 0.0f);
         seq.cpu[layer_idx].ssm_state.assign(state_size, 0.0f);
-        // 快照 CPU 缓冲与活跃缓冲同大小, 内容在 snapshot() 时写入。
-        for (int s = 0; s < kSnapshotSlots; ++s) {
-            seq.cpu_snap[s][layer_idx].conv_state.assign(conv_state_size, 0.0f);
-            seq.cpu_snap[s][layer_idx].ssm_state.assign(state_size, 0.0f);
-        }
+        // Snapshot buffers are allocated by the first snapshot() (48 MB per
+        // slot on the 4B model, unused without speculative decoding).
 #ifdef USE_CUDA
         cudaMalloc(&seq.dev[layer_idx].conv_state, conv_state_size * sizeof(float));
         cudaMalloc(&seq.dev[layer_idx].ssm_state, state_size * sizeof(float));
@@ -167,6 +167,7 @@ float* Qwen35RecurrentMemory::ssm_state_gpu(int seq_id, int layer_idx) {
 void Qwen35RecurrentMemory::snapshot(int seq_id, int slot) {
     if (slot < 0 || slot >= kSnapshotSlots)
         return;
+    flush_journal(seq_id);
     auto& seq = ensure_seq(seq_id);
     for (int layer_idx : linear_layer_idx_) {
         seq.cpu_snap[slot][layer_idx].conv_state = seq.cpu[layer_idx].conv_state;
@@ -199,6 +200,8 @@ void Qwen35RecurrentMemory::rollback(int seq_id, int slot) {
     auto& seq = it->second;
     if (!seq.snap_valid[slot])
         return;  // 该槽从未 snapshot 过 -> no-op
+    for (auto& j : seq.journal) j = LayerJournal{};
+    seq.tentative = false;
     for (int layer_idx : linear_layer_idx_) {
         seq.cpu[layer_idx].conv_state = seq.cpu_snap[slot][layer_idx].conv_state;
         seq.cpu[layer_idx].ssm_state = seq.cpu_snap[slot][layer_idx].ssm_state;
@@ -223,6 +226,8 @@ void Qwen35RecurrentMemory::reset_seq(int seq_id) {
     if (it == seqs_.end())
         return;
     auto& seq = it->second;
+    for (auto& j : seq.journal) j = LayerJournal{};
+    seq.tentative = false;
     for (int layer_idx : linear_layer_idx_) {
         std::fill(seq.cpu[layer_idx].conv_state.begin(), seq.cpu[layer_idx].conv_state.end(), 0.0f);
         std::fill(seq.cpu[layer_idx].ssm_state.begin(), seq.cpu[layer_idx].ssm_state.end(), 0.0f);
@@ -240,6 +245,58 @@ void Qwen35RecurrentMemory::reset_seq(int seq_id) {
 #endif
     for (int s = 0; s < kSnapshotSlots; ++s)
         seq.snap_valid[s] = false;  // 状态已清空, 所有槽快照失效
+}
+
+void Qwen35RecurrentMemory::begin_tentative(int seq_id) {
+    ensure_seq(seq_id).tentative = true;
+}
+
+void Qwen35RecurrentMemory::commit_tentative(int seq_id, int n_keep) {
+    auto& seq = ensure_seq(seq_id);
+    if (!seq.tentative)
+        return;
+    seq.tentative = false;
+    for (int layer_idx : linear_layer_idx_) {
+        auto& j = seq.journal[layer_idx];
+        j.kept = std::min(j.tokens.size(), j.kept + static_cast<size_t>(std::max(0, n_keep)));
+        j.tokens.resize(j.kept);
+    }
+}
+
+bool Qwen35RecurrentMemory::tentative(int seq_id) {
+    return ensure_seq(seq_id).tentative;
+}
+
+Qwen35RecurrentMemory::LayerJournal& Qwen35RecurrentMemory::journal(int seq_id, int layer_idx) {
+    return ensure_seq(seq_id).journal[layer_idx];
+}
+
+void Qwen35RecurrentMemory::flush_journal(int seq_id) {
+    auto& seq = ensure_seq(seq_id);
+    const int n = dims_.head_v_dim, hk = dims_.num_k_heads(), channels = dims_.conv_channels;
+    const int rows = dims_.d_conv - 1;
+    for (int layer_idx : linear_layer_idx_) {
+        auto& j = seq.journal[layer_idx];
+        float* conv = seq.cpu[layer_idx].conv_state.data();
+        for (size_t t = 0; t < j.kept; ++t) {
+            const auto& tok = j.tokens[t];
+            for (int hv = 0; hv < dims_.num_v_heads(); ++hv) {
+                float* S = seq.cpu[layer_idx].ssm_state.data() + (size_t)hv * n * n;
+                const float* k = tok.k.data() + (size_t)(hv % hk) * dims_.head_k_dim();
+                const float* d = tok.delta.data() + (size_t)hv * n;
+                for (int r = 0; r < n; ++r)
+                    for (int i = 0; i < n; ++i) {
+                        const float decayed = S[(size_t)r * n + i] * tok.decay[hv];
+                        S[(size_t)r * n + i] = std::fma(k[r], d[i], decayed);
+                    }
+            }
+            std::memmove(conv, conv + channels, (size_t)(rows - 1) * channels * sizeof(float));
+            std::memcpy(conv + (size_t)(rows - 1) * channels, tok.conv_x.data(),
+                        channels * sizeof(float));
+        }
+        j.tokens.erase(j.tokens.begin(), j.tokens.begin() + j.kept);
+        j.kept = 0;
+    }
 }
 
 void Qwen35RecurrentMemory::reset() {

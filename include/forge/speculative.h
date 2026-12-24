@@ -200,6 +200,11 @@ public:
     // accept() even when it was not the drafter (e.g. n-gram pools).
     virtual bool is_global() const { return false; }
 
+    // True if the prefill-sampled first token should be passed to accept()
+    // right after begin(). Providers that rebuild the confirmed stream from
+    // begin()/accept() alone would otherwise miss that token for good.
+    virtual bool wants_first_token() const { return false; }
+
     // ---- Target hidden-state handoff (DFlash / DSPark) ----
     //
     // Cross-attention drafters (DFlash/DSPark) build their incremental context
@@ -252,6 +257,7 @@ public:
     void reset() override;
     const char* name() const override { return "ngram"; }
     bool is_global() const override { return true; }
+    bool wants_first_token() const override { return true; }
 
 private:
     // Rolling FNV-1a hash for a token window [ptr, ptr+len).
@@ -282,6 +288,7 @@ public:
     void reset() override;
     const char* name() const override { return "ngram-mod"; }
     bool is_global() const override { return true; }
+    bool wants_first_token() const override { return true; }
 
 private:
     // LCG hash matching llama.cpp common_ngram_mod::idx
@@ -333,6 +340,7 @@ public:
     void accept(const std::vector<int32_t>& tokens) override;
     void reset() override;
     const char* name() const override { return "model"; }
+    bool wants_first_token() const override { return true; }
 
 private:
     struct Impl;
@@ -354,6 +362,6 @@ private:
 SpecVerifyResult verify_draft_tokens(
     const float* logits_all, int vocab_size,
     const std::vector<int32_t>& draft_tokens,
-    Sampler& sampler, const SpeculativeConfig& config);
+    Sampler& sampler, const SpeculativeConfig& config, bool probe_ranks = false);
 
 }  // namespace forge

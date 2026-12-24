@@ -63,7 +63,7 @@ public:
     bool has_providers() const { return !providers_.empty(); }
 
     // Call once per generation after prompt prefill. Resets stats and provider state.
-    void begin_generation(const std::vector<int32_t>& prompt);
+    void begin_generation(const std::vector<int32_t>& prompt, int32_t first_token = -1);
 
     // Run one speculation cycle. Returns speculated=false to request fallback.
     StepOutput step(const StepInput& in);

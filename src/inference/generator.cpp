@@ -407,7 +407,8 @@ GenerationResult Generator::generate(const std::vector<int32_t>& prompt_tokens,
 
     // ---- Decode phase (speculative decoding via SpeculativeExecutor) ----
     if (spec_executor_) {
-        spec_executor_->begin_generation(prompt_tokens);
+        spec_executor_->begin_generation(
+            prompt_tokens, result.token_ids.empty() ? -1 : result.token_ids.back());
     }
 
     // Prefill already sampled and emitted one token, so the decode loop supplies

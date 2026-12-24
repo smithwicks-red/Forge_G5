@@ -12,6 +12,9 @@
 #include "forge/operators.h"
 #include "forge/perf_profiler.h"
 
+#if defined(USE_ALTIVEC)
+#    include "cpu/arch/ppc64/ssm_kernels.h"
+#endif
 #ifdef USE_CUDA
 #include <cuda_runtime.h>
 #endif
@@ -27,6 +30,14 @@ Qwen35Engine::Qwen35Engine(Model& model, InferenceContext& ctx)
         throw std::runtime_error("Qwen35Engine: failed to initialize weights");
     }
     recurrent_memory_.init(model_.config(), weights_);
+#if defined(USE_ALTIVEC)
+    {
+        const auto& d = recurrent_memory_.dims();
+        recurrent_memory_.set_tentative_supported(
+            cpu::conv1d_vec_ok(d.conv_channels, d.d_conv) &&
+            cpu::gdn_vec_ok(nullptr, d.head_k_dim(), d.head_v_dim));
+    }
+#endif
     graph_runtime_.set_recurrent_memory(&recurrent_memory_);
     init_mtp();
 }

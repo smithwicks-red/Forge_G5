@@ -1,6 +1,7 @@
 #include "forge/engines/lfm2_engine.h"
 
 #include <cmath>
+#include <algorithm>
 #include <cstring>
 #include <stdexcept>
 
@@ -20,6 +21,10 @@
 #endif
 
 namespace forge {
+
+namespace {
+constexpr int kConvHistRows = 40;  // state rows + the longest expected rewind
+}  // namespace
 
 // =========================================================================
 // Construction / lifecycle
@@ -150,7 +155,19 @@ float* Lfm2Engine::conv_state(int seq_id, int layer_idx, int64_t start_pos, int 
                                                    std::vector<int64_t>{state_rows, hidden_dim},
                                                    dev);
         }
+        const int64_t need_from = std::max<int64_t>(0, start_pos - state_rows);
+        const bool rewind = entry.valid && dev == DeviceType::CPU && !entry.hist.empty() &&
+                            start_pos < entry.next_pos && need_from >= entry.hist_from;
         entry.state->zero_();
+        if (rewind) {
+            float* st = static_cast<float*>(entry.state->data());
+            for (int64_t p = need_from; p < start_pos; ++p)
+                std::memcpy(st + (p - (start_pos - state_rows)) * hidden_dim,
+                            entry.hist.data() + (p % kConvHistRows) * hidden_dim,
+                            hidden_dim * sizeof(float));
+        } else {
+            entry.hist_from = start_pos;
+        }
         entry.valid = true;
     }
     entry.next_pos = start_pos + seq_len;
@@ -190,6 +207,14 @@ TensorPtr Lfm2Engine::shortconv_cpu(const TensorPtr& normed, const LayerExecutio
     auto y = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{T, H}, DeviceType::CPU);
     float* state = conv_state(lctx.seq_id(), lctx.layer_idx, lctx.start_pos(), T, DeviceType::CPU,
                               SR, H);
+    {
+        auto& entry = conv_states_[lctx.seq_id()][static_cast<size_t>(lctx.layer_idx)];
+        entry.hist.resize(static_cast<size_t>(kConvHistRows) * H);
+        for (int s = std::max(0, T - kConvHistRows); s < T; ++s)
+            std::memcpy(entry.hist.data() + ((lctx.start_pos() + s) % kConvHistRows) * H,
+                        bx_data + static_cast<size_t>(s) * H, H * sizeof(float));
+        entry.hist_from = std::max(entry.hist_from, entry.next_pos - kConvHistRows);
+    }
     // Weight layout [H, KW] (weight[c * KW + k]) — identical to the qwen35 GDN
     // conv; the state slides forward in place.
     Qwen35LinearAttention::conv1d_cpu(bx_data, static_cast<const float*>(lw.shortconv_conv()->data()),

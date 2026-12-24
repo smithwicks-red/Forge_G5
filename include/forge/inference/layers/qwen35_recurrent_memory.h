@@ -77,6 +77,34 @@ public:
     void rollback(int seq_id, int slot = 0);
     void reset_seq(int seq_id);
 
+    // ---- tentative forwards (speculative verify/draft without copying state) ----
+    // Between begin_tentative() and commit_tentative(n) the layer code leaves the
+    // stored state untouched: it records each token's update instead, so keeping
+    // the first n tokens and dropping the rest needs no snapshot copy and no
+    // second forward. Kept updates are applied when the layer next runs.
+    // Only the AltiVec layer code implements this (set_tentative_supported);
+    // other paths keep using snapshot()/rollback().
+    struct TentativeToken {
+        // Rank-1 update of the Gated Delta Net state, all heads:
+        // S = S * exp(gate[hv]) + k[hv % H_k] delta[hv]^T
+        std::vector<float> k;       // [num_k_heads * head_k_dim]
+        std::vector<float> delta;   // [num_v_heads * head_v_dim]
+        std::vector<float> decay;   // [num_v_heads], already exponentiated
+        std::vector<float> conv_x;  // [conv_channels], conv1d input row
+    };
+    struct LayerJournal {
+        std::vector<TentativeToken> tokens;
+        size_t kept = 0;  // tokens[0, kept) are confirmed, waiting to be applied
+    };
+    bool tentative_supported() const { return tentative_supported_; }
+    void set_tentative_supported(bool on) { tentative_supported_ = on; }
+    void begin_tentative(int seq_id);
+    void commit_tentative(int seq_id, int n_keep);
+    bool tentative(int seq_id);
+    LayerJournal& journal(int seq_id, int layer_idx);
+    // Apply confirmed updates now (before anything reads the state directly).
+    void flush_journal(int seq_id);
+
 private:
     struct CpuState {
         std::vector<float> conv_state;  // [(d_conv-1) * conv_channels]
@@ -96,6 +124,8 @@ private:
         std::vector<CpuState> cpu_snap[kSnapshotSlots];
         std::vector<DeviceState> dev_snap[kSnapshotSlots];
         bool snap_valid[kSnapshotSlots] = {};
+        std::vector<LayerJournal> journal;
+        bool tentative = false;
     };
 
     PerSeqState& ensure_seq(int seq_id);
@@ -105,6 +135,7 @@ private:
     std::vector<int> linear_layer_idx_;  // 只对 LinearAttention 层持有真实缓冲
     std::unordered_map<int, PerSeqState> seqs_;
     bool initialized_ = false;
+    bool tentative_supported_ = false;
 };
 
 }  // namespace forge

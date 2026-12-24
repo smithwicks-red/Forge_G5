@@ -121,4 +121,16 @@ static inline int forge_close(int fd) {
 static inline ssize_t forge_read(int fd, void* buf, size_t count) {
     return read(fd, buf, count);
 }
+static inline ssize_t forge_pread(int fd, void* buf, size_t count, off_t off) {
+    return pread(fd, buf, count, off);
+}
+// Zero-filled private memory, released with forge_munmap(). NULL on failure.
+static inline void* forge_map_anon(size_t l) {
+#ifdef MAP_ANON
+    void* p = mmap(nullptr, l, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+#else
+    void* p = mmap(nullptr, l, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#endif
+    return p == MAP_FAILED ? nullptr : p;
+}
 #endif

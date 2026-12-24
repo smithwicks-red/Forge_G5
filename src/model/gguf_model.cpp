@@ -1,6 +1,7 @@
 #include "forge/gguf_model.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -476,7 +477,31 @@ bool GgufModel::load(const std::string& path) {
     // Bring the tensor payloads to host byte order. The mapping is private, so
     // this only writes this process's copy-on-write pages, never the file; the
     // tensors are then used zero-copy exactly as on a matching host.
-    if (file_swapped_) {
+    //
+    // Every tensor page gets written, so on POSIX the payload is read() into
+    // private memory and converted chunk by chunk while it is still in cache.
+    // Converting the mapping in place would instead take a copy-on-write fault
+    // for each 4 KB page (660,000 of them for a 2.7 GB model).
+    // FORGE_GGUF_READ=0 converts in place; so does a failed allocation.
+    bool converted_by_read = false;
+#ifndef _WIN32
+    const char* read_env = std::getenv("FORGE_GGUF_READ");
+    if (file_swapped_ && !(read_env && read_env[0] == '0')) {
+        void* buf = forge_map_anon(mapped_size_);
+        if (buf) {
+            if (!read_and_convert(static_cast<uint8_t*>(buf))) {
+                forge_munmap(buf, mapped_size_);
+                LOG_ERROR("GGUF: cannot read or convert the tensor data of " + path);
+                close();
+                return false;
+            }
+            forge_munmap(mapped_data_, mapped_size_);
+            mapped_data_ = buf;
+            converted_by_read = true;
+        }
+    }
+#endif
+    if (file_swapped_ && !converted_by_read) {
         if (forge_mprotect_rw(mapped_data_, mapped_size_) != 0) {
             LOG_ERROR("GGUF: cannot make the mapping writable to convert byte order: " + path);
             close();
@@ -734,6 +759,44 @@ std::vector<int64_t> GgufModel::get_tensor_shape(const std::string& name) const 
         return {};
     return tensors_[it->second].shape;
 }
+
+#ifndef _WIN32
+bool GgufModel::read_and_convert(uint8_t* dst) const {
+    constexpr size_t kChunk = 512 * 1024;  // stays in the L2 cache while converted
+    uint64_t converted = 0;
+    for (const auto& lt : tensors_) {
+        const size_t unit = byteswap_unit_bytes(lt.dtype);
+        if (unit == 0 || lt.file_offset < 0 || lt.data_size < 0 ||
+            static_cast<uint64_t>(lt.file_offset) + static_cast<uint64_t>(lt.data_size) >
+                mapped_size_) {
+            LOG_ERROR("GGUF: cannot convert tensor '" + lt.name + "' (" + dtype_name(lt.dtype) +
+                      ") to host byte order");
+            return false;
+        }
+        const size_t total = static_cast<size_t>(lt.data_size);
+        const size_t step = kChunk / unit * unit;
+        for (size_t pos = 0; pos < total; pos += step) {
+            const size_t want = std::min(step, total - pos);
+            uint8_t* p = dst + lt.file_offset + pos;
+            for (size_t got = 0; got < want;) {
+                const ssize_t n = forge_pread(fd_, p + got, want - got,
+                                              static_cast<off_t>(lt.file_offset + pos + got));
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) {
+                    LOG_ERROR("GGUF: short read in tensor '" + lt.name + "'");
+                    return false;
+                }
+                got += static_cast<size_t>(n);
+            }
+            if (!byteswap_tensor_data(lt.dtype, p, want)) return false;
+        }
+        converted += total;
+    }
+    LOG_INFO("GGUF: read and converted " + std::to_string(converted / (1024 * 1024)) + " MB of " +
+             (kHostBigEndian ? "little" : "big") + "-endian tensor data to host order");
+    return true;
+}
+#endif
 
 bool GgufModel::mlock_mmap() {
     if (!mapped_data_ || mapped_size_ == 0)

@@ -167,7 +167,9 @@ int adaptive_draft_target(double accept_len_ewma, int cur, int max_draft, double
     return cur;
 }
 
-void SpeculativeExecutor::begin_generation(const std::vector<int32_t>& prompt) {
+// first_token: the token sampled from the prefill logits, already emitted.
+void SpeculativeExecutor::begin_generation(const std::vector<int32_t>& prompt,
+                                           int32_t first_token) {
     stats_.reset();
     {
         const char* e = std::getenv("FORGE_SPEC_PROBE_RANK");
@@ -183,6 +185,8 @@ void SpeculativeExecutor::begin_generation(const std::vector<int32_t>& prompt) {
     for (auto& p : providers_) {
         p->reset();
         p->begin(prompt);
+        if (first_token >= 0 && p->wants_first_token())
+            p->accept({first_token});
     }
     if (provider_) {
         provider_->reset();
@@ -306,8 +310,7 @@ SpeculativeExecutor::StepOutput SpeculativeExecutor::step(const StepInput& in) {
             }
         }
         if (drafts.empty()) {
-            LOG_WARN(std::string("SpecExecutor: fallback no-draft (provider0=") +
-                     providers_[0]->name() + ")");
+            // Normal for n-gram lookup on fresh text; counted in --spec-stats.
             ++stats_.n_fallback_steps;
             ++stats_.n_fb_no_draft;
             return out;
@@ -337,7 +340,12 @@ SpeculativeExecutor::StepOutput SpeculativeExecutor::step(const StepInput& in) {
     // 2.3: speculative 部分拒绝 draft 时回滚 recurrent (SSM) 状态, 与 KV
     // rollback 语义对齐。快照保存在 draft 验证前, spec 路径 seq_id 恒为 0。
     auto* rmem = engine->recurrent_memory();
-    if (rmem)
+    // Where the layer code can record updates instead of storing them, partial
+    // acceptance needs neither the state copy nor the replay forward.
+    const bool tentative = rmem && rmem->tentative_supported();
+    if (tentative)
+        rmem->begin_tentative(0);
+    else if (rmem)
         rmem->snapshot(0);
 
     // The verify forward already produces the DFlash/DSPark encoder input (the
@@ -384,7 +392,9 @@ SpeculativeExecutor::StepOutput SpeculativeExecutor::step(const StepInput& in) {
         LOG_WARN("SpeculativeExecutor: verify forward failed, falling back to plain decode");
         ++stats_.n_fallback_steps;
         ++stats_.n_fb_verify_fail;
-        if (rmem)
+        if (tentative)
+            rmem->commit_tentative(0, 0);
+        else if (rmem)
             rmem->rollback(0);
         return out;
     }
@@ -395,8 +405,12 @@ SpeculativeExecutor::StepOutput SpeculativeExecutor::step(const StepInput& in) {
     SpecVerifyResult vr;
     {
         PERF_SCOPE("speculative/verify_accept");
-        vr = verify_draft_tokens(logits_data, vocab_size, drafts, sampler_, cfg_);
+        vr = verify_draft_tokens(logits_data, vocab_size, drafts, sampler_, cfg_,
+                                 stats_.probe_ranks);
     }
+
+    if (tentative)
+        rmem->commit_tentative(0, vr.n_accepted + 1);
 
     if (stats_.probe_ranks && vr.draft_rank_of_truth >= 0)
         stats_.record_truth_rank(vr.draft_rank_of_truth, vr.draft_prob_of_truth);
@@ -426,7 +440,7 @@ SpeculativeExecutor::StepOutput SpeculativeExecutor::step(const StepInput& in) {
         if (kv)
             kv->rollback(in.pos + vr.n_accepted + 1);
         // recurrent 状态回到 draft 前快照, 再重放已接受 token 推进到接受点。
-        if (rmem) {
+        if (rmem && !tentative) {
             rmem->rollback(0);
             {
                 PERF_SCOPE("speculative/replay");

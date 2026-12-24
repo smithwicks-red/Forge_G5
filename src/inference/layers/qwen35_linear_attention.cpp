@@ -308,6 +308,22 @@ TensorPtr Qwen35LinearAttention::apply_cpu(const TensorPtr& normed,
         }
         const float* x = static_cast<const float*>(qkv_mixed->data());
         float* cstate = memory_.conv_state_cpu(seq_id, layer_idx);
+        // Speculative forwards: apply what the last round confirmed, then run on
+        // copies and record this round's updates instead of storing them.
+        auto& journal = memory_.journal(seq_id, layer_idx);
+        const bool tentative = memory_.tentative(seq_id);
+        const size_t kept = journal.kept;
+        for (size_t t = 0; t < kept; ++t)
+            cpu::conv1d_advance_state(journal.tokens[t].conv_x.data(), cstate, 1, conv_channels,
+                                      d_conv);
+        std::vector<float> cstate_tmp;
+        if (tentative) {
+            cstate_tmp.assign(cstate, cstate + (size_t)(d_conv - 1) * conv_channels);
+            cstate = cstate_tmp.data();
+            for (size_t t = kept; t < journal.tokens.size(); ++t)
+                cpu::conv1d_advance_state(journal.tokens[t].conv_x.data(), cstate, 1,
+                                          conv_channels, d_conv);
+        }
         auto conv_t = std::make_shared<Tensor>(
             DataType::FP32, std::vector<int64_t>{seq_len, conv_channels}, DeviceType::CPU);
         float* conv = static_cast<float*>(conv_t->data());
@@ -355,21 +371,61 @@ TensorPtr Qwen35LinearAttention::apply_cpu(const TensorPtr& normed,
         const float* zd = static_cast<const float*>(z->data());
         float* state = memory_.ssm_state_cpu(seq_id, layer_idx);
         const float scale = 1.0f / std::sqrt(static_cast<float>(head_k_dim));
+        const size_t old_tokens = journal.tokens.size();
+        if (tentative) {
+            journal.tokens.resize(old_tokens + seq_len);
+            for (int s = 0; s < seq_len; ++s) {
+                auto& tok = journal.tokens[old_tokens + s];
+                const float* k_row = conv + (size_t)s * conv_channels + key_dim;
+                const float* x_row = x + (size_t)s * conv_channels;
+                tok.k.assign(k_row, k_row + key_dim);
+                tok.conv_x.assign(x_row, x_row + conv_channels);
+                tok.delta.resize(value_dim);
+                tok.decay.resize(num_v_heads);
+            }
+        }
         cpu::parallel_for_chunks(num_v_heads, 1, [&](int h0, int h1) {
+            std::vector<float> scratch(tentative ? (size_t)head_v_dim * head_v_dim + 4 : 0);
             for (int hv = h0; hv < h1; ++hv) {
                 const int hk = hv % num_k_heads;
                 const size_t vo = (size_t)hv * head_v_dim;
-                cpu::gdn_head_run(state + vo * head_v_dim, head_v_dim, seq_len,
+                float* S = state + vo * head_v_dim;
+                const auto replay = [&](size_t t) {
+                    const auto& tok = journal.tokens[t];
+                    cpu::gdn_replay_vec(S, head_v_dim, tok.decay[hv],
+                                        tok.k.data() + (size_t)hk * head_k_dim,
+                                        tok.delta.data() + vo);
+                };
+                for (size_t t = 0; t < kept; ++t) replay(t);
+                if (tentative) {
+                    float* tmp = scratch.data();
+                    while (reinterpret_cast<uintptr_t>(tmp) & 15) ++tmp;
+                    std::memcpy(tmp, S, (size_t)head_v_dim * head_v_dim * sizeof(float));
+                    S = tmp;
+                    for (size_t t = kept; t < old_tokens; ++t) replay(t);
+                }
+                cpu::gdn_head_run(S, head_v_dim, seq_len,
                                   conv + (size_t)hk * head_k_dim,
                                   conv + key_dim + (size_t)hk * head_k_dim, conv_channels,
                                   conv + 2 * (size_t)key_dim + vo, conv_channels, alpha_data + hv,
                                   beta_data + hv, num_v_heads, dn + vo, value_dim, scale,
-                                  [&](int s, float* o) {
+                                  [&](int s, float* o, const float*, const float* delta,
+                                      float decay) {
+                                      if (tentative) {
+                                          auto& tok = journal.tokens[old_tokens + s];
+                                          std::memcpy(tok.delta.data() + vo, delta,
+                                                      head_v_dim * sizeof(float));
+                                          tok.decay[hv] = decay;
+                                      }
                                       cpu::gated_norm_f32_vec(o, zd + (size_t)s * value_dim + vo,
                                                               norm_w.data(), head_v_dim, eps);
                                   });
             }
         });
+        if (kept) {
+            journal.tokens.erase(journal.tokens.begin(), journal.tokens.begin() + kept);
+            journal.kept = 0;
+        }
         return ops::matmul_transB(restore_device(dn_out, lctx.device), lw.ssm_out());
     }
 #endif
