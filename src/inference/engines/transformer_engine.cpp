@@ -52,7 +52,6 @@ static TensorPtr project_one(const TensorPtr& hidden, const TensorPtr& w) {
     return ops::matmul_transB(hidden, w);
 }
 
-
 namespace {
 
 // Size of a file in bytes, or 0 if it cannot be determined. Used to reserve VRAM

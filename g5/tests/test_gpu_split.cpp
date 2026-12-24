@@ -1,6 +1,7 @@
 // CPU + card split against an exact (double) reference, one share per run:
 //   FORGE_GPU=1 FORGE_GPU_SHARE=55 FORGE_GPU_HEAD=55 ./test_gpu_split
 // Prints the CPU path's own error next to the split's, for scale.
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -42,16 +43,18 @@ static double err(const TensorPtr& a, const std::vector<double>& r) {
     for (size_t i = 0; i < r.size(); i++) e += (p[i] - r[i]) * (p[i] - r[i]), s += r[i] * r[i];
     return std::sqrt(e / s);
 }
-int main() {
+int main(int argc, char**) {
+    const bool small = argc > 1;  // any argument: tiny layers, for emulated runs
+    using Dims = std::vector<std::array<int, 3>>;
     int bad = 0;
     auto check = [&](const char* n, double cpu, double split) {
         const bool ok = split <= cpu * 1.05;
         std::printf("%-8s error vs exact: cpu %.2e  split %.2e  %s\n", n, cpu, split, ok ? "ok" : "BAD");
         bad += !ok;
     };
-    for (auto dims : {std::pair<int, int>{896, 4864}, {1024, 2560}}) {
-        const int D = dims.first, F = dims.second;
-        auto g = q8(F, D), u = q8(F, D), d = q8(D, F), h = q8(20000, D);
+    for (auto dims : small ? Dims{{128, 256, 512}, {192, 512, 1000}} : Dims{{896, 4864, 20000}, {1024, 2560, 20000}}) {
+        const int D = dims[0], F = dims[1];
+        auto g = q8(F, D), u = q8(F, D), d = q8(D, F), h = q8(dims[2], D);
         auto x = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, D}, DeviceType::CPU);
         std::vector<double> xd(D);
         std::normal_distribution<float> nd;

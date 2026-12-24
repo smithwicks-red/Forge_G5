@@ -104,7 +104,7 @@ static void gl_here(void) {
     if (OSMesaGetCurrentContext() != g_os) OSMesaMakeCurrent(g_os, g_osbuf, GL_UNSIGNED_BYTE, 16, 16);
 }
 static const char *gl_try_open(void) {
-    g_os = OSMesaCreateContextExt(OSMESA_RGBA, 0, 0, 0, NULL);
+    g_os = OSMesaCreateContextExt(OSMESA_BGRA, 0, 0, 0, NULL);
     if (!g_os || !OSMesaMakeCurrent(g_os, g_osbuf, GL_UNSIGNED_BYTE, 16, 16)) return "OSMesa failed";
     return NULL;
 }
