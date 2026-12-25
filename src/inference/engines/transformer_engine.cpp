@@ -43,14 +43,6 @@ using forge::SyncScopeTimer;
 
 namespace forge {
 
-// Logits for one position; an OpenGL card may share the work.
-static TensorPtr project_one(const TensorPtr& hidden, const TensorPtr& w) {
-#ifdef FORGE_G5_GPU
-    if (TensorPtr y = g5gpu::head(hidden, w)) return y;
-#endif
-    return ops::matmul_transB(hidden, w);
-}
-
 namespace {
 
 // Size of a file in bytes, or 0 if it cannot be determined. Used to reserve VRAM
@@ -1578,10 +1570,17 @@ TensorPtr TransformerEngine::forward_layers(const TensorPtr& hidden, const Forwa
             // every row (spec-decode verify, Python surface) set
             // return_all_logits explicitly.
             auto last_row = gather_rows(cur_hidden, {static_cast<int64_t>(seq_len) - 1});
-            logits = project_one(last_row, output_weight);
+#ifdef FORGE_G5_GPU
+            logits = g5gpu::head(last_row, output_weight);
+            if (!logits)
+#endif
+            logits = ops::matmul_transB(last_row, output_weight);
         } else {
-            logits = seq_len == 1 ? project_one(cur_hidden, output_weight)
-                                  : ops::matmul_transB(cur_hidden, output_weight);
+#ifdef FORGE_G5_GPU
+            if (seq_len == 1) logits = g5gpu::head(cur_hidden, output_weight);
+            if (!logits)
+#endif
+            logits = ops::matmul_transB(cur_hidden, output_weight);
         }
     }
 
