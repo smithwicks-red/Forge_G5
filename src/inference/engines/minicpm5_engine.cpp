@@ -78,7 +78,6 @@ TensorPtr Minicpm5Engine::attention(const TensorPtr& x, const LayerExecutionCont
         v = ops::matmul_transB(x, lw.wv());
         gate = ops::matmul_transB(x, lw.attn_gate());
     }
-    ops::sigmoid_inplace(gate);
 
     auto q_rope = new_f32(n, q_dim);
     auto k_rope = new_f32(n, kv_dim);
@@ -99,7 +98,8 @@ TensorPtr Minicpm5Engine::attention(const TensorPtr& x, const LayerExecutionCont
 
     const auto att = attention_executor_.attend(q_rope, cfg, layer, n, DeviceType::CPU, nullptr,
                                                 lctx.seq_id(), /*causal=*/true);
-    return ops::matmul_transB(ops::multiply(att, gate), lw.wo());
+    ops::sigmoid_gate_inplace(att, gate);
+    return ops::matmul_transB(att, lw.wo());
 }
 
 TensorPtr Minicpm5Engine::forward_layer(const TensorPtr& hidden,

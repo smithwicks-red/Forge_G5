@@ -117,6 +117,13 @@ void split_gate_up(const TensorPtr& gu, TensorPtr& gate, TensorPtr& up) {
 
 TensorPtr swiglu_cpu(const TensorPtr& x, const TensorPtr& gate, const TensorPtr& up,
                      const TensorPtr& down) {
+    if (x->shape()[0] == 1) {
+        const std::vector<int64_t> row{1, gate->shape()[0]};
+        const auto g = std::make_shared<Tensor>(DataType::FP32, row, DeviceType::CPU);
+        const auto u = std::make_shared<Tensor>(DataType::FP32, row, DeviceType::CPU);
+        ops::gemv_multi({{f32(x), gate, f32(g)}, {f32(x), up, f32(u)}});
+        return ops::matmul_transB(ops::silu_multiply(g, u), down);
+    }
     return ops::matmul_transB(
         ops::silu_multiply(ops::matmul_transB(x, gate), ops::matmul_transB(x, up)), down);
 }

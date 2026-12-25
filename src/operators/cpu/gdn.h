@@ -64,6 +64,9 @@ void apply_rope_yarn(float* vec, int dim, int64_t pos, float theta,
 // operator_activation.h but has no CPU implementation, so keep this local.
 void sigmoid_inplace(const TensorPtr& x);
 
+// x *= sigmoid(gate), elementwise, both FP32 on the CPU with equal element counts.
+void sigmoid_gate_inplace(const TensorPtr& x, const TensorPtr& gate);
+
 // In-place decay gate, mirroring llama.cpp bailingmoe3.cpp:
 //   f     = matmul(x, ssm_f_a) + ssm_dt(bias)             per channel
 //   decay = gate_lower_bound * sigmoid(ssm_a[h] * f)      per (head, dim)
