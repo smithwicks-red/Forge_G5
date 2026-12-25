@@ -146,7 +146,13 @@ static void flash_attn_prefill_head(
                 if (ppc_pattn()) tile_max = forge::cpu::attn_tile_max_ppc(row, tile_kv); else
 #endif
                 for (int tk = 0; tk < tile_kv; ++tk) tile_max = std::max(tile_max, row[tk]);
-                if (tile_max == -1e30f) continue;  // fully masked row
+                if (tile_max == -1e30f) {
+                    // Fully masked row next to visible ones (a batch that starts
+                    // in the middle of a KV tile): it must weigh nothing in the
+                    // P * V product below, not -1e30.
+                    std::memset(row, 0, (size_t)tile_kv * sizeof(float));
+                    continue;
+                }
                 any_valid = true;
 
                 const float Mold = M[tq];
@@ -291,7 +297,13 @@ static void flash_attn_prefill_head_partial(
                 if (ppc_pattn()) tile_max = forge::cpu::attn_tile_max_ppc(row, tile_kv); else
 #endif
                 for (int tk = 0; tk < tile_kv; ++tk) tile_max = std::max(tile_max, row[tk]);
-                if (tile_max == -1e30f) continue;
+                if (tile_max == -1e30f) {
+                    // Fully masked row next to visible ones (a batch that starts
+                    // in the middle of a KV tile): it must weigh nothing in the
+                    // P * V product below, not -1e30.
+                    std::memset(row, 0, (size_t)tile_kv * sizeof(float));
+                    continue;
+                }
                 any_valid = true;
                 const float Mold = M[tq];
                 const float Mnew = std::max(Mold, tile_max);
