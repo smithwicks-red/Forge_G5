@@ -258,7 +258,8 @@ add_executable(
   test_dtype_contract.cpp
   ${PROJECT_SOURCE_DIR}/src/operators/cpu/quant_traits.cpp
   ${PROJECT_SOURCE_DIR}/src/operators/cpu/common/dequant.cpp
-  ${PROJECT_SOURCE_DIR}/src/operators/cpu/common/quant_tables.cpp)
+  ${PROJECT_SOURCE_DIR}/src/operators/cpu/common/quant_tables.cpp
+  ${PROJECT_SOURCE_DIR}/src/operators/cpu/common/ternary.cpp)
 target_include_directories(forge-dtype-contract-test
                            PRIVATE ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME dtype-contract COMMAND forge-dtype-contract-test)
