@@ -1260,17 +1260,24 @@ ChatCompletionResult ServerState::chat_completion(
                 // KV unreferenced, and the release(0) at the top of the next request
                 // threw it away -- so every turn re-prefilled the entire previous
                 // assistant message. The contiguous branch below already did this.
+                // All but the reply's last token: it was sampled, never forwarded,
+                // so it has no KV row. Counting it made the next turn skip it and
+                // attend to an unwritten row.
                 std::vector<int32_t> resident(prompt_ids);
-                resident.insert(resident.end(), result.token_ids.begin(), result.token_ids.end());
+                if (!result.token_ids.empty())
+                    resident.insert(resident.end(), result.token_ids.begin(),
+                                    result.token_ids.end() - 1);
                 prefix_cache_.register_prefix(resident, sess_seq, km->storage());
                 prefix_cache_.evict_lru(PrefixCache::DEFAULT_MAX_ENTRIES, km->storage());
             }
         }
     } else {
-        // Contiguous single-entry mirror.
+        // Contiguous single-entry mirror. The reply's last token has no KV row
+        // (see above).
         cached_kv_tokens = prompt_ids;
-        cached_kv_tokens.insert(cached_kv_tokens.end(), result.token_ids.begin(),
-                                result.token_ids.end());
+        if (!result.token_ids.empty())
+            cached_kv_tokens.insert(cached_kv_tokens.end(), result.token_ids.begin(),
+                                    result.token_ids.end() - 1);
         if (static_cast<int>(cached_kv_tokens.size()) + gen_budget > kv_capacity) {
             cached_kv_tokens.clear();
         }
