@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "forge/cuda_kernels.h"
+#include "forge/operators.h"
 
 
 namespace forge {
@@ -48,7 +49,7 @@ static void apply_rope_halves_cpu(const float* q_data, const float* k_data, floa
                                   float* k_out, int seq_len, int num_heads, int num_kv_heads,
                                   int head_dim, int half, int64_t start_pos,
                                   const std::vector<float>& inv_freq, bool copy_tail,
-                                  bool all_kv_heads) {
+                                  bool all_kv_heads, float mscale = 1.0f) {
     const int q_stride = num_heads * head_dim;
     const int k_stride = num_kv_heads * head_dim;
     const int k_heads = all_kv_heads ? num_kv_heads
@@ -58,6 +59,9 @@ static void apply_rope_halves_cpu(const float* q_data, const float* k_data, floa
         float* c = cs.data();
         float* sn = cs.data() + half;
         rope_angles(start_pos + s, half, inv_freq.data(), c, sn);
+        if (mscale != 1.0f)
+            for (int d = 0; d < 2 * half; ++d)
+                cs[d] *= mscale;
         for (int h = 0; h < num_heads; ++h) {
             const size_t o = (size_t)s * q_stride + (size_t)h * head_dim;
             rope_rotate_head(q_data + o, q_out + o, half, head_dim, c, sn, copy_tail);
@@ -118,6 +122,38 @@ static void apply_rope_proportional_cpu(const float* q_data, const float* k_data
                           head_dim, half_dim, start_pos, inv_freq, false, false);
 }
 
+// NeoX (half-split) RoPE on the first n_rot dimensions of each head, with optional
+// per-dimension frequency divisors and a magnitude scale on the rotated part. The
+// remaining dimensions are copied unscaled (ggml_rope_ext semantics).
+static void apply_rope_neox_ext_cpu(const float* q_data, const float* k_data, float* q_out,
+                                    float* k_out, int seq_len, int num_heads, int num_kv_heads,
+                                    int head_dim, int n_rot, int64_t start_pos, float theta,
+                                    const float* freq_factors, float attn_factor) {
+    const int half = n_rot / 2;
+    std::vector<float> inv_freq(half);
+    for (int d = 0; d < half; ++d) {
+        const float f = 1.0f / std::pow(theta, 2.0f * d / n_rot);
+        inv_freq[d] = freq_factors ? f / freq_factors[d] : f;
+    }
+    apply_rope_halves_cpu(q_data, k_data, q_out, k_out, seq_len, num_heads, num_kv_heads,
+                          head_dim, half, start_pos, inv_freq, true, true, attn_factor);
+}
+
+void RopeExecutor::select_model_factors(const WeightStore& store, const ModelConfig& cfg,
+                                        int n_ctx) {
+    if (n_ctx == factors_n_ctx_)
+        return;
+    factors_n_ctx_ = n_ctx;
+    TensorPtr f = store.get("rope_freqs");
+    if (!f) {
+        const bool use_long = cfg.rope_orig_ctx > 0 && n_ctx > cfg.rope_orig_ctx;
+        f = store.get(use_long ? "rope_factors_long" : "rope_factors_short");
+    }
+    if (f && is_quantized_type(f->dtype()))
+        f = ops::dequantize_weight(f);
+    set_rope_freqs(f);
+}
+
 const float* RopeExecutor::freq_factors_cpu() {
     if (!rope_freqs_) return nullptr;
     if (rope_freqs_->device() == DeviceType::CUDA) {
@@ -154,12 +190,15 @@ RopeExecutor::Result RopeExecutor::apply(const TensorPtr& q, const TensorPtr& k,
     // 其余架构为 0 时回退 head_dim, 行为不变。
     int n_rot = cfg.rope_dimension_count > 0 ? cfg.rope_dimension_count : head_dim;
     if (n_rot <= 0) n_rot = head_dim;
+    // Partial rotation, per-dimension factors or a magnitude scale on a NeoX model.
+    const bool neox_ext = rope_type == RopeType::NeoX &&
+                          (rope_freqs_ || n_rot != head_dim || cfg.rope_attn_factor != 1.0f);
 
     if (dev == DeviceType::CUDA) {
 #ifdef USE_CUDA
         // For MRoPE with partial rotation or when QK-norm forced Q/K to CPU,
         // fall back to CPU RoPE
-        bool use_cpu_rope = (rope_type == RopeType::MRoPE && n_rot < head_dim) ||
+        bool use_cpu_rope = neox_ext || (rope_type == RopeType::MRoPE && n_rot < head_dim) ||
                             q->device() != DeviceType::CUDA || k->device() != DeviceType::CUDA;
 
         if (use_cpu_rope) {
@@ -182,6 +221,13 @@ RopeExecutor::Result RopeExecutor::apply(const TensorPtr& q, const TensorPtr& k,
                                      static_cast<float*>(q_rope_cpu->data()),
                                      static_cast<float*>(k_rope_cpu->data()), seq_len, num_heads,
                                      num_kv_heads, head_dim, n_rot, start_pos, cfg.rope_theta);
+            } else if (neox_ext) {
+                apply_rope_neox_ext_cpu(static_cast<const float*>(q_cpu->data()),
+                                        static_cast<const float*>(k_cpu->data()),
+                                        static_cast<float*>(q_rope_cpu->data()),
+                                        static_cast<float*>(k_rope_cpu->data()), seq_len,
+                                        num_heads, num_kv_heads, head_dim, n_rot, start_pos,
+                                        cfg.rope_theta, freq_factors_cpu(), cfg.rope_attn_factor);
             } else if (rope_type == RopeType::NeoX) {
                 apply_rope_neox_cpu(static_cast<const float*>(q_cpu->data()),
                                     static_cast<const float*>(k_cpu->data()),
@@ -230,6 +276,14 @@ RopeExecutor::Result RopeExecutor::apply(const TensorPtr& q, const TensorPtr& k,
                 k_rope->copy_from(*k);
                 break;
             case RopeType::NeoX:
+                if (neox_ext) {
+                    apply_rope_neox_ext_cpu(
+                        static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
+                        static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()),
+                        seq_len, num_heads, num_kv_heads, head_dim, n_rot, start_pos,
+                        cfg.rope_theta, freq_factors_cpu(), cfg.rope_attn_factor);
+                    break;
+                }
                 apply_rope_neox_cpu(static_cast<const float*>(q->data()),
                                     static_cast<const float*>(k->data()),
                                     static_cast<float*>(q_rope->data()),

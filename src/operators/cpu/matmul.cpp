@@ -58,22 +58,35 @@ TensorPtr dequantize_weight(const TensorPtr& weight) {
     return fp32_weight;
 }
 
-// Scalar fp32 → fp16 conversion (truncation; matches pre-arch-split reference)
+TensorPtr weight_to_fp32(const TensorPtr& weight) {
+    const bool f16 = weight && weight->dtype() == DataType::FP16;
+    if (!f16 && !(weight && weight->dtype() == DataType::BF16))
+        return dequantize_weight(weight);
+    auto out = std::make_shared<Tensor>(DataType::FP32, weight->shape(), DeviceType::CPU);
+    const uint16_t* in = static_cast<const uint16_t*>(weight->data());
+    float* o = static_cast<float*>(out->data());
+    const int64_t row = weight->shape().back();
+    cpu::parallel_for_chunks(static_cast<int>(weight->numel() / row), 64, [&](int r0, int r1) {
+        for (int64_t i = r0 * row; i < r1 * row; ++i)
+            o[i] = f16 ? cpu::wgt_f16_scalar(in[i]) : cpu::wgt_bf16_scalar(in[i]);
+    });
+    return out;
+}
+
+// Scalar fp32 → fp16, rounded to nearest even. Subnormals matter: a Q8_0 block
+// whose largest weight is below 127 * 2^-14 (0.0078) has a subnormal scale, and
+// flushing that to zero erased the block.
 static inline uint16_t fp32_to_fp16_bits(float f) {
     uint32_t x;
     memcpy(&x, &f, sizeof(x));
-    uint32_t sign = (x >> 16) & 0x8000U;
-    int32_t exponent = static_cast<int32_t>((x >> 23) & 0xFF) - 127 + 15;
-    uint32_t mantissa = (x >> 13) & 0x3FFU;
-
-    if (exponent <= 0) {
-        // Zero or subnormal — round to zero for simplicity
-        return static_cast<uint16_t>(sign);
-    } else if (exponent >= 0x1F) {
-        // Overflow to infinity
-        return static_cast<uint16_t>(sign | 0x7C00U);
-    }
-    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exponent) << 10) | mantissa);
+    const uint32_t sign = (x >> 16) & 0x8000U;
+    const float a = std::fabs(f);
+    if (!(a < 65520.0f)) return static_cast<uint16_t>(sign | (a != a ? 0x7E00U : 0x7C00U));
+    if (a < 6.103515625e-05f)  // 2^-14: units of 2^-24; 1024 carries into the first normal
+        return static_cast<uint16_t>(sign | static_cast<uint32_t>(std::nearbyint(a * 16777216.0f)));
+    x &= 0x7FFFFFFFU;
+    const uint32_t odd = (x >> 13) & 1U;
+    return static_cast<uint16_t>(sign | ((x - 0x38000000U + 0xFFFU + odd) >> 13));
 }
 
 // Type-specific dequantize: Q4_0 weight tensor → FP32
@@ -365,6 +378,16 @@ TensorPtr matmul(const TensorPtr& a, const TensorPtr& b, const TensorPtr& bias) 
 // Reduces OpenMP fork/join overhead and redundant Q8_K quantization.
 // ============================================================================
 
+#ifdef FORGE_PPC_LOWBIT_KERNELS
+// Every weight has the dtype and shape of the first (mixed-precision experts do not).
+static bool same_layout(const std::vector<TensorPtr>& weights) {
+    for (const auto& w : weights)
+        if (w->dtype() != weights[0]->dtype() || w->shape() != weights[0]->shape())
+            return false;
+    return true;
+}
+#endif
+
 TensorPtr matmul_transB_shared_input(const TensorPtr& input,
                                       const std::vector<TensorPtr>& weights) {
     if (weights.empty()) return nullptr;
@@ -425,6 +448,16 @@ TensorPtr matmul_transB_shared_input(const TensorPtr& input,
     }
 #elif defined(USE_NEON) || defined(USE_ALTIVEC)
     {
+#ifdef FORGE_PPC_LOWBIT_KERNELS
+        if (M == 1 && same_layout(weights)) {
+            std::vector<const uint8_t*> w_ptrs;
+            for (const auto& w : weights)
+                w_ptrs.push_back(static_cast<const uint8_t*>(w->data()));
+            if (cpu::gemv_lowbit_multi(dt, static_cast<const float*>(input->data()), true,
+                                       w_ptrs.data(), n_w, o_data, K, N))
+                return out;
+        }
+#endif
         auto dot_fn = cpu::get_dot_q8k_fn(dt);
         for (int w = 1; w < n_w && dot_fn; ++w) {
             if (weights[w]->dtype() != dt ||
@@ -536,6 +569,16 @@ TensorPtr matmul_transB_batched_pairs(const TensorPtr& inputs,
     }
 #elif defined(USE_NEON) || defined(USE_ALTIVEC)
     {
+#ifdef FORGE_PPC_LOWBIT_KERNELS
+        if (same_layout(weights)) {
+            std::vector<const uint8_t*> w_ptrs;
+            for (const auto& w : weights)
+                w_ptrs.push_back(static_cast<const uint8_t*>(w->data()));
+            if (cpu::gemv_lowbit_multi(dt, static_cast<const float*>(inputs->data()), false,
+                                       w_ptrs.data(), n_pairs, o_data, K, N))
+                return out;
+        }
+#endif
         auto dot_fn = cpu::get_dot_q8k_fn(dt);
         for (int p = 1; p < n_pairs && dot_fn; ++p) {
             if (weights[p]->dtype() != dt ||
@@ -929,6 +972,11 @@ TensorPtr matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr&
                 PERF_SCOPE("matmul_transB/q5_1_gemv_vsx");
                 cpu::gemv_q5_1_transB_vsx(a_data, static_cast<const uint8_t*>(b->data()),
                                            o_data, M, K, N);
+#ifdef FORGE_PPC_LOWBIT_KERNELS
+            } else if (cpu::gemm_lowbit(b->dtype(), a_data, static_cast<const uint8_t*>(b->data()),
+                                        o_data, M, K, N)) {
+                // IQ*, Q2_K, Q3_K (big-endian AltiVec): done by the condition.
+#endif
             } else if (b->dtype() == DataType::IQ2_S) {
                 PERF_SCOPE("matmul_transB/iq2_s_q8k_fused_gemv_vsx");
                 cpu::gemv_iq2_s_q8k_transB_vsx(a_data, static_cast<const uint8_t*>(b->data()),

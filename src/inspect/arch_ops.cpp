@@ -118,7 +118,7 @@ ArchFamily family_for_arch(const std::string& arch) {
         {"phi3", ArchFamily::Gqa},      {"falcon", ArchFamily::Gqa},
         {"gemma", ArchFamily::Gemma},   {"gemma2", ArchFamily::Gemma},
         {"deepseek", ArchFamily::Mla},  {"deepseek_v2", ArchFamily::Mla},
-        {"deepseek_v3", ArchFamily::Mla},
+        {"deepseek_v3", ArchFamily::Mla}, {"deepseek2", ArchFamily::Mla},
         {"phimoe", ArchFamily::Moe},    {"gemma4", ArchFamily::Moe},
         {"qwen35", ArchFamily::Hybrid},
     };

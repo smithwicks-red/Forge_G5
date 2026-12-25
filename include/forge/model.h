@@ -32,6 +32,11 @@ struct ModelConfig {
 
     float rope_theta = 10000.0f;
     float rope_scaling_factor = 1.0f;
+    // Magnitude scale on the rotated Q/K (GGUF rope.scaling.attn_factor; LongRoPE).
+    float rope_attn_factor = 1.0f;
+    // Trained context before RoPE scaling (GGUF rope.scaling.original_context_length):
+    // LongRoPE models use their long factors only above it. 0 = not given.
+    int rope_orig_ctx = 0;
 
     // YaRN rope scaling (llama.cpp: rope_ext + yarn_attn_factor_adjust).
     // rope_yarn_enabled == false means plain rope (freq_scale 1, mscale 1).

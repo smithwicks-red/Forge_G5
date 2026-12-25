@@ -223,10 +223,7 @@ bool ModelWeights::init(const WeightStore& store, const ModelConfig& config) {
                      std::to_string(output_weight->shape()[0]) + "x" +
                      std::to_string(output_weight->shape()[1]) + "), using fused GEMV directly");
         } else {
-            TensorPtr fp32_weight = output_weight;
-            if (is_quantized_type(output_weight->dtype())) {
-                fp32_weight = ops::dequantize_weight(output_weight);
-            }
+            TensorPtr fp32_weight = ops::weight_to_fp32(output_weight);
             auto t_start = std::chrono::high_resolution_clock::now();
             auto q8 = ops::quantize_q8_0_weight(fp32_weight);
             auto t_end = std::chrono::high_resolution_clock::now();

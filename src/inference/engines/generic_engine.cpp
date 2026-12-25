@@ -462,6 +462,9 @@ void GenericEngine::init_kv_cache(const ModelConfig& cfg) {
     // Use the base class implementation (no per-layer dims needed for
     // Llama/Gemma/Gemma2/Falcon architectures)
     TransformerEngine::init_kv_cache(cfg);
+    // The LongRoPE factor set depends on the context the cache was sized for.
+    if (cfg.rope_type == RopeType::NeoX)
+        rope_executor_.select_model_factors(model_.weights(), cfg, effective_context());
 }
 
 }  // namespace forge

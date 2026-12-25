@@ -58,6 +58,12 @@ public:
     // KV_MAX_SEQ_CAP)). Larger values let long agent sessions (e.g. opencode)
     // keep more history; the CUDA free-memory check still shrinks if needed.
     void set_kv_cache_max_seq_len(int n) { kv_cache_max_seq_len_ = n; }
+    // Context the KV cache really holds, once init_kv_cache() has run.
+    int effective_context() const {
+        if (kv_cache_.max_seq_len() > 0)
+            return kv_cache_.max_seq_len();
+        return kv_cache_max_seq_len_ > 0 ? kv_cache_max_seq_len_ : model_.config().max_seq_len;
+    }
 
     // ---- Expert-level placement (MoE partial-activation, Phase P0+) ----
     // P0 brings the per-expert physical-location mapping into view and exposes

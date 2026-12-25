@@ -660,6 +660,7 @@ TensorPtr PhimoeEngine::forward_request(const ForwardRequest& req) {
     forge::cpu::set_num_threads(ctx_.params().n_threads);
 
     init_kv_cache(cfg);
+    rope_executor_.select_model_factors(model_.weights(), cfg, effective_context());
 
     DeviceType first_dev = layer_device(0);
     auto ids_on_dev = transfer_hidden(req.input_ids, first_dev);
@@ -720,6 +721,7 @@ TensorPtr PhimoeEngine::forward_batch(const InferenceBatch& batch) {
 
     const auto& cfg = model_.config();
     init_kv_cache(cfg);
+    rope_executor_.select_model_factors(model_.weights(), cfg, effective_context());
 
     int n_seq = batch.size();
     int vocab_size = -1;
