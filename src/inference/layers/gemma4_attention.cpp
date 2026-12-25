@@ -122,7 +122,14 @@ TensorPtr Gemma4Attention::attend(const TensorPtr& normed, const LayerExecutionC
 
     if (has_kv) {
         TensorPtr k = ops::matmul_transB(normed, lw.wk());
-        v = lw.wv() ? ops::matmul_transB(normed, lw.wv()) : k;
+        if (lw.wv()) {
+            v = ops::matmul_transB(normed, lw.wv());
+        } else {
+            // Full-attention layers of the 26B have no attn_v: V is the raw K projection.
+            // It needs its own buffer, both are normalised in place below.
+            v = std::make_shared<Tensor>(k->dtype(), k->shape(), k->device());
+            v->copy_from(*k);
+        }
 
         // ---- K-Norm ----
         if (lw.attn_k_norm()) {

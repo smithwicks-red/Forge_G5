@@ -207,6 +207,7 @@ void init_gemma4_layer_weights(LayerWeightInitContext& ctx) {
     load_if_present(store, lw, "ffn_gate_exps", base + ".ffn_gate_exps");
     load_if_present(store, lw, "ffn_up_exps", base + ".ffn_up_exps");
     load_if_present(store, lw, "ffn_down_exps", base + ".ffn_down_exps");
+    load_if_present(store, lw, "ffn_down_exps_s", base + ".ffn_down_exps_s");
     load_if_present(store, lw, "ffn_gate_up_exps", base + ".ffn_gate_up_exps");
     load_if_present(store, lw, "ffn_pre_norm_2", base + ".ffn_pre_norm_2");
     load_if_present(store, lw, "ffn_post_norm_1", base + ".ffn_post_norm_1");

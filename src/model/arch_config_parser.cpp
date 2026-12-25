@@ -732,6 +732,9 @@ ModelConfig parse_gemma4_config(ModelLoader& loader, const std::string& arch) {
     cfg.n_expert = static_cast<int>(loader.get_metadata_int(arch + ".expert_count", 0));
     cfg.n_expert_used = static_cast<int>(loader.get_metadata_int(arch + ".expert_used_count", 0));
 
+    cfg.moe_gating_func = 1;  // softmax, renormalized over the chosen experts
+    cfg.moe_weights_norm = true;
+
     // Sliding Window Attention
     cfg.n_swa = static_cast<int>(loader.get_metadata_int(arch + ".attention.sliding_window", 0));
 

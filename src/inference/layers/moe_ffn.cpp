@@ -64,6 +64,7 @@ std::vector<std::vector<Pick>> route(const TensorPtr& x, const ModelConfig& cfg,
     std::vector<std::vector<Pick>> picks(E);
     const auto logits = ops::matmul_transB(x, lw.ffn_gate_inp());
     const float* bias = lw.ffn_exp_probs_b() ? f32(lw.ffn_exp_probs_b()) : nullptr;
+    const float* out_scale = lw.ffn_down_exps_s() ? f32(lw.ffn_down_exps_s()) : nullptr;
     std::vector<float> p(E), sel(E);
     std::vector<int> idx(E);
     for (int t = 0; t < n; ++t) {
@@ -88,9 +89,28 @@ std::vector<std::vector<Pick>> route(const TensorPtr& x, const ModelConfig& cfg,
             for (int i = 0; i < used; ++i) sum += p[idx[i]];
             scale /= std::max(sum, 6.103515625e-5f);  // llama.cpp's clamp: smallest normal F16
         }
-        for (int i = 0; i < used; ++i) picks[idx[i]].push_back({t, p[idx[i]] * scale});
+        for (int i = 0; i < used; ++i) {
+            const int e = idx[i];
+            picks[e].push_back({t, p[e] * scale * (out_scale ? out_scale[e] : 1.0f)});
+        }
     }
     return picks;
+}
+
+TensorPtr gated(const TensorPtr& gate, const TensorPtr& up, bool gelu) {
+    return gelu ? ops::gelu_multiply(gate, up) : ops::silu_multiply(gate, up);
+}
+
+// Splits [m, 2 ff] rows (gate, then up) into two [m, ff] tensors.
+void split_gate_up(const TensorPtr& gu, TensorPtr& gate, TensorPtr& up) {
+    const int64_t m = gu->shape()[0], ff = gu->shape()[1] / 2;
+    const size_t bytes = static_cast<size_t>(ff) * sizeof(float);
+    gate = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{m, ff}, DeviceType::CPU);
+    up = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{m, ff}, DeviceType::CPU);
+    for (int64_t i = 0; i < m; ++i) {
+        std::memcpy(f32(gate) + i * ff, f32(gu) + 2 * i * ff, bytes);
+        std::memcpy(f32(up) + i * ff, f32(gu) + (2 * i + 1) * ff, bytes);
+    }
 }
 
 }  // namespace
@@ -102,13 +122,17 @@ TensorPtr swiglu_cpu(const TensorPtr& x, const TensorPtr& gate, const TensorPtr&
 }
 
 void add_routed_experts_cpu(const TensorPtr& x, const ModelConfig& cfg, const LayerWeights& lw,
-                            const TensorPtr& out) {
+                            const TensorPtr& out, const TensorPtr& router_in, bool gelu) {
     const int n = static_cast<int>(x->shape()[0]);
     const int dim = static_cast<int>(x->shape()[1]);
     const int E = cfg.n_expert, used = cfg.n_expert_used;
     if (E <= 0 || used <= 0 || used > E)
         throw std::runtime_error("mixture-of-experts layer without expert counts");
-    const auto picks = route(x, cfg, lw);
+    const TensorPtr merged = lw.ffn_gate_up_exps();
+    const TensorPtr w_gate = lw.ffn_gate_exps(), w_up = lw.ffn_up_exps(), w_down = lw.ffn_down_exps();
+    if (!w_down || (!merged && (!w_gate || !w_up)))
+        throw std::runtime_error("mixture-of-experts layer without expert weights");
+    const auto picks = route(router_in ? router_in : x, cfg, lw);
 
     const auto expert = [&](const TensorPtr& t, int e) {
         auto view = ops::expert_quant_view(t, e, E);
@@ -118,28 +142,40 @@ void add_routed_experts_cpu(const TensorPtr& x, const ModelConfig& cfg, const La
 
     if (n == 1) {
         // Decode: all chosen experts side by side in one parallel region, once
-        // for gate and up, once for down.
-        std::vector<TensorPtr> gate_up, down;
-        std::vector<float> w;
+        // for gate and up (twice if their formats differ), once for down.
+        std::vector<int> chosen;
+        std::vector<TensorPtr> down;
         for (int e = 0; e < E; ++e)
             if (!picks[e].empty()) {
-                w.push_back(picks[e][0].w);
-                gate_up.push_back(expert(lw.ffn_gate_exps(), e));
-                down.push_back(expert(lw.ffn_down_exps(), e));
+                chosen.push_back(e);
+                down.push_back(expert(w_down, e));
             }
-        for (int e = 0; e < E; ++e)
-            if (!picks[e].empty()) gate_up.push_back(expert(lw.ffn_up_exps(), e));
-        const auto gu = ops::matmul_transB_shared_input(x, gate_up);
-        const int ff = static_cast<int>(gu->shape()[1]);
-        const auto part = [&](int first) {
-            return std::make_shared<Tensor>(
-                Tensor::from_buffer(f32(gu) + static_cast<size_t>(first) * ff, DataType::FP32,
-                                    {used, ff}, DeviceType::CPU, false));
+        const auto run = [&](std::initializer_list<TensorPtr> ts) {
+            std::vector<TensorPtr> w;
+            for (const auto& t : ts)
+                for (int e : chosen) w.push_back(expert(t, e));
+            return ops::matmul_transB_shared_input(x, w);
         };
-        const auto res =
-            ops::matmul_transB_batched_pairs(ops::silu_multiply(part(0), part(used)), down);
+        TensorPtr gate, up, both;
+        if (merged) {
+            split_gate_up(run({merged}), gate, up);
+        } else if (w_gate->dtype() != w_up->dtype()) {
+            gate = run({w_gate});
+            up = run({w_up});
+        } else {
+            both = run({w_gate, w_up});
+            const int64_t ff = both->shape()[1];
+            const auto part = [&](int64_t first) {
+                return std::make_shared<Tensor>(Tensor::from_buffer(
+                    f32(both) + first * ff, DataType::FP32, {used, ff}, DeviceType::CPU, false));
+            };
+            gate = part(0);
+            up = part(used);
+        }
+        const auto res = ops::matmul_transB_batched_pairs(gated(gate, up, gelu), down);
         for (int i = 0; i < used; ++i)
-            cpu::fmadd_f32(f32(out), f32(res) + static_cast<size_t>(i) * dim, dim, w[i]);
+            cpu::fmadd_f32(f32(out), f32(res) + static_cast<size_t>(i) * dim, dim,
+                           picks[chosen[i]][0].w);
         return;
     }
 
@@ -154,8 +190,14 @@ void add_routed_experts_cpu(const TensorPtr& x, const ModelConfig& cfg, const La
         for (int i = 0; i < m; ++i)
             std::memcpy(f32(in) + static_cast<size_t>(i) * dim,
                         f32(x) + static_cast<size_t>(pe[i].token) * dim, dim * sizeof(float));
-        const auto res = swiglu_cpu(in, expert(lw.ffn_gate_exps(), e), expert(lw.ffn_up_exps(), e),
-                                    expert(lw.ffn_down_exps(), e));
+        TensorPtr gate, up;
+        if (merged) {
+            split_gate_up(ops::matmul_transB(in, expert(merged, e)), gate, up);
+        } else {
+            gate = ops::matmul_transB(in, expert(w_gate, e));
+            up = ops::matmul_transB(in, expert(w_up, e));
+        }
+        const auto res = ops::matmul_transB(gated(gate, up, gelu), expert(w_down, e));
         for (int i = 0; i < m; ++i)
             cpu::fmadd_f32(f32(out) + static_cast<size_t>(pe[i].token) * dim,
                            f32(res) + static_cast<size_t>(i) * dim, dim, pe[i].w);

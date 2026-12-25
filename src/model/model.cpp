@@ -731,9 +731,14 @@ try {
                 set_if(base + ".ffn_up_exps", blk + ".ffn_up_exps.weight");
                 set_if(base + ".ffn_down_exps", blk + ".ffn_down_exps.weight");
                 set_if(base + ".ffn_gate_up_exps", blk + ".ffn_gate_up_exps.weight");
-                set_if(base + ".ffn_pre_norm_2", blk + ".ffn_pre_norm_2.weight");
-                set_if(base + ".ffn_post_norm_1", blk + ".ffn_post_norm_1.weight");
-                set_if(base + ".ffn_post_norm_2", blk + ".ffn_post_norm_2.weight");
+                set_if(base + ".ffn_down_exps_s", blk + ".ffn_down_exps.scale");
+                // llama.cpp's names, then the ones Forge used to look for
+                for (const char* n : {"pre_ffw_norm_2", "ffn_pre_norm_2"})
+                    set_if(base + ".ffn_pre_norm_2", blk + "." + n + ".weight");
+                for (const char* n : {"post_ffw_norm_1", "ffn_post_norm_1"})
+                    set_if(base + ".ffn_post_norm_1", blk + "." + n + ".weight");
+                for (const char* n : {"post_ffw_norm_2", "ffn_post_norm_2"})
+                    set_if(base + ".ffn_post_norm_2", blk + "." + n + ".weight");
                 // Per-layer embeddings
                 set_if(base + ".per_layer_inp_gate", blk + ".inp_gate.weight");
                 set_if(base + ".per_layer_proj", blk + ".proj.weight");

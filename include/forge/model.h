@@ -344,6 +344,7 @@ struct LayerWeights {
     // Gemma4 MoE weights
     TensorPtr ffn_gate_inp() const { return get("ffn_gate_inp"); }
     TensorPtr ffn_gate_inp_s() const { return get("ffn_gate_inp_s"); }
+    TensorPtr ffn_down_exps_s() const { return get("ffn_down_exps_s"); }  // [n_expert]
     TensorPtr ffn_gate_exps() const { return get("ffn_gate_exps"); }
     TensorPtr ffn_up_exps() const { return get("ffn_up_exps"); }
     TensorPtr ffn_down_exps() const { return get("ffn_down_exps"); }

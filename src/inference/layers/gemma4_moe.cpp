@@ -10,6 +10,7 @@
 
 #include "forge/cuda_kernels.h"
 #include "forge/engines/transformer_engine.h"
+#include "forge/inference/layers/moe_ffn.h"
 #include "forge/inference/layers/moe_fused_common.h"
 #include "forge/inference/tensor_device_utils.h"
 #include "forge/kernel_selector.h"
@@ -191,8 +192,22 @@ TensorPtr Gemma4Moe::apply(const TensorPtr& attn_residual, const LayerExecutionC
     }
 
     // ---- Routed experts ----
+    if (!lw.ffn_pre_norm_2() || !lw.ffn_gate_inp_s())
+        throw std::runtime_error("gemma4: expert layer without its norm or router scale");
     auto cur_moe = ops::rms_norm(attn_residual, lw.ffn_pre_norm_2(), cfg.rms_norm_eps);
     auto router_input = build_router_input(attn_residual, lw, cfg, seq_len);
+
+    if (dev == DeviceType::CPU) {
+        auto routed = std::make_shared<Tensor>(
+            DataType::FP32, std::vector<int64_t>{seq_len, cfg.hidden_dim}, DeviceType::CPU);
+        std::memset(routed->data(), 0, routed->nbytes());
+        add_routed_experts_cpu(cur_moe, cfg, lw, routed, router_input, true);
+        if (lw.ffn_post_norm_2())
+            routed = ops::rms_norm(routed, lw.ffn_post_norm_2(), cfg.rms_norm_eps);
+        return ops::add(shared_out, routed);
+    }
+    if (lw.ffn_down_exps_s())
+        throw std::runtime_error("gemma4 files with per-expert scales run on the CPU only");
     auto router_logits = ops::matmul_transB(router_input, lw.ffn_gate_inp());
 
     const int n_expert = cfg.n_expert;
