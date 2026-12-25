@@ -986,8 +986,17 @@ std::vector<int32_t> Tokenizer::encode_bpe(const std::string& text, bool add_bos
                 auto it = vocab_.token_to_id.find(tok);
                 if (it != vocab_.token_to_id.end()) {
                     result.push_back(it->second);
-                } else if (unk_id_ >= 0) {
-                    result.push_back(unk_id_);
+                    continue;
+                }
+                // Characters outside the vocab (rare CJK, symbols) as <0xHH> bytes.
+                for (const char c : tok) {
+                    char name[8];
+                    std::snprintf(name, sizeof(name), "<0x%02X>", static_cast<uint8_t>(c));
+                    const auto byte = vocab_.token_to_id.find(name);
+                    if (byte != vocab_.token_to_id.end())
+                        result.push_back(byte->second);
+                    else if (unk_id_ >= 0)
+                        result.push_back(unk_id_);
                 }
             }
         }
