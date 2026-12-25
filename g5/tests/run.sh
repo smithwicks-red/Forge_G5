@@ -18,7 +18,7 @@ if [ "$(uname)" = Darwin ]; then
   for v in 16 15 14; do [ -x $P/bin/g++-mp-$v ] && { CXX=${CXX:-$P/bin/g++-mp-$v}; break; }; done
   F="$F -m64 -I$P/include/LegacySupport"
   LS="$A $A -L$P/lib -lMacportsLegacySupport"
-  DUP="-Wl,-multiply_defined,suppress"
+  DUP=
 else
   CXX=${CXX:-powerpc64-linux-gnu-g++}; RUN="qemu-ppc64 -cpu power7"
   LS="-Wl,--start-group $A -Wl,--end-group -static -pthread"
@@ -45,7 +45,12 @@ one() {
   if [ $r = 0 ]; then echo "ok   $t | $(tail -1 "$OUT/$t.log")"
   else echo "FAIL $t rc=$r | $(tail -1 "$OUT/$t.log")"; fi
 }
-export -f one; export CXX F LS RUN OUT DUP GOLDEN
-echo $T | tr ' ' '\n' | xargs -P ${JOBS:-2} -I{} bash -c 'one {}' | tee "$OUT/summary.txt"
+n=0
+for t in $T; do
+  one $t & n=$((n+1))
+  [ $((n % ${JOBS:-2})) = 0 ] && wait
+done > "$OUT/summary.txt"
+wait
+cat "$OUT/summary.txt"
 n=$(grep -c '^FAIL' "$OUT/summary.txt"); echo "tests failed: $n of $(echo $T | wc -w | tr -d ' ')"
 exit $n

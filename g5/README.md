@@ -12,6 +12,10 @@ float rounding where it is not; see Run-time switches), then built and
 measured on a real dual 2.3 GHz PowerPC 970MP with 12 GB RAM. Greedy output
 (`g5/check.sh`) is identical to the `g5` baseline on both test models.
 
+Branch `g5-all` joins `g5-max` (speed), `g5-models` (more model families and
+low-bit formats) and `g5-gpu` (an optional CPU and graphics card split, left out
+unless built with `-DFORGE_G5_GPU=ON`). It is tested under QEMU only so far.
+
 ## Results
 
 Dual 970MP 2.3 GHz, Leopard 10.5.8, `g5/build.sh` (GCC 16.2, -O3, no LTO).
@@ -76,18 +80,13 @@ not been measured yet**.
     g5/check.sh ~/models/model.gguf         # fixed greedy output for diffing
     g5/bench.sh ~/models/model.gguf         # benchmark, logged to g5/results/
 
-Kernel tests run under QEMU on Linux (correctness checks against scalar
-references; QEMU timings mean nothing):
+Kernel tests compare every kernel with a scalar reference. The same script runs
+them on the G5 after `g5/build.sh`, and on Linux against a ppc64 cross build
+through QEMU (QEMU timings mean nothing):
 
-    F="-std=c++20 -O2 -mcpu=970 -maltivec -DUSE_ALTIVEC -DFORGE_ARCH_PPC -Isrc -Isrc/operators -Iinclude"
-    powerpc64-linux-gnu-g++ $F -c src/core/host_mem_pool.cpp -o hm.o
-    for t in test_q32_vepi test_kquant_vepi test_prefill_attn test_attn_decode test_act_range \
-             test_kq970 test_ssm test_pool test_dense test_tiles; do
-      powerpc64-linux-gnu-g++ $F g5/tests/$t.cpp hm.o -static -pthread -o $t && qemu-ppc64 -cpu power7 ./$t
-    done
+    git fetch origin g5-golden:refs/remotes/origin/g5-golden   # data for test_lowbit
+    g5/tests/run.sh build-g5                                   # 14 tests, or name some
 
-`test_sampler`, `test_prefill_causal` and `test_kv_half` also need the Forge
-libraries of a cross build to link.
 `g5/tests/bench_kernels.cpp` is an on-G5 kernel microbenchmark (MAC/cycle);
 `g5/tests/bench_ops.cpp` times whole weight operations and the memory bus.
 
