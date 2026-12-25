@@ -3,6 +3,9 @@
 #include <stdexcept>
 
 #include "forge/cuda_kernels.h"
+#ifdef FORGE_G5_GPU
+#    include "forge/g5_gpu.h"
+#endif
 #include "forge/operators.h"
 #include "forge/perf_profiler.h"
 
@@ -34,6 +37,11 @@ TensorPtr FfnExecutor::apply(const TensorPtr& x, const TensorPtr& residual, cons
                              const LayerWeights& lw, int seq_len, DeviceType dev) {
     switch (cfg.ffn_type) {
         case FFNType::SiLUGated: {
+#ifdef FORGE_G5_GPU
+            // The card and the CPU each take part of the hidden units.
+            if (dev == DeviceType::CPU && seq_len == 1)
+                if (TensorPtr y = g5gpu::ffn(x, lw.w1(), lw.w3(), lw.w2())) return y;
+#endif
             TensorPtr ffn_mid;
             {
                 PERF_SCOPE("layer/ffn_up");
