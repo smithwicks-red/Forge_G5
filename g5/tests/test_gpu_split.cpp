@@ -57,7 +57,7 @@ int main(int argc, char**) {
         std::printf("%-8s error vs exact: cpu %.2e  split %.2e  %s\n", n, cpu, split, ok ? "ok" : "BAD");
         bad += !ok;
     };
-    for (auto dims : small ? Dims{{128, 256, 512}, {192, 512, 1000}} : Dims{{896, 4864, 20000}, {1024, 2560, 20000}}) {
+    for (auto dims : small ? Dims{{128, 256, 512}, {192, 512, 1000}, {64, 8960, 512}} : Dims{{896, 4864, 20000}, {1024, 2560, 20000}}) {
         const int D = dims[0], F = dims[1];
         auto g = q8(F, D), u = q8(F, D), d = q8(D, F), h = q8(dims[2], D);
         auto x = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, D}, DeviceType::CPU);

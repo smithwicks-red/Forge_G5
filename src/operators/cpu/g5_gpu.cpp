@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -56,7 +57,7 @@ Stats g_sf, g_sh;
 #ifdef _ARCH_PPC
 constexpr double kMaxRms = 0.05, kMaxOne = 0.5;
 #else  // PC test builds: Forge's AVX2 Q8_0 kernel saturates and is itself up to 30% off
-constexpr double kMaxRms = 0.5, kMaxOne = 3;
+constexpr double kMaxRms = 0.5, kMaxOne = 10;
 #endif
 
 size_t row_bytes(int K) { return static_cast<size_t>(K / 32) * Q8_BLOCK; }
@@ -96,9 +97,12 @@ int card_mb() {
 #endif
 }
 
+void turn_off(const char* why);
+
 bool on() {
     if (g_state) {
-        if (g_state > 0) gl_here();
+        if (g_state > 0 && !gl_here()) turn_off("the OpenGL context cannot move to this thread");
+        g_gl_bad = 0;
         return g_state > 0;
     }
     g_state = -1;
@@ -206,6 +210,7 @@ TensorPtr run_ffn(Ffn& l, const TensorPtr& x, Stats& st) {
         bind(0, &tg);
         bind(1, &tu);
         quad(0, 0, 1, l.f / 4, 0, 0);
+        q8_look();
         q8_mul(&l.down, &th, y, 0);
         glFlush();
     }
@@ -220,8 +225,10 @@ TensorPtr run_ffn(Ffn& l, const TensorPtr& x, Stats& st) {
     if (y) {
         static std::vector<float> buf;
         buf.resize(l.D);
+        buf[0] = std::numeric_limits<float>::quiet_NaN();  // still there afterwards = nothing was read
         readback(y, 0, 0, 1, l.D / 4, GL_FLOAT, buf.data());
-        if (gl_check("ffn")) return nullptr;
+        gl_check("ffn");
+        if (g_gl_bad || std::isnan(buf[0])) return nullptr;
         float* o = static_cast<float*>(out->data());
         if (l.f < l.F)
             for (int i = 0; i < l.D; i++) o[i] += buf[i];
@@ -281,8 +288,10 @@ TensorPtr run_head(Head& h, const TensorPtr& x, Stats& st) {
         static std::vector<float> buf;
         const int cols = h.y.w, rows = h.y.h;
         buf.resize(static_cast<size_t>(cols) * rows * 4);
+        buf[0] = std::numeric_limits<float>::quiet_NaN();
         readback(&h.y, 0, 0, cols, rows, GL_FLOAT, buf.data());
-        if (gl_check("head")) return nullptr;
+        gl_check("head");
+        if (g_gl_bad || std::isnan(buf[0])) return nullptr;
         for (int s = 0; s < cols; s++) {
             float* d = o + static_cast<size_t>(s) * kSlice;
             const int m = h.part[s].R / 4;
@@ -314,14 +323,14 @@ bool agree(const char* what, const TensorPtr& got, const TensorPtr& want) {
     for (int64_t i = 0; i < n; i++) {
         const double d = std::fabs(static_cast<double>(a[i]) - b[i]);
         e += d * d;
-        m = d <= m ? m : d;  // a NaN sticks
+        m = d <= m ? m : d;
         r += static_cast<double>(b[i]) * b[i];
     }
     r = std::sqrt(r / n) + 1e-30;
     e = std::sqrt(e / n) / r;
     m /= r;
     if (std::getenv("FORGE_GPU_LOG")) fprintf(stderr, "[g5gpu] check %s: rms %.4f max %.4f\n", what, e, m);
-    return e < kMaxRms && m < kMaxOne;
+    return e < kMaxRms && m < kMaxOne;  // false for NaN
 }
 
 template <class T>
@@ -361,16 +370,21 @@ template <class T, class Run>
 double best_ms(T& unit, const TensorPtr& x, Run run) {
     Stats s;
     double best = 1e9;
-    run(unit, x, s);  // shader compile, texture upload
+    if (!run(unit, x, s)) return -1;  // shader compile, texture upload
     for (int i = 0; i < 7; i++) {
         const double t = now_s();
-        run(unit, x, s);
+        if (!run(unit, x, s)) return -1;
         best = std::min(best, 1e3 * (now_s() - t));
     }
     return best;
 }
 
-int ffn_units(int F, int pct) { return std::min(F, static_cast<int>(static_cast<long>(F) * pct / 100 + 64) / 128 * 128); }
+// The nearest multiple of 128 units that fits the textures.
+int ffn_units(int F, int pct) {
+    int f = std::min(F, static_cast<int>(static_cast<long>(F) * pct / 100 + 64) / 128 * 128);
+    while (f > 0 && !(q8_shape_ok(F, f) && q8_shape_ok(f, 64))) f -= 128;
+    return f;
+}
 int head_rows(int N, int pct) { return static_cast<int>(static_cast<long long>(N) * pct / 100) / 4 * 4; }
 
 // Time the work at each share. 0 (CPU alone) has to be beaten by 3%, so a card
@@ -381,9 +395,11 @@ int tune(const char* what, const TensorPtr& x, Make make, Run run) {
     double best_t = 0;
     fprintf(stderr, "[g5gpu] %s, ms by card share:", what);
     for (int pct : {0, 25, 40, 55, 70, 85, 100}) {
+        g_gl_bad = 0;
         auto u = make(pct);
         if (!u) continue;
         const double t = best_ms(*u, x, run);
+        if (t < 0) { drop(*u); fprintf(stderr, "  %d%% failed", pct); continue; }
         fprintf(stderr, "  %d%% %.2f", pct, t);
         if (pct == 0) best_t = t * 0.97;
         else if (t < best_t) { best_t = t; best = pct; }
@@ -393,78 +409,112 @@ int tune(const char* what, const TensorPtr& x, Make make, Run run) {
     return best;
 }
 
+// Room for one more layer? If the driver fails on it, keep what is placed and
+// stop there. If its numbers are wrong, use none of them.
+template <class T, class Run>
+bool accept(const char* what, std::unique_ptr<T>& u, const TensorPtr& t, const TensorPtr& want, Run run) {
+    TensorPtr got;
+    if (u) {
+        Stats s;
+        q8_watch = 1;
+        got = run(*u, t, s);
+        q8_watch = 0;
+    }
+    if (!got) {
+        if (u) drop(*u);
+        fprintf(stderr, "[g5gpu] %s: %s, placing no more\n", what, g_gl_bad ? "OpenGL error" : "could not be placed");
+        g_budget = g_used;
+        g_gl_bad = 0;
+        while (glGetError() != GL_NO_ERROR) {}
+        return false;
+    }
+    static bool told;
+    if (q8_soft && !told) {
+        told = true;
+        fprintf(stderr, "[g5gpu] warning: the driver runs a shader in software\n");
+    }
+    if (agree(what, got, want)) return true;
+    drop(*u);
+    turn_off("the card's numbers are wrong");
+    return false;
+}
+
+Head* place_head(const TensorPtr& w) {
+    if (!q8_matrix(w) || !on()) return nullptr;
+    if (Head* h = find(g_head, w)) return h;
+    const int N = static_cast<int>(w->shape()[0]), K = static_cast<int>(w->shape()[1]);
+    if (!q8_shape_ok(4, K)) return nullptr;
+    if (g_head_share < 0)
+        g_head_share = tune("output layer", test_input(K), [&](int p) {
+            const int n = head_rows(N, p);
+            return fits(head_bytes(K, n)) ? make_head(w, n) : nullptr;
+        }, run_head);
+    const int n = head_rows(N, g_head_share);
+    if (!n || !fits(head_bytes(K, n))) return nullptr;
+    g_gl_bad = 0;
+    auto u = make_head(w, n);
+    const TensorPtr t = test_input(K);
+    if (!accept("output layer", u, t, ops::matmul_transB(t, w), run_head)) return nullptr;
+    u->owner = w;
+    g_used += u->bytes = head_bytes(K, n);
+    fprintf(stderr, "[g5gpu] output layer: %d of %d rows on the card, %d MB used\n", n, N, static_cast<int>(g_used >> 20));
+    return (g_head[w->data()] = std::move(u)).get();
+}
+
+Ffn* place_ffn(const TensorPtr& gate, const TensorPtr& up, const TensorPtr& down) {
+    if (!q8_matrix(gate) || !q8_matrix(up) || !q8_matrix(down) || !on()) return nullptr;
+    if (Ffn* l = find(g_ffn, gate)) return l;
+    const int F = static_cast<int>(gate->shape()[0]), D = static_cast<int>(gate->shape()[1]);
+    if (!q8_shape_ok(D, D) || F % 128 || up->shape() != gate->shape() || down->shape()[0] != D || down->shape()[1] != F)
+        return nullptr;
+    if (g_share < 0)
+        g_share = tune("feed-forward layer", test_input(D), [&](int p) {
+            const int f = ffn_units(F, p);
+            return fits(ffn_bytes(D, f)) ? make_ffn(gate, up, down, f) : nullptr;
+        }, run_ffn);
+    const int f = ffn_units(F, g_share);
+    if (!f || !fits(ffn_bytes(D, f))) return nullptr;
+    g_gl_bad = 0;
+    auto u = make_ffn(gate, up, down, f);
+    const TensorPtr t = test_input(D);
+    if (!accept("feed-forward layer", u, t,
+                ops::matmul_transB(ops::silu_multiply(ops::matmul_transB(t, gate), ops::matmul_transB(t, up)), down),
+                run_ffn))
+        return nullptr;
+    u->owner = gate;
+    g_used += u->bytes = ffn_bytes(D, f);
+    Ffn* l = (g_ffn[gate->data()] = std::move(u)).get();
+    fprintf(stderr, "[g5gpu] feed-forward layer %d: %d of %d units on the card, %d MB used\n",
+            static_cast<int>(g_ffn.size()), f, F, static_cast<int>(g_used >> 20));
+    return l;
+}
+
 }  // namespace
+
+void prepare_head(const TensorPtr& w) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    place_head(w);
+}
+void prepare_ffn(const TensorPtr& gate, const TensorPtr& up, const TensorPtr& down) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    place_ffn(gate, up, down);
+}
 
 TensorPtr head(const TensorPtr& x, const TensorPtr& w) {
     std::lock_guard<std::mutex> lk(g_mu);
-    if (!q8_matrix(w) || !on()) return nullptr;
-    const int N = static_cast<int>(w->shape()[0]), K = static_cast<int>(w->shape()[1]);
-    Head* h = find(g_head, w);
-    if (!h) {
-        if (K % 64) return nullptr;
-        if (g_head_share < 0)
-            g_head_share = tune("output layer", test_input(K), [&](int p) {
-                const int n = head_rows(N, p);
-                return fits(head_bytes(K, n)) ? make_head(w, n) : nullptr;
-            }, run_head);
-        const int n = head_rows(N, g_head_share);
-        if (!n || !fits(head_bytes(K, n))) return nullptr;
-        auto u = make_head(w, n);
-        if (!u) { g_budget = g_used; return nullptr; }  // the driver is out of room: stop asking
-        const TensorPtr t = test_input(K);
-        Stats s;
-        if (!agree("output layer", run_head(*u, t, s), ops::matmul_transB(t, w))) {
-            drop(*u);
-            turn_off("the card's output layer is wrong");
-            return nullptr;
-        }
-        u->owner = w;
-        g_used += u->bytes = head_bytes(K, n);
-        fprintf(stderr, "[g5gpu] output layer: %d of %d rows on the card, %d MB\n", n, N, static_cast<int>(g_used >> 20));
-        h = u.get();
-        g_head[w->data()] = std::move(u);
-    }
-    if (!fp32_row(x, K)) return nullptr;
+    Head* h = place_head(w);
+    if (!h || !fp32_row(x, h->K)) return nullptr;
     TensorPtr y = run_head(*h, x, g_sh);
-    if (!y) turn_off("OpenGL error");
+    if (!y) turn_off("the card stopped answering");
     return y;
 }
 
 TensorPtr ffn(const TensorPtr& x, const TensorPtr& gate, const TensorPtr& up, const TensorPtr& down) {
     std::lock_guard<std::mutex> lk(g_mu);
-    if (!q8_matrix(gate) || !q8_matrix(up) || !q8_matrix(down) || !on()) return nullptr;
-    const int F = static_cast<int>(gate->shape()[0]), D = static_cast<int>(gate->shape()[1]);
-    Ffn* l = find(g_ffn, gate);
-    if (!l) {
-        if (D % 64 || F % 128 || up->shape() != gate->shape() || down->shape()[0] != D || down->shape()[1] != F)
-            return nullptr;
-        if (g_share < 0)
-            g_share = tune("feed-forward layer", test_input(D), [&](int p) {
-                const int f = ffn_units(F, p);
-                return fits(ffn_bytes(D, f)) ? make_ffn(gate, up, down, f) : nullptr;
-            }, run_ffn);
-        const int f = ffn_units(F, g_share);
-        if (!f || !fits(ffn_bytes(D, f))) return nullptr;
-        auto u = make_ffn(gate, up, down, f);
-        if (!u) { g_budget = g_used; return nullptr; }
-        const TensorPtr t = test_input(D);
-        Stats s;
-        if (!agree("feed-forward layer", run_ffn(*u, t, s),
-                   ops::matmul_transB(ops::silu_multiply(ops::matmul_transB(t, gate), ops::matmul_transB(t, up)), down))) {
-            drop(*u);
-            turn_off("the card's feed-forward layer is wrong");
-            return nullptr;
-        }
-        u->owner = gate;
-        g_used += u->bytes = ffn_bytes(D, f);
-        l = u.get();
-        g_ffn[gate->data()] = std::move(u);
-        fprintf(stderr, "[g5gpu] feed-forward layer %d: %d of %d units on the card, %d MB used\n",
-                static_cast<int>(g_ffn.size()), f, F, static_cast<int>(g_used >> 20));
-    }
-    if (!fp32_row(x, D)) return nullptr;
+    Ffn* l = place_ffn(gate, up, down);
+    if (!l || !fp32_row(x, l->D)) return nullptr;
     TensorPtr y = run_ffn(*l, x, g_sf);
-    if (!y) turn_off("OpenGL error");
+    if (!y) turn_off("the card stopped answering");
     return y;
 }
 

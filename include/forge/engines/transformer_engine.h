@@ -137,6 +137,9 @@ public:
     // Access to unified model weights
     const ModelWeights& weights() const { return weights_; }
     ModelWeights& weights() { return weights_; }
+#ifdef FORGE_G5_GPU
+    void prepare_g5_gpu();  // see forge/g5_gpu.h
+#endif
 
     // Graph-based execution mode
     void set_use_graph(bool use_graph) { use_graph_ = use_graph; }

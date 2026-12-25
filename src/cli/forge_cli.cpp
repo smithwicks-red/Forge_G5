@@ -816,6 +816,10 @@ int run_cli(const CliArgs& args) {
         }
     }
 
+#ifdef FORGE_G5_GPU
+    if (tfm_eng) tfm_eng->prepare_g5_gpu();
+#endif
+
     auto t5 = std::chrono::high_resolution_clock::now();
     double ctx_ms = std::chrono::duration<double, std::milli>(t5 - t4).count();
     double total_ms = std::chrono::duration<double, std::milli>(t5 - t0).count();

@@ -73,6 +73,17 @@ TransformerEngine::TransformerEngine(Model& model, InferenceContext& ctx)
     graph_runtime_.set_builder(plan_.graph_builder);
 }
 
+#ifdef FORGE_G5_GPU
+void TransformerEngine::prepare_g5_gpu() {
+    // The output layer first: one round trip for a quarter of a small model's work.
+    const auto& cfg = model_.config();
+    g5gpu::prepare_head(weights_.output_weight || !cfg.tie_embeddings ? weights_.output_weight
+                                                                      : weights_.token_embedding);
+    if (cfg.ffn_type != FFNType::SiLUGated) return;
+    for (const auto& lw : weights_.layers) g5gpu::prepare_ffn(lw.w1(), lw.w3(), lw.w2());
+}
+#endif
+
 void TransformerEngine::reset() {
     kv_cache_.reset();
     if (kv_memory_) {

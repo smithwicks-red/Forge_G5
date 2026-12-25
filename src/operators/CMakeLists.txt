@@ -128,4 +128,7 @@ if(FORGE_G5_GPU)
     set(FORGE_G5_GPU_LIBS EGL GL CACHE STRING "GL libraries for a Linux test build")
     target_link_libraries(forge_ops PUBLIC ${FORGE_G5_GPU_LIBS})
   endif()
+  # cmake --build <dir> --target test_gpu_split
+  add_executable(test_gpu_split EXCLUDE_FROM_ALL ${CMAKE_SOURCE_DIR}/g5/tests/test_gpu_split.cpp)
+  target_link_libraries(test_gpu_split PRIVATE forge_ops forge_core)
 endif()

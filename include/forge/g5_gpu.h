@@ -23,6 +23,9 @@ namespace g5gpu {
 TensorPtr ffn(const TensorPtr& x, const TensorPtr& gate, const TensorPtr& up,
               const TensorPtr& down);
 TensorPtr head(const TensorPtr& x, const TensorPtr& w);
+// The same placement ahead of time, so the first tokens are not held up by it.
+void prepare_ffn(const TensorPtr& gate, const TensorPtr& up, const TensorPtr& down);
+void prepare_head(const TensorPtr& w);
 
 }  // namespace g5gpu
 }  // namespace forge

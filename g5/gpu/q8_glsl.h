@@ -71,14 +71,20 @@ static void q8_free(Q8Mat *m) {
     tex_free(&m->S); tex_free(&m->part);
     m->tiles = 0;
 }
-/* blk: first block of row 0; rows are stride bytes apart. 1 = ok. */
+/* Can this shape be placed? */
+static int q8_shape_ok(int R, int K) {
+    int t = (K + Q8_MAXTEX - 1) / Q8_MAXTEX;
+    return R > 0 && K > 0 && t <= 4 && K % (64 * t) == 0 && R % 4 == 0 && R / 4 <= Q8_MAXTEX;
+}
+/* blk: first block of row 0; rows are stride bytes apart. 1 = ok; 0 with
+ * g_gl_bad set means an OpenGL error, such as no memory. */
 static int q8_new(Q8Mat *m, int R, int K, const unsigned char *blk, size_t stride) {
     int r, c, b, i, nb = K / 32;
     unsigned char *t;
     unsigned short *s;
     memset(m, 0, sizeof *m);
+    if (!q8_shape_ok(R, K)) return 0;
     m->tiles = (K + Q8_MAXTEX - 1) / Q8_MAXTEX;
-    if (m->tiles > 4 || K % (64 * m->tiles) || R % 4 || R / 4 > Q8_MAXTEX) { m->tiles = 0; return 0; }
     m->R = R; m->K = K; m->tilew = K / m->tiles; m->bytes = q8_size(R, K);
     if (!q8_prog) {
         char *src = q8_src();
@@ -107,9 +113,14 @@ static int q8_new(Q8Mat *m, int R, int K, const unsigned char *blk, size_t strid
     m->S = tex_new(nb, R / 4, GL_RGBA16F_ARB, GL_HALF_FLOAT_ARB, s);
     m->part = tex_new(nb / Q8_NB, R / 4, GL_RGBA32F_ARB, GL_FLOAT, NULL);
     free(t); free(s);
-    if (gl_check("q8_new")) { q8_free(m); return 0; }
+    gl_check("q8_new");
+    if (g_gl_bad) { q8_free(m); return 0; }
     return 1;
 }
+/* q8_watch set: note in q8_soft any pass the driver runs in software */
+static int q8_watch, q8_soft;
+static void q8_look(void) { if (q8_watch && !gl_on_gpu()) q8_soft = 1; }
+
 /* column ycol of y = M x */
 static void q8_mul(Q8Mat *m, Tex *x, Tex *y, int ycol) {
     int i, f = m->tilew / 32 / Q8_NB;
@@ -120,11 +131,13 @@ static void q8_mul(Q8Mat *m, Tex *x, Tex *y, int ycol) {
         bind(0, &m->W[i]);
         glUniform1f(q8_band, (float)(i * m->tilew));
         quad(i * f, 0, f, m->R / 4, (float)(i * f), 0);
+        q8_look();
     }
     glUseProgram(m->red);
     target(y);
     bind(0, &m->part);
     quad(ycol, 0, 1, m->R / 4, 0, 0);
+    q8_look();
 }
 
 static const char *q8_swiglu_fs =

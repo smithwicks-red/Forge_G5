@@ -43,6 +43,7 @@
 #endif
 
 static int g_quiet;
+static int g_gl_bad; /* set by any OpenGL error; the caller clears it */
 static double now_s(void) {
     struct timeval t;
     gettimeofday(&t, NULL);
@@ -61,7 +62,7 @@ static void die(const char *fmt, ...) {
 
 static int gl_check(const char *what) {
     GLenum e = glGetError();
-    if (e) glog("GL ERROR 0x%x at %s\n", (unsigned)e, what);
+    if (e) { glog("GL ERROR 0x%x at %s\n", (unsigned)e, what); g_gl_bad = 1; }
     return e != 0;
 }
 
@@ -88,8 +89,8 @@ static const char *gl_try_open(void) {
     }
     return NULL;
 }
-/* Make the context current on the calling thread. */
-static void gl_here(void) { if (CGLGetCurrentContext() != g_cgl) CGLSetCurrentContext(g_cgl); }
+/* Make the context current on the calling thread. 1 = ok. */
+static int gl_here(void) { return CGLGetCurrentContext() == g_cgl || !CGLSetCurrentContext(g_cgl); }
 /* 1 = the current draw state runs its fragment shader on the GPU. */
 static int gl_on_gpu(void) {
     GLint f = -1, v = -1;
@@ -100,8 +101,8 @@ static int gl_on_gpu(void) {
 #elif defined(G5GL_OSMESA)
 static OSMesaContext g_os;
 static unsigned char g_osbuf[16 * 16 * 4];
-static void gl_here(void) {
-    if (OSMesaGetCurrentContext() != g_os) OSMesaMakeCurrent(g_os, g_osbuf, GL_UNSIGNED_BYTE, 16, 16);
+static int gl_here(void) {
+    return OSMesaGetCurrentContext() == g_os || OSMesaMakeCurrent(g_os, g_osbuf, GL_UNSIGNED_BYTE, 16, 16);
 }
 static const char *gl_try_open(void) {
     g_os = OSMesaCreateContextExt(OSMESA_BGRA, 0, 0, 0, NULL);
@@ -128,9 +129,9 @@ static const char *gl_try_open(void) {
     if (!eglMakeCurrent(g_egl, EGL_NO_SURFACE, EGL_NO_SURFACE, g_ctx)) return "eglMakeCurrent failed";
     return NULL;
 }
-static void gl_here(void) {
+static int gl_here(void) {
     eglBindAPI(EGL_OPENGL_API);
-    if (eglGetCurrentContext() != g_ctx) eglMakeCurrent(g_egl, EGL_NO_SURFACE, EGL_NO_SURFACE, g_ctx);
+    return eglGetCurrentContext() == g_ctx || eglMakeCurrent(g_egl, EGL_NO_SURFACE, EGL_NO_SURFACE, g_ctx);
 }
 static int gl_on_gpu(void) { return 1; }
 #endif
@@ -184,7 +185,7 @@ static int target(Tex *t) {
     glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, g_fbo);
     glFramebufferTexture2DEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, RECT, t->id, 0);
     s = glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT);
-    if (s != GL_FRAMEBUFFER_COMPLETE_EXT) { glog("FBO incomplete 0x%x\n", (unsigned)s); return 0; }
+    if (s != GL_FRAMEBUFFER_COMPLETE_EXT) { glog("FBO incomplete 0x%x\n", (unsigned)s); g_gl_bad = 1; return 0; }
     return 1;
 }
 static void readback(Tex *t, int x, int y, int w, int h, GLenum type, void *out) {
