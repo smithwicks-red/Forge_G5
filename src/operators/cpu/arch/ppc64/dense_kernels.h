@@ -65,7 +65,7 @@ static inline void dense_dot_row(const float* a, const typename Src::T* w, int K
     int k = 0;
     for (; k + 31 < K; k += 32) {
         const uint8_t* q = reinterpret_cast<const uint8_t*>(w + k) + pf;
-        ppc_dcbt_span<128>(q);  // 32 weights are 64 or 128 bytes
+        if (pf) ppc_dcbt_span<128>(q);  // 32 weights are 64 or 128 bytes
         __vector float w0, w1, w2, w3, w4, w5, w6, w7;
         Src::load8(w + k, w0, w1);
         Src::load8(w + k + 8, w2, w3);
@@ -154,6 +154,17 @@ template <typename Src>
 static inline void gemm_dense_transB_ppc(const float* a, const typename Src::T* b, float* out,
                                          int M, int K, int N) {
     if (M <= 0 || N <= 0) return;
+    // Long prompts in pieces of 256 rows, so the scratch buffers stay bounded
+    // and the packed activations of a slab stay in the L2 cache. The last piece
+    // takes up to 3 extra rows rather than leaving fewer than 4.
+    if (M >= 512) {
+        for (int m = 0; m < M;) {
+            const int c = M - m < 260 ? M - m : 256;
+            gemm_dense_transB_ppc<Src>(a + (size_t)m * K, b, out + (size_t)m * N, c, K, N);
+            m += c;
+        }
+        return;
+    }
     if (M < 4) {
         const size_t stride = ((size_t)K + 3) & ~size_t(3);
         std::unique_ptr<PpcAlignedFloats> copy;

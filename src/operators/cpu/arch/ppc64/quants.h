@@ -468,6 +468,13 @@ static inline DotQ8KFn get_dot_q8k_fn(DataType dt) {
 template <typename GemmFn>
 static inline void fused_ffn_up_gemm_vsx(const float* a, const uint8_t* gate, const uint8_t* up,
                                          float* out, int K, int N, int M, GemmFn gemm) {
+    if (M >= 512) {  // bound the temporaries for long prompts
+        for (int m = 0, c; m < M; m += c) {
+            c = M - m < 260 ? M - m : 256;
+            fused_ffn_up_gemm_vsx(a + (size_t)m * K, gate, up, out + (size_t)m * N, K, N, c, gemm);
+        }
+        return;
+    }
     const size_t total = (size_t)M * N;
     std::vector<float> g(total), u(total);
     gemm(a, gate, g.data(), M, K, N);
@@ -491,6 +498,14 @@ static inline void fused_ffn_up_gemm_vsx(const float* a, const uint8_t* gate, co
 template <typename GemmFn>
 static inline void fused_residual_gemm_vsx(const float* a, const uint8_t* w, const float* r,
                                            float* o, int K, int N, int M, GemmFn gemm) {
+    if (M >= 512) {
+        for (int m = 0, c; m < M; m += c) {
+            c = M - m < 260 ? M - m : 256;
+            fused_residual_gemm_vsx(a + (size_t)m * K, w, r + (size_t)m * N, o + (size_t)m * N, K, N,
+                                    c, gemm);
+        }
+        return;
+    }
     std::vector<float> dot((size_t)M * N);
     gemm(a, w, dot.data(), M, K, N);
     add_f32_vec(r, dot.data(), o, M * N);

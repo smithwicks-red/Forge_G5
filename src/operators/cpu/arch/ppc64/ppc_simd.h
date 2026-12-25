@@ -347,7 +347,9 @@ inline const int g_ppc_pattn = ppc_env_int("FORGE_PPC_PATTN", 1, 0, 1);
 // old n-outer order. Job 024 (G5): Q8_0 0.5B prefill +4-7% with order 1 and
 // KB >= 8; the 4B K-quants were 3% slower with it (they are compute-bound),
 // so K-quants default to 0 and the 32-element formats to 1.
-// FORGE_PPC_MT / FORGE_PPC_NT: M and N tile sizes (<= 64).
+// FORGE_PPC_MT / FORGE_PPC_NT: M and N tile sizes (NT <= 64). MT = 0 (default)
+// picks the largest M tile whose activations fit in half the L2 next to the
+// weight tile (ppc_auto_mt): each weight is read from RAM once per M tile.
 inline const int g_ppc_kq_order = ppc_env_int("FORGE_PPC_KQORD", 0, 0, 1);
 inline const int g_ppc_q32_order = ppc_env_int("FORGE_PPC_Q32ORD", 1, 0, 1);
 inline const int g_ppc_kb = ppc_env_int("FORGE_PPC_KB", 8, 1, 64);
@@ -372,8 +374,17 @@ inline const int g_ppc_q32w2 = ppc_env_int("FORGE_PPC_Q32W2", 1, 0, 1);
 // FORGE_PPC_QACT=1: AltiVec activation quantization and interleave for the
 // 32-element-block GEMVs (bit-identical); 0 = the scalar code (A/B only).
 inline const int g_ppc_qact = ppc_env_int("FORGE_PPC_QACT", 1, 0, 1);
-inline const int g_ppc_mt = ppc_env_int("FORGE_PPC_MT", 32, 4, 64);
+inline const int g_ppc_mt = ppc_env_int("FORGE_PPC_MT", 0, 0, 256);
 inline const int g_ppc_nt = ppc_env_int("FORGE_PPC_NT", 32, 1, 64);
+// M tile for K-element activation rows of act_bytes each and a weight tile of
+// tile_bytes: a multiple of 4 in [32, 256], or FORGE_PPC_MT (rounded to 4).
+static inline int ppc_auto_mt(size_t act_bytes, size_t tile_bytes) {
+    if (g_ppc_mt > 0) return g_ppc_mt < 4 ? 4 : g_ppc_mt & ~3;
+    const size_t budget = (size_t)576 << 10;
+    const size_t room = tile_bytes < budget ? budget - tile_bytes : 0;
+    const size_t mt = room / (act_bytes ? act_bytes : 1) & ~size_t(3);
+    return mt < 32 ? 32 : mt > 256 ? 256 : (int)mt;
+}
 // FORGE_PPC_KQ1I=1: integer-epilogue one-row K-quant kernels (decode);
 // 0 = the float-epilogue *_block_vepi kernels (A/B only).
 inline const int g_ppc_kq1i = ppc_env_int("FORGE_PPC_KQ1I", 1, 0, 1);

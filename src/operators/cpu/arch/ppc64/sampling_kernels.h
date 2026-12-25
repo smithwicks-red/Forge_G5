@@ -26,17 +26,22 @@ static inline __vector float vector_tanh_vsx(__vector float z) {
     return ppc_div(e2z - one, e2z + one);
 }
 
-// ---- max_f32 ----
+// vec_max would keep a NaN in its lane and lose that lane's maximum.
+static FORGE_PPC_INLINE __vector float max_skip_nan(__vector float m, __vector float x) {
+    return vec_sel(m, x, vec_cmpgt(x, m));
+}
+
+// ---- max_f32: NaNs are ignored ----
 static inline float max_f32(const float* data, int n) {
-    float result = data[0];
+    float result = data[0] == data[0] ? data[0] : -__builtin_huge_valf();
     int i = 0;
     if (n >= 16) {
-        __vector float m0 = ppc_load(data), m1 = m0, m2 = m0, m3 = m0;
+        __vector float m0 = vec_splats(result), m1 = m0, m2 = m0, m3 = m0;
         for (; i + 15 < n; i += 16) {
-            m0 = vec_max(m0, ppc_load(data + i));
-            m1 = vec_max(m1, ppc_load(data + i + 4));
-            m2 = vec_max(m2, ppc_load(data + i + 8));
-            m3 = vec_max(m3, ppc_load(data + i + 12));
+            m0 = max_skip_nan(m0, ppc_load(data + i));
+            m1 = max_skip_nan(m1, ppc_load(data + i + 4));
+            m2 = max_skip_nan(m2, ppc_load(data + i + 8));
+            m3 = max_skip_nan(m3, ppc_load(data + i + 12));
         }
         alignas(16) float f[4];
         ppc_store_aligned(vec_max(vec_max(m0, m1), vec_max(m2, m3)), f);

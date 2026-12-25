@@ -964,7 +964,10 @@ static inline void gemm_q32_panel(const float* a, const uint8_t* w, const uint8_
                 for (int r = 0; r < 4 && 4 * p + r < M; ++r) q8[4 * p + r].reset();
         }
     });
-    const int MT = g_ppc_mt / 4, NT = g_ppc_nt, CB = g_ppc_kb;  // panels, rows, block groups
+    const int NT = g_ppc_nt, CB = g_ppc_kb;  // weight rows, block groups
+    // Panels per tile. A tile walks K in chunks, so the weight tile is only
+    // NT rows x CB groups; the activations of the whole tile must stay in L2.
+    const int MT = ppc_auto_mt(pbytes / 4, (size_t)NT * CB * 144) / 4;
     cpu::parallel_for_chunks(N, NT, [&](int n0, int n1) {
         std::unique_ptr<__vector float[]> buf(new __vector float[(size_t)4 * MT * NT]);
         for (int nt = n0; nt < n1; nt += NT) {
@@ -1157,7 +1160,7 @@ static inline void gemv_q32_transB_ppc(const float* a, const uint8_t* w, float* 
     // interleaved kernels; bit-identical to them.
     size_t rrow = 0;
     const uint8_t* wr = (inter && X4rRange != nullptr && RGet != nullptr) ? RGet(w, K, N, &rrow) : nullptr;
-    if (wr != nullptr && Panel != nullptr && g_ppc_q32p) {
+    if (wr != nullptr && Panel != nullptr && g_ppc_q32p && g_ppc_q32w2) {
         Panel(a, w, wr, rrow, out, M, K, N);
         return;
     }
@@ -1173,7 +1176,7 @@ static inline void gemv_q32_transB_ppc(const float* a, const uint8_t* w, float* 
         // each group of 4 activation rows sweeps the tile's weight rows while
         // the chunk is L1-resident. Accumulators persist across chunks and the
         // blocks are still added in ascending order: bit-identical results.
-        const int MT = g_ppc_mt, NT = g_ppc_nt, CB = 4 * g_ppc_kb;
+        const int MT = g_ppc_mt >= 4 && g_ppc_mt <= 64 ? g_ppc_mt : 32, NT = g_ppc_nt, CB = 4 * g_ppc_kb;
         const int nb = K / 32, nb4 = nb & ~3;
         cpu::parallel_for_chunks(N, NT, [&](int n0, int n1) {
             std::unique_ptr<__vector float[]> buf(new __vector float[(size_t)2 * MT * NT]);

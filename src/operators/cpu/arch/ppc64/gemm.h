@@ -1208,7 +1208,10 @@ using KQuantBlockVec = __vector float (*)(const uint8_t*, const int8_t*, const i
 // The M > 1 (prefill) part of gemm_kquant_vepi. D4: BlockX4 takes the
 // replicated activation scales (activations_q8_K::scale4) instead of d; B8: the
 // 32-element activation sums (bs8) instead of the 16-element ones.
-template <KQuantBlockVec BlockVec, KQuantBlockX4 BlockX4, bool D4, bool B8 = false>
+// Row1, if given, takes the one or two rows left over after the groups of four
+// (three are padded to four); it and BlockX4 must agree bit for bit.
+template <KQuantBlockVec BlockVec, KQuantBlockX4 BlockX4, bool D4, bool B8 = false,
+          KQuantRow1 Row1 = nullptr>
 static void kq_tiled(const activations_q8_K& q8, const uint8_t* w, float* out, int M, int N,
                      int block_bytes) {
     const int nb = q8.nb;
@@ -1224,7 +1227,7 @@ static void kq_tiled(const activations_q8_K& q8, const uint8_t* w, float* out, i
         // traffic per MAC). Each output keeps its float accumulator in a tile
         // buffer between chunks and still adds the blocks in ascending i, so
         // results are bit-identical to the old order.
-        const int MT = g_ppc_mt, NT = g_ppc_nt, KB = g_ppc_kb;
+        const int MT = g_ppc_mt >= 4 && g_ppc_mt <= 64 ? g_ppc_mt : 32, NT = g_ppc_nt, KB = g_ppc_kb;
         cpu::parallel_for_chunks(N, NT, [&](int n0, int n1) FORGE_PPC_NOSCHED {
             __vector float accbuf[64 * 64];
             for (int nt = n0; nt < n1; nt += NT) {
@@ -1281,7 +1284,10 @@ static void kq_tiled(const activations_q8_K& q8, const uint8_t* w, float* out, i
         });
         return;
     }
-    const int MT = 32, NT = 32;
+    const int NT = 32;
+    // Activations per row: K int8 quants, 16-bit sums and scales.
+    const int MT = ppc_auto_mt((size_t)nb * 320, NT * row_bytes);
+    const int pf = ppc_pf_bytes();
     cpu::parallel_for_chunks(N, NT, [&](int n0, int n1) FORGE_PPC_NOSCHED {
         for (int nt = n0; nt < n1; nt += NT) {
             const int nt1 = nt + NT < n1 ? nt + NT : n1;
@@ -1291,22 +1297,31 @@ static void kq_tiled(const activations_q8_K& q8, const uint8_t* w, float* out, i
                     const uint8_t* row = w + (size_t)n * row_bytes;
                     int m = mt;
                     if (BlockX4 != nullptr && g_ppc_prefill_x4)
-                        for (; m + 4 <= mt1; m += 4) {
+                        for (; m + 4 <= mt1 || (Row1 != nullptr && m + 3 == mt1); m += 4) {
+                            const int m3 = m + 3 < mt1 ? m + 3 : m + 2;  // pad 3 rows to 4
+                            // The tile's first pass over a weight row reads it from RAM.
+                            const int ahead = m == mt ? pf : 0;
                             __vector float acc[4];
                             for (int r = 0; r < 4; ++r) acc[r] = vec_splats(0.0f);
                             for (int i = 0; i < nb; ++i) {
+                                if (ahead) ppc_dcbt_span<256>(row + (size_t)i * block_bytes + ahead);
                                 const int8_t* qq[4] = {q8.q(m, i), q8.q(m + 1, i), q8.q(m + 2, i),
-                                                       q8.q(m + 3, i)};
+                                                       q8.q(m3, i)};
                                 const auto bsum = [&](int r) { return B8 ? q8.bs8(r, i) : q8.bs(r, i); };
-                                const int16_t* bb[4] = {bsum(m), bsum(m + 1), bsum(m + 2), bsum(m + 3)};
+                                const int16_t* bb[4] = {bsum(m), bsum(m + 1), bsum(m + 2), bsum(m3)};
                                 const float* dd[4] = {D4 ? q8.scale4(m, i) : q8.d.data() + (size_t)m * nb + i,
                                                       D4 ? q8.scale4(m + 1, i) : q8.d.data() + (size_t)(m + 1) * nb + i,
                                                       D4 ? q8.scale4(m + 2, i) : q8.d.data() + (size_t)(m + 2) * nb + i,
-                                                      D4 ? q8.scale4(m + 3, i) : q8.d.data() + (size_t)(m + 3) * nb + i};
+                                                      D4 ? q8.scale4(m3, i) : q8.d.data() + (size_t)m3 * nb + i};
                                 BlockX4(row + (size_t)i * block_bytes, qq, bb, dd, acc);
                             }
-                            for (int r = 0; r < 4; ++r) ppc_hsum_store(acc[r], out + (size_t)(m + r) * N + n);
+                            for (int r = 0; r < 4 && m + r < mt1; ++r)
+                                ppc_hsum_store(acc[r], out + (size_t)(m + r) * N + n);
                         }
+                    if (Row1 != nullptr)
+                        for (; m < mt1; ++m)
+                            Row1(row, q8.q(m, 0), q8.bs(m, 0), q8.bs8(m, 0), q8.scale4(m, 0), nb,
+                                 m == mt ? pf : 0, out + (size_t)m * N + n);
                     for (; m < mt1; ++m) {
                         const float* dm = q8.d.data() + (size_t)m * nb;
                         __vector float acc = vec_splats(0.0f);
@@ -1337,7 +1352,7 @@ static void gemm_kquant_vepi(const float* a, const uint8_t* w, float* out, int M
         // every 4 KB page) and, with FORGE_PPC_ROWS=2, two rows per pass (FORGE_PPC_ROWS=2) so the activation
         // block loads and scale splats are shared between the rows.
         const int pf = ppc_pf_bytes();
-        if (Row1 != nullptr && g_ppc_kq1i) {
+        if (Row1 != nullptr && g_ppc_kq1i && ppc_gemv_rows() < 2) {
             cpu::parallel_for_chunks(N, 4, [&](int n0, int n1) {
                 for (int n = n0; n < n1; ++n)
                     Row1(w + (size_t)n * row_bytes, q8.q(0, 0), q8.bs(0, 0), q8.bs8(0, 0),
@@ -1385,7 +1400,10 @@ static void gemm_kquant_vepi(const float* a, const uint8_t* w, float* out, int M
         return;
     }
     if (BlockX4s != nullptr && g_ppc_prefill_x4 && g_ppc_kqx4i && g_ppc_kqs)
-        kq_tiled<BlockVec, BlockX4s, true, S8>(q8, w, out, M, N, block_bytes);
+        if (g_ppc_kq1i)
+            kq_tiled<BlockVec, BlockX4s, true, S8, Row1>(q8, w, out, M, N, block_bytes);
+        else
+            kq_tiled<BlockVec, BlockX4s, true, S8>(q8, w, out, M, N, block_bytes);
     else if (BlockX4i != nullptr && g_ppc_prefill_x4 && g_ppc_kqx4i)
         kq_tiled<BlockVec, BlockX4i, true>(q8, w, out, M, N, block_bytes);
     else
