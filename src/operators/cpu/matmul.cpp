@@ -378,7 +378,7 @@ TensorPtr matmul(const TensorPtr& a, const TensorPtr& b, const TensorPtr& bias) 
 // Reduces OpenMP fork/join overhead and redundant Q8_K quantization.
 // ============================================================================
 
-#ifdef FORGE_PPC_LOWBIT_KERNELS
+#if defined(USE_ALTIVEC)
 // Every weight has the dtype and shape of the first (mixed-precision experts do not).
 static bool same_layout(const std::vector<TensorPtr>& weights) {
     for (const auto& w : weights)
@@ -387,6 +387,31 @@ static bool same_layout(const std::vector<TensorPtr>& weights) {
     return true;
 }
 #endif
+
+#if defined(USE_ALTIVEC)
+static bool gemv_jobs_altivec(const std::vector<GemvJob>& jobs) {
+    std::vector<cpu::GemvJobPpc> j;
+    j.reserve(jobs.size());
+    for (const auto& g : jobs)
+        j.push_back({g.w->dtype(), g.x, static_cast<const uint8_t*>(g.w->data()), g.out,
+                     static_cast<int>(g.w->shape()[1]), static_cast<int>(g.w->shape()[0])});
+    PERF_SCOPE("matmul_transB/gemv_jobs");
+    return cpu::gemv_jobs(j);
+}
+#endif
+
+void gemv_multi(const std::vector<GemvJob>& jobs) {
+#if defined(USE_ALTIVEC)
+    if (gemv_jobs_altivec(jobs)) return;
+#endif
+    for (const auto& g : jobs) {
+        const auto x = std::make_shared<Tensor>(
+            Tensor::from_buffer(const_cast<float*>(g.x), DataType::FP32, {1, g.w->shape()[1]},
+                                DeviceType::CPU, false));
+        const auto r = matmul_transB(x, g.w);
+        std::memcpy(g.out, r->data(), static_cast<size_t>(g.w->shape()[0]) * sizeof(float));
+    }
+}
 
 TensorPtr matmul_transB_shared_input(const TensorPtr& input,
                                       const std::vector<TensorPtr>& weights) {
@@ -448,6 +473,15 @@ TensorPtr matmul_transB_shared_input(const TensorPtr& input,
     }
 #elif defined(USE_NEON) || defined(USE_ALTIVEC)
     {
+#if defined(USE_ALTIVEC)
+        if (M == 1 && same_layout(weights)) {
+            std::vector<GemvJob> jobs;
+            for (int w = 0; w < n_w; ++w)
+                jobs.push_back({static_cast<const float*>(input->data()), weights[w],
+                                o_data + (size_t)w * N});
+            if (gemv_jobs_altivec(jobs)) return out;
+        }
+#endif
 #ifdef FORGE_PPC_LOWBIT_KERNELS
         if (M == 1 && same_layout(weights)) {
             std::vector<const uint8_t*> w_ptrs;
@@ -569,6 +603,15 @@ TensorPtr matmul_transB_batched_pairs(const TensorPtr& inputs,
     }
 #elif defined(USE_NEON) || defined(USE_ALTIVEC)
     {
+#if defined(USE_ALTIVEC)
+        if (same_layout(weights)) {
+            std::vector<GemvJob> jobs;
+            for (int w = 0; w < n_pairs; ++w)
+                jobs.push_back({static_cast<const float*>(inputs->data()) + (size_t)w * K, weights[w],
+                                o_data + (size_t)w * N});
+            if (gemv_jobs_altivec(jobs)) return out;
+        }
+#endif
 #ifdef FORGE_PPC_LOWBIT_KERNELS
         if (same_layout(weights)) {
             std::vector<const uint8_t*> w_ptrs;

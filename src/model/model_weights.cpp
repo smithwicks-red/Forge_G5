@@ -283,7 +283,7 @@ bool ModelWeights::init(const WeightStore& store, const ModelConfig& config) {
             bool is_recurrent = (i < (int)config.head_count_kv.size()) &&
                                 config.head_count_kv[i] == 0;
             lw.layer_type = is_recurrent ? LayerType::LinearAttention : LayerType::MLA;
-        } else if (config.arch_type == "lfm2") {
+        } else if (config.arch_type == "lfm2" || config.arch_type == "lfm2moe") {
             // LiquidAI LFM2: head_count_kv[i]==0 => shortconv operator layer,
             // >0 => GQA full attention. The tensor presence check covers GGUFs
             // whose head_count_kv is scalar (parse_lfm2_config then fills the
@@ -331,7 +331,7 @@ bool ModelWeights::init(const WeightStore& store, const ModelConfig& config) {
         if (lw.layer_type == LayerType::FullAttention && !is_qwen35) {
             bool is_gemma4 = (config.arch_type == "gemma4" ||
                               config.arch_type == "gemma-embedding2");
-            bool is_lfm2 = (config.arch_type == "lfm2");
+            bool is_lfm2 = (config.arch_type == "lfm2" || config.arch_type == "lfm2moe");
             // Gemma4: wv is optional (may use wk as fallback);
             // lfm2 attention layers use the canonical attn_* names.
             if (is_lfm2) {

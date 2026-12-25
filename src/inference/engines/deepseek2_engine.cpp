@@ -3,11 +3,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <numeric>
 #include <stdexcept>
 #include <string>
 
 #include "cpu/gdn.h"
+#include "forge/inference/layers/moe_ffn.h"
 #include "forge/inference/layers/yarn_rope.h"
 #include "forge/operators.h"
 #include "forge/perf_profiler.h"
@@ -24,12 +24,6 @@ TensorPtr new_f32(int64_t rows, int64_t cols) {
 
 float* f32(const TensorPtr& t) {
     return static_cast<float*>(t->data());
-}
-
-TensorPtr swiglu(const TensorPtr& x, const TensorPtr& gate, const TensorPtr& up,
-                 const TensorPtr& down) {
-    return ops::matmul_transB(
-        ops::silu_multiply(ops::matmul_transB(x, gate), ops::matmul_transB(x, up)), down);
 }
 
 }  // namespace
@@ -266,97 +260,10 @@ TensorPtr Deepseek2Engine::attention(const TensorPtr& x, const LayerExecutionCon
     return ops::matmul_transB(out, lw.wo());
 }
 
-// Routed experts plus the shared ones. A single token runs its experts side by
-// side in one parallel region; a batch is regrouped by expert, so each expert
-// is one matmul over the tokens that chose it.
 TensorPtr Deepseek2Engine::moe(const TensorPtr& x, const LayerExecutionContext& lctx) {
-    const auto& cfg = lctx.config;
     const auto& lw = lctx.weights;
-    const int n = lctx.seq_len();
-    const int E = cfg.n_expert;
-    const int used = cfg.n_expert_used;
-    const int dim = cfg.hidden_dim;
-
-    auto out = swiglu(x, lw.ffn_gate_shexp(), lw.ffn_up_shexp(), lw.ffn_down_shexp());
-
-    struct Pick {
-        int token;
-        float w;
-    };
-    std::vector<std::vector<Pick>> picks(E);
-    const auto logits = ops::matmul_transB(x, lw.ffn_gate_inp());
-    const float* bias = lw.ffn_exp_probs_b() ? f32(lw.ffn_exp_probs_b()) : nullptr;
-    std::vector<float> p(E), sel(E);
-    std::vector<int> idx(E);
-    for (int t = 0; t < n; ++t) {
-        const float* l = f32(logits) + static_cast<size_t>(t) * E;
-        if (cfg.moe_gating_func == 2) {
-            for (int e = 0; e < E; ++e) p[e] = 1.0f / (1.0f + std::exp(-l[e]));
-        } else {
-            const float mx = *std::max_element(l, l + E);
-            float sum = 0.0f;
-            for (int e = 0; e < E; ++e) sum += p[e] = std::exp(l[e] - mx);
-            for (int e = 0; e < E; ++e) p[e] /= sum;
-        }
-        for (int e = 0; e < E; ++e) sel[e] = bias ? p[e] + bias[e] : p[e];
-        std::iota(idx.begin(), idx.end(), 0);
-        std::partial_sort(idx.begin(), idx.begin() + used, idx.end(), [&](int a, int b) {
-            return sel[a] != sel[b] ? sel[a] > sel[b] : a < b;
-        });
-        float scale = cfg.moe_weights_scale != 0.0f ? cfg.moe_weights_scale : 1.0f;
-        if (cfg.moe_weights_norm) {
-            float sum = 0.0f;
-            for (int i = 0; i < used; ++i) sum += p[idx[i]];
-            scale /= std::max(sum, 1e-12f);
-        }
-        for (int i = 0; i < used; ++i) picks[idx[i]].push_back({t, p[idx[i]] * scale});
-    }
-
-    const auto expert = [&](const TensorPtr& t, int e) {
-        auto view = ops::expert_quant_view(t, e, E);
-        if (!view) throw std::runtime_error("Deepseek2Engine: unexpected expert tensor shape");
-        return view;
-    };
-    const auto accumulate = [&](const float* src, const Pick& pk) {
-        float* dst = f32(out) + static_cast<size_t>(pk.token) * dim;
-        for (int i = 0; i < dim; ++i) dst[i] += pk.w * src[i];
-    };
-
-    if (n == 1) {
-        std::vector<TensorPtr> gate_up, down;
-        std::vector<Pick> order;
-        for (int e = 0; e < E; ++e)
-            if (!picks[e].empty()) {
-                order.push_back(picks[e][0]);
-                gate_up.push_back(expert(lw.ffn_gate_exps(), e));
-                down.push_back(expert(lw.ffn_down_exps(), e));
-            }
-        for (int e = 0; e < E; ++e)
-            if (!picks[e].empty()) gate_up.push_back(expert(lw.ffn_up_exps(), e));
-        const auto gu = ops::matmul_transB_shared_input(x, gate_up);
-        const int ff = static_cast<int>(gu->shape()[1]);
-        const auto part = [&](int first) {
-            return std::make_shared<Tensor>(
-                Tensor::from_buffer(f32(gu) + static_cast<size_t>(first) * ff, DataType::FP32,
-                                    {used, ff}, DeviceType::CPU, false));
-        };
-        const auto res =
-            ops::matmul_transB_batched_pairs(ops::silu_multiply(part(0), part(used)), down);
-        for (int i = 0; i < used; ++i) accumulate(f32(res) + static_cast<size_t>(i) * dim, order[i]);
-        return out;
-    }
-
-    for (int e = 0; e < E; ++e) {
-        const auto& pe = picks[e];
-        if (pe.empty()) continue;
-        auto in = new_f32(static_cast<int64_t>(pe.size()), dim);
-        for (size_t i = 0; i < pe.size(); ++i)
-            std::memcpy(f32(in) + i * dim, f32(x) + static_cast<size_t>(pe[i].token) * dim,
-                        dim * sizeof(float));
-        const auto res = swiglu(in, expert(lw.ffn_gate_exps(), e), expert(lw.ffn_up_exps(), e),
-                                expert(lw.ffn_down_exps(), e));
-        for (size_t i = 0; i < pe.size(); ++i) accumulate(f32(res) + i * dim, pe[i]);
-    }
+    auto out = swiglu_cpu(x, lw.ffn_gate_shexp(), lw.ffn_up_shexp(), lw.ffn_down_shexp());
+    add_routed_experts_cpu(x, lctx.config, lw, out);
     return out;
 }
 
@@ -376,7 +283,7 @@ TensorPtr Deepseek2Engine::forward_layer(const TensorPtr& hidden,
     PERF_SCOPE("layer/ffn");
     const auto x = ops::rms_norm(h, lw.ffn_norm(), cfg.rms_norm_eps);
     return ops::add(h, lctx.layer_idx < cfg.leading_dense_block_count
-                           ? swiglu(x, lw.w1(), lw.w3(), lw.w2())
+                           ? swiglu_cpu(x, lw.w1(), lw.w3(), lw.w2())
                            : moe(x, lctx));
 }
 

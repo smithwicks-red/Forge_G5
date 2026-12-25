@@ -758,7 +758,7 @@ try {
                 set_if(base + ".ssm_alpha", blk + ".ssm_alpha.weight");
                 set_if(base + ".ssm_beta", blk + ".ssm_beta.weight");
                 set_if(base + ".ssm_out", blk + ".ssm_out.weight");
-            } else if (config_.arch_type == "lfm2") {
+            } else if (config_.arch_type == "lfm2" || config_.arch_type == "lfm2moe") {
                 // LFM2: hybrid shortconv operator + GQA attention layers. The
                 // canonical attn_* names mirror the qwen35 branch so the
                 // engine's attention path is shared; shortconv weights follow
@@ -772,6 +772,12 @@ try {
                 set_if(base + ".shortconv_conv", blk + ".shortconv.conv.weight");
                 set_if(base + ".shortconv_in_proj", blk + ".shortconv.in_proj.weight");
                 set_if(base + ".shortconv_out_proj", blk + ".shortconv.out_proj.weight");
+                // lfm2moe, from the leading_dense_block_count-th layer on
+                set_if(base + ".ffn_gate_inp", blk + ".ffn_gate_inp.weight");
+                set_if(base + ".ffn_exp_probs_b", blk + ".exp_probs_b.bias");
+                set_if(base + ".ffn_gate_exps", blk + ".ffn_gate_exps.weight");
+                set_if(base + ".ffn_up_exps", blk + ".ffn_up_exps.weight");
+                set_if(base + ".ffn_down_exps", blk + ".ffn_down_exps.weight");
             } else if (config_.arch_type == "spark2_5") {
                 // Spark-X2.5: fused attn_qkv [n_embd_q+2*n_embd_kv, n_embd] splits into
                 // wq/wk/wv along dim0 (row ranges stay block-aligned for GGUF quants,
@@ -883,6 +889,7 @@ try {
                 if (i >= config_.leading_dense_block_count) {
                     set_if(base + ".ffn_gate_inp", blk + ".ffn_gate_inp.weight");
                     set_if(base + ".ffn_exp_probs_b", blk + ".ffn_exp_probs_b.bias");
+                    set_if(base + ".ffn_exp_probs_b", blk + ".exp_probs_b.bias");  // llama.cpp
                     set_if(base + ".ffn_gate_exps", blk + ".ffn_gate_exps.weight");
                     set_if(base + ".ffn_up_exps", blk + ".ffn_up_exps.weight");
                     set_if(base + ".ffn_down_exps", blk + ".ffn_down_exps.weight");
@@ -927,6 +934,7 @@ try {
                 if (i >= config_.leading_dense_block_count) {
                     set_if(base + ".ffn_gate_inp", blk + ".ffn_gate_inp.weight");
                     set_if(base + ".ffn_exp_probs_b", blk + ".ffn_exp_probs_b.bias");
+                    set_if(base + ".ffn_exp_probs_b", blk + ".exp_probs_b.bias");  // llama.cpp
                     set_if(base + ".ffn_gate_exps", blk + ".ffn_gate_exps.weight");
                     set_if(base + ".ffn_up_exps", blk + ".ffn_up_exps.weight");
                     set_if(base + ".ffn_down_exps", blk + ".ffn_down_exps.weight");

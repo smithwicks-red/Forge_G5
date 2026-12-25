@@ -85,7 +85,7 @@ them on the G5 after `g5/build.sh`, and on Linux against a ppc64 cross build
 through QEMU (QEMU timings mean nothing):
 
     git fetch origin g5-golden:refs/remotes/origin/g5-golden   # data for test_lowbit
-    g5/tests/run.sh build-g5                                   # 14 tests, or name some
+    g5/tests/run.sh build-g5                                   # 16 tests, or name some
 
 `g5/tests/bench_kernels.cpp` is an on-G5 kernel microbenchmark (MAC/cycle);
 `g5/tests/bench_ops.cpp` times whole weight operations and the memory bus.

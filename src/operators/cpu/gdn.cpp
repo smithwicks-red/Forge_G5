@@ -2,19 +2,38 @@
 
 #include "gdn.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <vector>
 
 #include "forge/inference/tensor_device_utils.h"
+#include "forge/operator_matmul.h"
 #include "forge/quant_traits.h"
 
 // AVX2 vector primitives (forge::cpu::dot_f32 / scale_f32 / fmadd_f32 /
 // mul_vec_f32) — scalar fallback provided when USE_AVX2 is not defined.
 #include "simd.h"
+#include "cpu/common/thread_pool.h"
+#if defined(USE_ALTIVEC)
+#    include "cpu/arch/ppc64/ssm_kernels.h"
+#endif
 
 namespace forge {
 namespace ops {
+
+// fn(t) for every token of a prompt across the pool; one token stays here.
+template <typename Fn>
+static void for_tokens(int seq_len, const Fn& fn) {
+    if (seq_len < 8) {
+        for (int t = 0; t < seq_len; ++t) fn(t);
+        return;
+    }
+    cpu::parallel_for_chunks(seq_len, 4, [&](int t0, int t1) {
+        for (int t = t0; t < t1; ++t) fn(t);
+    });
+}
 
 TensorPtr flatten_rows(const TensorPtr& t) {
     if (!t) return nullptr;
@@ -207,32 +226,38 @@ void build_decay_gate(const TensorPtr& logits, const TensorPtr& ssm_dt_bias,
         for (int h = 0; h < num_heads; ++h) a[h] = av[h];
     }
 
-    for (int t = 0; t < seq_len; ++t) {
+    for_tokens(seq_len, [&](int t) {
         float* row = d + static_cast<int64_t>(t) * d_inner;
         for (int h = 0; h < num_heads; ++h) {
             const float ah = a[h];
             float* p = row + static_cast<int64_t>(h) * head_dim;
             const float* pb = bias.data() + static_cast<int64_t>(h) * head_dim;
+#if defined(USE_ALTIVEC)
+            if (cpu::g_ppc_ssm && head_dim % 4 == 0) {
+                cpu::kda_decay_vec(p, pb, ah, gate_lower_bound, head_dim);
+                continue;
+            }
+#endif
             for (int dd = 0; dd < head_dim; ++dd) {
                 const float f = p[dd] + pb[dd];
                 p[dd] = gate_lower_bound / (1.0f + std::exp(-(ah * f)));
             }
         }
-    }
+    });
 }
 
 // x / sqrt(sum(x^2) + eps) applied per (token, head) — llama.cpp's
 // build_gdn_l2_norm = rms_norm(x, eps/n) / sqrt(n).
 static void l2_norm_heads(float* x, int seq_len, int num_heads, int head_dim, float eps) {
     const int64_t d_inner = static_cast<int64_t>(num_heads) * head_dim;
-    for (int t = 0; t < seq_len; ++t) {
+    for_tokens(seq_len, [&](int t) {
         float* row = x + static_cast<int64_t>(t) * d_inner;
         for (int h = 0; h < num_heads; ++h) {
             float* p = row + static_cast<int64_t>(h) * head_dim;
             const float nrm = std::sqrt(forge::cpu::dot_f32(p, p, head_dim) + eps);
             forge::cpu::scale_f32(p, head_dim, 1.0f / nrm);
         }
-    }
+    });
 }
 
 TensorPtr gdn_recurrence(const TensorPtr& q, const TensorPtr& k, const TensorPtr& v,
@@ -265,12 +290,22 @@ TensorPtr gdn_recurrence(const TensorPtr& q, const TensorPtr& k, const TensorPtr
     // to the output rather than pre-scaling q).
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
     const int64_t state_size = static_cast<int64_t>(head_dim) * head_dim;
-    std::vector<float> exp_decay(head_dim);
-    std::vector<float> delta(head_dim);
 
-    for (int h = 0; h < num_heads; ++h) {
+    // Heads are independent. Running a whole prompt head by head also keeps
+    // each head's state in cache.
+    cpu::parallel_for(num_heads, [&](int h) {
         // S[i][j] lives at S[j * head_dim + i] (transposed, like ggml).
         float* S = state + static_cast<int64_t>(h) * state_size;
+#if defined(USE_ALTIVEC)
+        if (cpu::kda_vec_ok(S, head_dim)) {
+            const int64_t at = static_cast<int64_t>(h) * head_dim;
+            cpu::kda_head_run(S, head_dim, seq_len, qd + at, kd + at, vd + at, gd + at, d_inner,
+                              b + h, num_heads, od + at, scale);
+            return;
+        }
+#endif
+        std::vector<float> exp_decay(head_dim);
+        std::vector<float> delta(head_dim);
         for (int t = 0; t < seq_len; ++t) {
             const float* gt = gd + static_cast<int64_t>(t) * d_inner + h * head_dim;
             const float* qt = qd + static_cast<int64_t>(t) * d_inner + h * head_dim;
@@ -305,7 +340,7 @@ TensorPtr gdn_recurrence(const TensorPtr& q, const TensorPtr& k, const TensorPtr
                 ot[j] = forge::cpu::dot_f32(Sj, qt, head_dim) * scale;
             }
         }
-    }
+    });
     return out;
 }
 
@@ -331,7 +366,7 @@ TensorPtr gdn_output_gate(const TensorPtr& core_out, const TensorPtr& out_gate_l
                                         DeviceType::CPU);
     float* od = static_cast<float*>(out->data());
 
-    for (int t = 0; t < seq_len; ++t) {
+    for_tokens(seq_len, [&](int t) {
         const float* ct = cd + static_cast<int64_t>(t) * d_inner;
         const float* gt = gd + static_cast<int64_t>(t) * d_inner;
         float* ot = od + static_cast<int64_t>(t) * d_inner;
@@ -344,10 +379,17 @@ TensorPtr gdn_output_gate(const TensorPtr& core_out, const TensorPtr& out_gate_l
                 1.0f / std::sqrt(forge::cpu::dot_f32(cp, cp, head_dim) /
                                      static_cast<float>(head_dim) +
                                  eps);
+#if defined(USE_ALTIVEC)
+            if (cpu::g_ppc_ssm) {
+                for (int d = 0; d < head_dim; ++d) op[d] = cp[d] * inv * nw[d];
+                cpu::sigmoid_gate_f32_vec(gp, op, head_dim);
+                continue;
+            }
+#endif
             for (int d = 0; d < head_dim; ++d)
                 op[d] = cp[d] * inv * nw[d] / (1.0f + std::exp(-gp[d]));
         }
-    }
+    });
     return out;
 }
 
@@ -458,6 +500,106 @@ TensorPtr bailingmoe3_mla_attention(const TensorPtr& q_flat,
                 forge::cpu::scale_f32(o, v_dim, gv);
             }
         }
+    }
+    return out;
+}
+
+// row[0..n) -> softmax(row * scale); row[n..total) -> 0
+static void softmax_prefix(float* row, int n, int total, float scale) {
+#if defined(USE_ALTIVEC)
+    if (cpu::g_ppc_pattn) {
+        // same helpers as the prefill attention tiles
+        cpu::scale_f32(row, n, scale);
+        const float m = cpu::attn_tile_max_ppc(row, n);
+        const float sum = cpu::attn_exp_row_ppc(row, n, m);
+        cpu::scale_f32(row, n, 1.0f / sum);
+        std::memset(row + n, 0, static_cast<size_t>(total - n) * sizeof(float));
+        return;
+    }
+#endif
+    float m = -std::numeric_limits<float>::infinity();
+    for (int j = 0; j < n; ++j) {
+        row[j] *= scale;
+        if (row[j] > m) m = row[j];
+    }
+    float sum = 0.0f;
+    for (int j = 0; j < n; ++j) {
+        row[j] = std::exp(row[j] - m);
+        sum += row[j];
+    }
+    const float inv = 1.0f / sum;
+    for (int j = 0; j < n; ++j) row[j] *= inv;
+    std::memset(row + n, 0, static_cast<size_t>(total - n) * sizeof(float));
+}
+
+TensorPtr mla_latent_attention(const TensorPtr& q, const float* hist, int start_pos, int seq_len,
+                               int n_head, int dim, float scale) {
+    constexpr int kTokens = 32;  // bounds the score matrix of a long prompt
+    constexpr int kPos = 64;     // history rows per pass: 64 x 576 floats stay in L2
+    const size_t D = static_cast<size_t>(dim);
+    const float* qd = static_cast<const float*>(q->data());
+    auto out = std::make_shared<Tensor>(
+        DataType::FP32, std::vector<int64_t>{static_cast<int64_t>(seq_len) * n_head, dim},
+        DeviceType::CPU);
+    float* od = static_cast<float*>(out->data());
+    std::memset(od, 0, static_cast<size_t>(seq_len) * n_head * D * sizeof(float));
+
+    for (int t0 = 0; t0 < seq_len; t0 += kTokens) {
+        const int nt = std::min(kTokens, seq_len - t0);
+        const int rows = nt * n_head;
+        const int total = start_pos + t0 + nt;  // later positions are masked for all rows
+        const auto qv = std::make_shared<Tensor>(Tensor::from_buffer(
+            const_cast<float*>(qd) + static_cast<size_t>(t0) * n_head * D, DataType::FP32,
+            {rows, dim}, DeviceType::CPU, false));
+        const auto kv = std::make_shared<Tensor>(Tensor::from_buffer(
+            const_cast<float*>(hist), DataType::FP32, {total, dim}, DeviceType::CPU, false));
+        const auto scores = matmul_transB(qv, kv);  // [rows, total]
+        float* sd = static_cast<float*>(scores->data());
+        float* o = od + static_cast<size_t>(t0) * n_head * D;
+
+        // c[0..n) += p[0..n)[j0..j1) * hist[j0..j1)
+        const auto accumulate = [&](float* c, const float* p, int n, int j0, int j1) {
+            alignas(16) float pack[8 * kPos];
+            for (int j = j0; j < j1; j += kPos) {
+                const int nj = std::min(kPos, j1 - j);
+                for (int r = 0; r < n; r += 8) {
+                    const int nr = std::min(8, n - r);
+                    for (int i = 0; i < nr; ++i)
+                        std::memcpy(pack + static_cast<size_t>(i) * nj,
+                                    p + static_cast<size_t>(r + i) * total + j,
+                                    static_cast<size_t>(nj) * sizeof(float));
+                    cpu::simd_gemm(c + static_cast<size_t>(r) * D, pack,
+                                   hist + static_cast<size_t>(j) * D, nr, nj, dim);
+                }
+            }
+        };
+
+        if (nt > 1) {
+            cpu::parallel_for_chunks(rows, 4, [&](int r0, int r1) {
+                for (int r = r0; r < r1; ++r)
+                    softmax_prefix(sd + static_cast<size_t>(r) * total,
+                                   start_pos + t0 + r / n_head + 1, total, scale);
+                accumulate(o + static_cast<size_t>(r0) * D, sd + static_cast<size_t>(r0) * total,
+                           r1 - r0, 0, total);
+            });
+            continue;
+        }
+        // One token: few rows, long history. Split the history instead, so each
+        // core streams its own half once; the partial sums are added at the end.
+        for (int r = 0; r < rows; ++r)
+            softmax_prefix(sd + static_cast<size_t>(r) * total, total, total, scale);
+        const int nth = total >= 2 * kPos ? cpu::get_num_threads() : 1;
+        std::vector<float> part(static_cast<size_t>(nth - 1) * rows * D, 0.0f);
+        cpu::parallel_for(nth, [&](int i) {
+            const auto cut = [&](int k) {
+                return k == nth ? total : static_cast<int>(static_cast<int64_t>(total) * k / nth) & ~3;
+            };
+            accumulate(i ? part.data() + static_cast<size_t>(i - 1) * rows * D : o, sd, rows, cut(i),
+                       cut(i + 1));
+        });
+        for (int i = 1; i < nth; ++i)
+            cpu::fmadd_f32(o, part.data() + static_cast<size_t>(i - 1) * rows * D,
+                           static_cast<int>(rows * D), 1.0f);
     }
     return out;
 }

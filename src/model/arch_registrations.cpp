@@ -273,6 +273,17 @@ static ArchCapabilityAutoRegister _cap_lfm2("lfm2",
                                             ArchCapability{.use_gqa = true,
                                                            .use_qk_norm = true});
 
+// LFM2-MoE (LFM2.5-8B-A1B): the same blocks with sparse feed-forward layers. CPU only.
+static EngineAutoRegister _eng_lfm2moe(
+    "lfm2moe", [](Model& m, InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
+        return std::make_unique<Lfm2Engine>(m, c);
+    });
+static ConfigParserAutoRegister _cfg_lfm2moe("lfm2moe", parse_lfm2_config);
+static WeightInitAutoRegister _winit_lfm2moe("lfm2moe", init_lfm2_layer_weights);
+static ArchCapabilityAutoRegister _cap_lfm2moe("lfm2moe",
+                                               ArchCapability{.use_gqa = true,
+                                                              .use_qk_norm = true});
+
 // ============================================================================
 // BailingMoE3 (Ling 3.0: hybrid MoE + MLA + SSM/KDA recurrent attention)
 // ============================================================================

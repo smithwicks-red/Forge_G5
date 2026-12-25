@@ -16,6 +16,7 @@
 #include "vec_dot.h"
 #include "gemv.h"
 #include "gemm.h"
+#include "gemv_jobs.h"
 #include "dense_kernels.h"
 #include "ternary_kernels.h"
 #include "ssm_kernels.h"

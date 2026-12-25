@@ -6,7 +6,11 @@
 #include <cmath>
 #include <cstring>
 
+#include "cpu/common/thread_pool.h"
 #include "forge/inference/tensor_device_utils.h"
+#if defined(USE_ALTIVEC)
+#    include "cpu/arch/ppc64/ssm_kernels.h"
+#endif
 
 namespace forge {
 namespace ops {
@@ -35,6 +39,29 @@ void conv1d_depthwise_silu(TensorPtr& x, const TensorPtr& weight, float* state,
     const float* w = static_cast<const float*>(ensure_cpu(weight)->data());
     float* d = static_cast<float*>(xc->data());
     const int state_len = k_size - 1;
+
+#if defined(USE_ALTIVEC)
+    if (cpu::conv1d_vec_ok(dim, k_size)) {
+        auto out = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq_len, dim},
+                                            DeviceType::CPU);
+        float* o = static_cast<float*>(out->data());
+        const auto run = [&](int s0, int s1) {
+            for (int s = s0; s < s1; ++s) {
+                const float* rows[4];
+                cpu::conv1d_taps(d, state, s, dim, k_size, rows);
+                cpu::conv1d_row_f32_vec<true>(rows, k_size, w, 0, dim,
+                                              o + static_cast<size_t>(s) * dim);
+            }
+        };
+        if (seq_len >= 8)
+            cpu::parallel_for_chunks(seq_len, 4, run);
+        else
+            run(0, seq_len);  // a few microseconds per row: not worth waking the pool
+        cpu::conv1d_advance_state(d, state, seq_len, dim, k_size);
+        x = out;
+        return;
+    }
+#endif
 
     for (int s = 0; s < seq_len; ++s) {
         const float* xr = d + static_cast<int64_t>(s) * dim;

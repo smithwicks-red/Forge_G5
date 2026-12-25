@@ -154,6 +154,7 @@ static const std::unordered_map<std::string, const ArchWeightMapping*> arch_mapp
     {"deepseek_v3", &deepseek_v2_mapping},
     {"qwen35", &qwen35_mapping},
     {"lfm2", &lfm2_mapping},
+    {"lfm2moe", &lfm2_mapping},
     {"gemma4", &llama_mapping},  // Gemma4 uses GGUF naming, not HuggingFace
 };
 

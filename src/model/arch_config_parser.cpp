@@ -368,6 +368,20 @@ ModelConfig parse_lfm2_config(ModelLoader& loader, const std::string& arch) {
         static_cast<int>(loader.get_metadata_int(arch + ".shortconv.l_cache", 0));
     cfg.rope_dimension_count =
         static_cast<int>(loader.get_metadata_int(arch + ".rope.dimension_count", 0));
+
+    if (arch == "lfm2moe") {
+        cfg.n_expert = static_cast<int>(loader.get_metadata_int(arch + ".expert_count", 0));
+        cfg.n_expert_used =
+            static_cast<int>(loader.get_metadata_int(arch + ".expert_used_count", 0));
+        cfg.moe_gating_func =
+            static_cast<int>(loader.get_metadata_int(arch + ".expert_gating_func", 2));
+        cfg.leading_dense_block_count =
+            static_cast<int>(loader.get_metadata_int(arch + ".leading_dense_block_count", 0));
+        // Not in the metadata: llama.cpp's lfm2moe graph always normalizes.
+        cfg.moe_weights_norm = true;
+        cfg.moe_weights_scale =
+            static_cast<float>(loader.get_metadata_float(arch + ".expert_weights_scale", 0.0f));
+    }
     return cfg;
 }
 
