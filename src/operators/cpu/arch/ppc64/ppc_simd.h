@@ -411,6 +411,22 @@ static inline void ppc_dcbt_span(const uint8_t* p) {
     if (SPAN > 128) __builtin_prefetch(p + SPAN - 1, 0, 3);
     if (SPAN > 256) __builtin_prefetch(p + 128, 0, 3);
 }
+// FORGE_PPC_PFS=<bytes>: in the decode kernels, start a hardware prefetch
+// stream (dcbt TH=1) on the next 4 KB page this many bytes before the cursor
+// gets there, on top of the plain dcbt. 0 (default) = off: untimed on the G5.
+inline const int g_ppc_pfs = ppc_env_int("FORGE_PPC_PFS", 0, 0, 3072);
+// dcbt 0,ea with TH=1, encoded by hand (assemblers disagree on the operand
+// order); a hint like any dcbt, it cannot fault.
+static FORGE_PPC_INLINE void ppc_dcbt_stream(uintptr_t ea) {
+    register uintptr_t r asm("r3") = ea;
+    asm volatile(".long 0x7c201a2c" : : "r"(r));
+}
+// Call once per STEP bytes of a sequential sweep.
+template <int STEP>
+static FORGE_PPC_INLINE void ppc_stream_ahead(const uint8_t* p, int pfs) {
+    const uintptr_t end = (uintptr_t)p + pfs + STEP;
+    if (__builtin_expect((end & 4095) < (uintptr_t)STEP, 0)) ppc_dcbt_stream(end & ~(uintptr_t)4095);
+}
 
 }  // namespace cpu
 }  // namespace forge

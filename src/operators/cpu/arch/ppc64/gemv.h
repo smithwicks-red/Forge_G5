@@ -419,12 +419,14 @@ static FORGE_PPC_INLINE void dot_q32_row_vepi_st(const uint8_t* blk, const activ
                                                  float* out) {
     const int nb = q8.nb;
     const int pf = ppc_pf_bytes();
+    const int pfs = g_ppc_pfs;
     const int8_t* qa = q8.qs.data();
     __vector float acc0 = vec_splats(0.0f);
     __vector float acc1 = vec_splats(0.0f);
     int i = 0;
     for (; i + 4 <= nb; i += 4, blk += 4 * BB, qa += 128) {
         if (pf) ppc_dcbt_span<4 * BB>(blk + pf);
+        if (pfs) ppc_stream_ahead<4 * BB>(blk, pfs);
         const __vector signed int t = ppc_reduce4_i32(body(blk, qa), body(blk + BB, qa + 32),
                                                       body(blk + 2 * BB, qa + 64),
                                                       body(blk + 3 * BB, qa + 96));
