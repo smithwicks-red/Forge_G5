@@ -51,6 +51,7 @@ static const char* ggml_dtype_name(GgmlDType dt) {
     case GgmlDType::IQ4_XS:  return "IQ4_XS";
     case GgmlDType::IQ1_M:   return "IQ1_M";
     case GgmlDType::BF16:    return "BF16";
+    case GgmlDType::Q2_0:    return "Q2_0";
     case GgmlDType::I8:      return "I8";
     case GgmlDType::I16:     return "I16";
     case GgmlDType::I32:     return "I32";
@@ -109,6 +110,8 @@ static DataType ggml_dtype_to_dtype(GgmlDType dt) {
         return DataType::IQ1_M;
     case GgmlDType::BF16:
         return DataType::BF16;
+    case GgmlDType::Q2_0:
+        return DataType::Q2_0;
     default:
         throw std::runtime_error(
             std::string("Unsupported GGUF tensor type '") + ggml_dtype_name(dt) +
@@ -336,6 +339,10 @@ bool GgufModel::load(const std::string& path) {
                     arr[j] = val ? 1 : 0;
                 }
                 metadata_int_arrays_[key] = std::move(arr);
+            } else if (arr_type == 8 && key.compare(0, 6, "prism.") == 0) {
+                std::vector<std::string> arr;
+                for (uint64_t j = 0; j < arr_len; ++j) arr.push_back(read_string(offset));
+                metadata_str_arrays_[key] = std::move(arr);
             } else {
                 for (uint64_t j = 0; j < arr_len; ++j) {
                     switch (arr_type) {
@@ -559,6 +566,7 @@ void GgufModel::close() {
     metadata_int_.clear();
     metadata_float_.clear();
     metadata_int_arrays_.clear();
+    metadata_str_arrays_.clear();
 }
 
 bool GgufModel::has_tensor(const std::string& name) const {
@@ -746,6 +754,11 @@ std::vector<int32_t> GgufModel::get_metadata_int_array(
     const std::string& key, const std::vector<int32_t>& default_val) const {
     auto it = metadata_int_arrays_.find(key);
     return it != metadata_int_arrays_.end() ? it->second : default_val;
+}
+
+std::vector<std::string> GgufModel::get_metadata_str_array(const std::string& key) const {
+    auto it = metadata_str_arrays_.find(key);
+    return it != metadata_str_arrays_.end() ? it->second : std::vector<std::string>{};
 }
 
 std::vector<std::string> GgufModel::tensor_names() const {

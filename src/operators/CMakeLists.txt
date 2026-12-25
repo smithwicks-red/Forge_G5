@@ -7,6 +7,7 @@ add_library(
   cpu/norm.cpp
   cpu/activation.cpp
   cpu/matmul.cpp
+  cpu/hadamard.cpp
   cpu/quant_traits.cpp
   cpu/embedding.cpp
   cpu/rope.cpp

@@ -276,6 +276,7 @@ add_library(
   src/model/ninf_model.cpp
   src/model/gguf_model.cpp
   src/model/tensor_byteswap.cpp
+  src/model/folded_weights.cpp
   src/model/arch_config_parser.cpp
   src/model/arch_weight_init.cpp
   src/model/arch_capability.cpp

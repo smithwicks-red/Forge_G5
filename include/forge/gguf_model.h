@@ -37,6 +37,7 @@ enum class GgmlDType : uint32_t {
     F64     = 28,
     IQ1_M   = 29,
     BF16    = 30,
+    Q2_0    = 42,
 };
 
 struct GgufTensorInfo {
@@ -75,6 +76,8 @@ public:
     double get_metadata_float(const std::string& key, double default_val = 0.0) const override;
     std::vector<int32_t> get_metadata_int_array(
         const std::string& key, const std::vector<int32_t>& default_val = {}) const override;
+
+    std::vector<std::string> get_metadata_str_array(const std::string& key) const override;
 
     bool supports_format(const std::string& path) const override;
     std::string format_name() const override { return "gguf"; }
@@ -119,6 +122,8 @@ private:
     std::unordered_map<std::string, int64_t> metadata_int_;
     std::unordered_map<std::string, double> metadata_float_;
     std::unordered_map<std::string, std::vector<int32_t>> metadata_int_arrays_;
+    // Only keys starting with "prism." (tokenizer arrays are read elsewhere).
+    std::unordered_map<std::string, std::vector<std::string>> metadata_str_arrays_;
 
     std::vector<GgufLoadedTensor> tensors_;
     std::unordered_map<std::string, size_t> name_index_;

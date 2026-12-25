@@ -636,6 +636,9 @@ TensorPtr matmul_transB_batched_pairs(const TensorPtr& inputs,
     return out;
 }
 
+static TensorPtr matmul_transB_stored(const TensorPtr& a, const TensorPtr& b, const TensorPtr& bias,
+                                      cudaStream_t stream);
+
 TensorPtr matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr& bias,
                         cudaStream_t stream) {
     if (a->ndim() != 2 || b->ndim() != 2)
@@ -650,6 +653,26 @@ TensorPtr matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr&
                                  " K2=" + std::to_string(K2) + " b_shape=[" +
                                  std::to_string(b->shape()[0]) + "," +
                                  std::to_string(b->shape()[1]) + "]");
+
+    if (b->input_rotation()) {
+        if (a->device() != DeviceType::CPU || b->device() != DeviceType::CPU ||
+            a->dtype() != DataType::FP32)
+            throw std::runtime_error("matmul_transB: Hadamard-folded weights run on the CPU only");
+        PERF_SCOPE("matmul_transB/hadamard");
+        auto r = std::make_shared<Tensor>(DataType::FP32, a->shape(), DeviceType::CPU);
+        rotate_input(*b->input_rotation(), static_cast<const float*>(a->data()),
+                     static_cast<float*>(r->data()), M, K);
+        return matmul_transB_stored(r, b, bias, stream);
+    }
+    return matmul_transB_stored(a, b, bias, stream);
+}
+
+// a * b^T with the weight as stored (any input rotation already applied).
+static TensorPtr matmul_transB_stored(const TensorPtr& a, const TensorPtr& b, const TensorPtr& bias,
+                                      cudaStream_t stream) {
+    const int M = static_cast<int>(a->shape()[0]);
+    const int K = static_cast<int>(a->shape()[1]);
+    const int N = static_cast<int>(b->shape()[0]);
 
     // Phase 6-A-5: native FP16 matmul. A and B both FP16 -> native cuBLAS
     // FP16 x FP16 -> FP16 GEMM (FP32 accumulate); output dtype follows the inputs

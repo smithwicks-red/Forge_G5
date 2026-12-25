@@ -714,5 +714,21 @@ void dequantize_iq1_m_row(const uint8_t* q_data, float* out, int K, int row) {
     }
 }
 
+// Q2_0 (llama.cpp block_q2_0): fp16 scale, then 64 two-bit codes, lowest bits
+// first; codes 0..3 mean -1..2. Ternary models use 0..2 only.
+void dequantize_q2_0_row(const uint8_t* q_data, float* out, int K, int row) {
+    constexpr int QK = 64, BYTES = 18;
+    const int nb = (K + QK - 1) / QK;
+    const uint8_t* x = q_data + static_cast<size_t>(row) * nb * BYTES;
+    for (int i = 0; i < nb; ++i, x += BYTES) {
+        uint16_t h;
+        std::memcpy(&h, x, 2);
+        const float d = fp16_to_fp32(h);
+        const float v[4] = {-d, 0.0f, d, 2.0f * d};
+        const int n = K - i * QK < QK ? K - i * QK : QK;
+        for (int j = 0; j < n; ++j) out[i * QK + j] = v[(x[2 + j / 4] >> (2 * (j % 4))) & 3];
+    }
+}
+
 }  // namespace ops
 }  // namespace forge

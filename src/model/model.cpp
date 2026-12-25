@@ -18,6 +18,7 @@
 #include "forge/operator_matmul.h"
 #include "forge/quant_policy.h"
 #include "forge/types.h"
+#include "folded_weights.h"
 
 namespace forge {
 
@@ -472,6 +473,9 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
              ", use_mrope=" + std::to_string(config_.use_mrope) +
              ", rope_dimension_count=" + std::to_string(config_.rope_dimension_count));
 
+    FoldedWeights folded(loader, config_.arch_type, config_.ssm_time_step_rank,
+                         config_.ssm_group_count);
+
     auto load_tensor = [&](const std::string& name, DeviceType dev) -> TensorPtr {
         if (!loader.has_tensor(name))
             return nullptr;
@@ -483,6 +487,7 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
                 t = requant_tensor(t, preferred);
             }
         }
+        folded.attach(name, t);
         return t;
     };
 
