@@ -23,7 +23,7 @@
 namespace forge {
 
 namespace {
-constexpr int kConvHistRows = 40;  // state rows + the longest expected rewind
+constexpr int kConvHistRows = 160;  // state rows + the longest expected rewind
 }  // namespace
 
 // =========================================================================
@@ -166,6 +166,8 @@ float* Lfm2Engine::conv_state(int seq_id, int layer_idx, int64_t start_pos, int 
                             entry.hist.data() + (p % kConvHistRows) * hidden_dim,
                             hidden_dim * sizeof(float));
         } else {
+            if (entry.valid && start_pos > 0 && dev == DeviceType::CPU)
+                LOG_WARN("LFM2: rewound further than the conv history; the window restarts empty");
             entry.hist_from = start_pos;
         }
         entry.valid = true;

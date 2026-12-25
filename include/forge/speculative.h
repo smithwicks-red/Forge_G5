@@ -340,6 +340,8 @@ public:
     void accept(const std::vector<int32_t>& tokens) override;
     void reset() override;
     const char* name() const override { return "model"; }
+    // Its confirmed prefix must follow every round, whoever drafted it.
+    bool is_global() const override { return true; }
     bool wants_first_token() const override { return true; }
 
 private:

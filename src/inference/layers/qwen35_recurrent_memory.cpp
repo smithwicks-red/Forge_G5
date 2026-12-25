@@ -248,7 +248,14 @@ void Qwen35RecurrentMemory::reset_seq(int seq_id) {
 }
 
 void Qwen35RecurrentMemory::begin_tentative(int seq_id) {
-    ensure_seq(seq_id).tentative = true;
+    auto& seq = ensure_seq(seq_id);
+    // Drop records of a round that never committed (its forward threw).
+    for (int layer_idx : linear_layer_idx_) {
+        auto& j = seq.journal[layer_idx];
+        if (j.tokens.size() > j.kept)
+            j.tokens.resize(j.kept);
+    }
+    seq.tentative = true;
 }
 
 void Qwen35RecurrentMemory::commit_tentative(int seq_id, int n_keep) {

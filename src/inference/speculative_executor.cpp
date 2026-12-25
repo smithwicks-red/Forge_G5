@@ -365,7 +365,13 @@ SpeculativeExecutor::StepOutput SpeculativeExecutor::step(const StepInput& in) {
         PERF_SCOPE("speculative/verify_forward");
         auto verify_req = ForwardRequest::from_ids(input_ids, in.pos);
         verify_req.return_all_logits = true;
-        logits_all = engine->forward_request(verify_req);
+        try {
+            logits_all = engine->forward_request(verify_req);
+        } catch (...) {
+            if (tentative)
+                rmem->commit_tentative(0, 0);
+            throw;
+        }
         if (logits_all->device() != DeviceType::CPU)
             logits_all->to_device(DeviceType::CPU);
         if (tf)
