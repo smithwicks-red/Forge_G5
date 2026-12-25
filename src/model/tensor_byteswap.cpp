@@ -49,6 +49,7 @@ bool swap_layout(DataType dtype, SwapLayout& l) {
     case DataType::Q5_0:    l = {22, {{0, 2, 1}}, 1}; return true;  // qh is uint8_t[4]
     case DataType::Q5_1:    l = {24, {{0, 2, 2}}, 1}; return true;
     case DataType::Q8_0:    l = {34, {{0, 2, 1}}, 1}; return true;
+    case DataType::Q2_0:    l = {18, {{0, 2, 1}}, 1}; return true;  // 64 elements
     case DataType::IQ4_NL:  l = {18, {{0, 2, 1}}, 1}; return true;
     // K-quants: fp16 d (and dmin)
     case DataType::Q2_K:    l = {84, {{80, 2, 2}}, 1}; return true;

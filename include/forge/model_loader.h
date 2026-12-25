@@ -29,6 +29,11 @@ public:
     virtual std::vector<int32_t> get_metadata_int_array(
         const std::string& key, const std::vector<int32_t>& default_val = {}) const = 0;
 
+    // String arrays the loader keeps (empty when absent or not kept).
+    virtual std::vector<std::string> get_metadata_str_array(const std::string&) const {
+        return {};
+    }
+
     virtual bool supports_format(const std::string& path) const = 0;
     virtual std::string format_name() const = 0;
 

@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <unordered_map>
 #include <vector>
 
@@ -435,8 +436,23 @@ static DequantEmbFn get_dequant_emb_fn(DataType dt) {
     }
 }
 
+static TensorPtr embedding_lookup(const TensorPtr& weight, const TensorPtr& indices,
+                                  const TensorPtr& fp32_cache);
+
 TensorPtr embedding(const TensorPtr& weight, const TensorPtr& indices,
                     const TensorPtr& fp32_cache) {
+    TensorPtr out = embedding_lookup(weight, indices, fp32_cache);
+    if (weight->input_rotation()) {
+        if (weight->device() != DeviceType::CPU)
+            throw std::runtime_error("embedding: Hadamard-folded tables run on the CPU only");
+        unrotate_rows(*weight->input_rotation(), static_cast<float*>(out->data()),
+                      static_cast<int>(out->shape()[0]), static_cast<int>(out->shape()[1]));
+    }
+    return out;
+}
+
+static TensorPtr embedding_lookup(const TensorPtr& weight, const TensorPtr& indices,
+                                  const TensorPtr& fp32_cache) {
     int num_indices = static_cast<int>(indices->numel());
 
     int embed_dim, vocab_size;

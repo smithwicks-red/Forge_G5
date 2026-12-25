@@ -25,6 +25,8 @@ void dequantize_iq4_nl_row(const uint8_t* q_data, float* out, int K, int row);
 void dequantize_iq2_xs_row(const uint8_t* q_data, float* out, int K, int row);
 void dequantize_iq3_s_row(const uint8_t* q_data, float* out, int K, int row);
 void dequantize_iq4_xs_row(const uint8_t* q_data, float* out, int K, int row);
+void dequantize_q2_0_row(const uint8_t* q_data, float* out, int K, int row);
+void dequantize_ternary_row(const uint8_t* q_data, float* out, int K, int row);
 
 }  // namespace ops
 }  // namespace forge

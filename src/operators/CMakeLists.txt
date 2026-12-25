@@ -7,6 +7,7 @@ add_library(
   cpu/norm.cpp
   cpu/activation.cpp
   cpu/matmul.cpp
+  cpu/hadamard.cpp
   cpu/quant_traits.cpp
   cpu/embedding.cpp
   cpu/rope.cpp
@@ -15,6 +16,7 @@ add_library(
   cpu/conv.cpp
   cpu/gdn.cpp
   cpu/common/dequant.cpp
+  cpu/common/ternary.cpp
   cpu/common/quant_tables.cpp
 )# 6-C-5.7: interim FP8 scale registry (fp8_scale_registry.cpp) deleted
 

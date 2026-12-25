@@ -18,6 +18,7 @@
 #include "forge/fp16_compat.h"
 #include "forge/logger.h"
 #include "forge/tensor_byteswap.h"
+#include "../operators/cpu/common/ternary.h"
 
 #ifdef USE_CUDA
 #    include <cuda_runtime.h>
@@ -51,6 +52,7 @@ static const char* ggml_dtype_name(GgmlDType dt) {
     case GgmlDType::IQ4_XS:  return "IQ4_XS";
     case GgmlDType::IQ1_M:   return "IQ1_M";
     case GgmlDType::BF16:    return "BF16";
+    case GgmlDType::Q2_0:    return "Q2_0";
     case GgmlDType::I8:      return "I8";
     case GgmlDType::I16:     return "I16";
     case GgmlDType::I32:     return "I32";
@@ -109,6 +111,8 @@ static DataType ggml_dtype_to_dtype(GgmlDType dt) {
         return DataType::IQ1_M;
     case GgmlDType::BF16:
         return DataType::BF16;
+    case GgmlDType::Q2_0:
+        return DataType::Q2_0;
     default:
         throw std::runtime_error(
             std::string("Unsupported GGUF tensor type '") + ggml_dtype_name(dt) +
@@ -336,6 +340,10 @@ bool GgufModel::load(const std::string& path) {
                     arr[j] = val ? 1 : 0;
                 }
                 metadata_int_arrays_[key] = std::move(arr);
+            } else if (arr_type == 8 && key.compare(0, 6, "prism.") == 0) {
+                std::vector<std::string> arr;
+                for (uint64_t j = 0; j < arr_len; ++j) arr.push_back(read_string(offset));
+                metadata_str_arrays_[key] = std::move(arr);
             } else {
                 for (uint64_t j = 0; j < arr_len; ++j) {
                     switch (arr_type) {
@@ -559,6 +567,7 @@ void GgufModel::close() {
     metadata_int_.clear();
     metadata_float_.clear();
     metadata_int_arrays_.clear();
+    metadata_str_arrays_.clear();
 }
 
 bool GgufModel::has_tensor(const std::string& name) const {
@@ -748,6 +757,11 @@ std::vector<int32_t> GgufModel::get_metadata_int_array(
     return it != metadata_int_arrays_.end() ? it->second : default_val;
 }
 
+std::vector<std::string> GgufModel::get_metadata_str_array(const std::string& key) const {
+    auto it = metadata_str_arrays_.find(key);
+    return it != metadata_str_arrays_.end() ? it->second : std::vector<std::string>{};
+}
+
 std::vector<std::string> GgufModel::tensor_names() const {
     std::vector<std::string> names;
     names.reserve(tensors_.size());
@@ -765,10 +779,51 @@ std::vector<int64_t> GgufModel::get_tensor_shape(const std::string& name) const 
 }
 
 #ifndef _WIN32
-bool GgufModel::read_and_convert(uint8_t* dst) const {
+bool GgufModel::read_exact(uint8_t* p, size_t n, size_t at) const {
+    for (size_t got = 0; got < n;) {
+        const ssize_t r = forge_pread(fd_, p + got, n - got, static_cast<off_t>(at + got));
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return false;
+        got += static_cast<size_t>(r);
+    }
+    return true;
+}
+
+bool GgufModel::read_ternary(GgufLoadedTensor& lt, uint8_t* dst) const {
+#if defined(USE_ALTIVEC) && !defined(__LITTLE_ENDIAN__)
+    // FORGE_PPC_TERNARY=0 keeps Q2_0 (slow reference path).
+    const char* env = std::getenv("FORGE_PPC_TERNARY");
+    if ((env && env[0] == '0') || lt.dtype != DataType::Q2_0 || lt.shape.size() != 2 ||
+        lt.file_offset % 16 != 0 || !ternary::shape_ok(lt.shape[0], lt.shape[1]))
+        return false;
+    const int64_t N = lt.shape[0], K = lt.shape[1];
+    const size_t strip = static_cast<size_t>(K / 64) * 18 * ternary::kStripRows;
+    const int64_t strips = N / ternary::kStripRows;
+    const int64_t step = std::max<int64_t>(1, static_cast<int64_t>((256 * 1024) / strip));
+    std::vector<uint8_t> buf(static_cast<size_t>(step) * strip);
+    for (int64_t s = 0; s < strips; s += step) {
+        const int64_t n = std::min(step, strips - s);
+        const size_t bytes = static_cast<size_t>(n) * strip;
+        if (!read_exact(buf.data(), bytes,
+                        static_cast<size_t>(lt.file_offset) + static_cast<size_t>(s) * strip) ||
+            !byteswap_tensor_data(DataType::Q2_0, buf.data(), bytes) ||
+            !ternary::pack_q2_0(buf.data(), K, s, n, dst + lt.file_offset))
+            return false;
+    }
+    lt.dtype = DataType::TERNARY;
+    lt.data_size = static_cast<int64_t>(compute_quantized_bytes(N * K, DataType::TERNARY));
+    return true;
+#else
+    (void)lt;
+    (void)dst;
+    return false;
+#endif
+}
+
+bool GgufModel::read_and_convert(uint8_t* dst) {
     constexpr size_t kChunk = 512 * 1024;  // stays in the L2 cache while converted
-    uint64_t converted = 0;
-    for (const auto& lt : tensors_) {
+    uint64_t converted = 0, packed = 0;
+    for (auto& lt : tensors_) {
         const size_t unit = byteswap_unit_bytes(lt.dtype);
         if (unit == 0 || lt.file_offset < 0 || lt.data_size < 0 ||
             static_cast<uint64_t>(lt.file_offset) + static_cast<uint64_t>(lt.data_size) >
@@ -778,26 +833,27 @@ bool GgufModel::read_and_convert(uint8_t* dst) const {
             return false;
         }
         const size_t total = static_cast<size_t>(lt.data_size);
+        converted += total;
+        if (read_ternary(lt, dst)) {
+            packed += static_cast<uint64_t>(lt.data_size);
+            continue;
+        }
         const size_t step = kChunk / unit * unit;
         for (size_t pos = 0; pos < total; pos += step) {
             const size_t want = std::min(step, total - pos);
             uint8_t* p = dst + lt.file_offset + pos;
-            for (size_t got = 0; got < want;) {
-                const ssize_t n = forge_pread(fd_, p + got, want - got,
-                                              static_cast<off_t>(lt.file_offset + pos + got));
-                if (n < 0 && errno == EINTR) continue;
-                if (n <= 0) {
-                    LOG_ERROR("GGUF: short read in tensor '" + lt.name + "'");
-                    return false;
-                }
-                got += static_cast<size_t>(n);
+            if (!read_exact(p, want, static_cast<size_t>(lt.file_offset) + pos)) {
+                LOG_ERROR("GGUF: short read in tensor '" + lt.name + "'");
+                return false;
             }
             if (!byteswap_tensor_data(lt.dtype, p, want)) return false;
         }
-        converted += total;
     }
     LOG_INFO("GGUF: read and converted " + std::to_string(converted / (1024 * 1024)) + " MB of " +
              (kHostBigEndian ? "little" : "big") + "-endian tensor data to host order");
+    if (packed)
+        LOG_INFO("GGUF: packed ternary weights to " + std::to_string(packed / (1024 * 1024)) +
+                 " MB");
     return true;
 }
 #endif

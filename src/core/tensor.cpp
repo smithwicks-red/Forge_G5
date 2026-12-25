@@ -37,6 +37,7 @@ Tensor::Tensor(Tensor&& other) noexcept
       storage_(other.storage_),
       layout_(other.layout_),
       backing_(std::move(other.backing_)),
+      input_rotation_(std::move(other.input_rotation_)),
       // 6-C-5.2: take ownership of the device scale mirror (stable address).
       fp8_scale_(other.fp8_scale_),
       has_fp8_scale_(other.has_fp8_scale_),
@@ -67,6 +68,7 @@ Tensor& Tensor::operator=(Tensor&& other) noexcept {
         storage_ = other.storage_;
         layout_ = other.layout_;
         backing_ = std::move(other.backing_);
+        input_rotation_ = std::move(other.input_rotation_);
         // 6-C-5.2: free our own device mirror, then take over the source's.
         free_fp8_scale_device();
         fp8_scale_ = other.fp8_scale_;
@@ -375,6 +377,7 @@ Tensor Tensor::view(const std::vector<int64_t>& new_shape) const {
         // This tensor is not managed by a shared_ptr — backing_ stays null.
     }
     // 6-C-5: a view carries the parent's FP8 scale sidecar (same logical tensor).
+    t.input_rotation_ = input_rotation_;
     t.fp8_scale_ = fp8_scale_;
     t.has_fp8_scale_ = has_fp8_scale_;
     t.fp8_scale_dirty_ = true;
@@ -429,6 +432,7 @@ Tensor Tensor::slice(int64_t dim, int64_t start, int64_t end) const {
         // This tensor is not managed by a shared_ptr — backing_ stays null.
     }
     // 6-C-5: a slice carries the parent's FP8 scale sidecar (same logical tensor).
+    t.input_rotation_ = input_rotation_;
     t.fp8_scale_ = fp8_scale_;
     t.has_fp8_scale_ = has_fp8_scale_;
     t.fp8_scale_dirty_ = true;

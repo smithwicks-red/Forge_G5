@@ -37,6 +37,7 @@ enum class GgmlDType : uint32_t {
     F64     = 28,
     IQ1_M   = 29,
     BF16    = 30,
+    Q2_0    = 42,
 };
 
 struct GgufTensorInfo {
@@ -76,6 +77,8 @@ public:
     std::vector<int32_t> get_metadata_int_array(
         const std::string& key, const std::vector<int32_t>& default_val = {}) const override;
 
+    std::vector<std::string> get_metadata_str_array(const std::string& key) const override;
+
     bool supports_format(const std::string& path) const override;
     std::string format_name() const override { return "gguf"; }
 
@@ -107,7 +110,11 @@ private:
     int fd_ = -1;
     // Fill dst (mapped_size_ bytes, zeroed) with the tensor payloads at their
     // file offsets, in host byte order. Used when the file's order differs.
-    bool read_and_convert(uint8_t* dst) const;
+    bool read_and_convert(uint8_t* dst);
+    // The same for one Q2_0 matrix, packed to TERNARY (smaller) in its place.
+    // False: not ternary, or a read error; the caller then loads it as it is.
+    bool read_ternary(GgufLoadedTensor& lt, uint8_t* dst) const;
+    bool read_exact(uint8_t* p, size_t n, size_t at) const;
 
     void* mapped_data_ = nullptr;
     size_t mapped_size_ = 0;
@@ -119,6 +126,8 @@ private:
     std::unordered_map<std::string, int64_t> metadata_int_;
     std::unordered_map<std::string, double> metadata_float_;
     std::unordered_map<std::string, std::vector<int32_t>> metadata_int_arrays_;
+    // Only keys starting with "prism." (tokenizer arrays are read elsewhere).
+    std::unordered_map<std::string, std::vector<std::string>> metadata_str_arrays_;
 
     std::vector<GgufLoadedTensor> tensors_;
     std::unordered_map<std::string, size_t> name_index_;

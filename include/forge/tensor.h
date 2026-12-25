@@ -4,6 +4,7 @@
 #include <memory>
 #include <vector>
 
+#include "input_rotation.h"
 #include "types.h"
 
 // 6-C-5.2: Tensor owns a device-side mirror of its FP8 scale, so it needs
@@ -111,6 +112,11 @@ public:
         fp8_scale_dirty_ = true;  // device mirror must be re-uploaded
     }
 
+    // Set on Hadamard-folded weights: matmul_transB transforms its input with it
+    // and embedding() undoes it on the rows it returns. CPU only.
+    const InputRotationPtr& input_rotation() const { return input_rotation_; }
+    void set_input_rotation(InputRotationPtr r) { input_rotation_ = std::move(r); }
+
     // 6-C-5.2: device-visible mirror of the scale. The returned pointer is STABLE
     // for this Tensor's lifetime (allocated once, then reused) -- that is what makes
     // it graph-visible: a captured graph keeps reading the same address, and calling
@@ -169,6 +175,8 @@ private:
     // Keeps the backing tensor alive when this is a view/slice.
     // Without this, view() creates a dangling pointer when the owning tensor is freed.
     std::shared_ptr<Tensor> backing_;
+
+    InputRotationPtr input_rotation_;
 
     // 6-C-5: FP8 per-tensor scale sidecar (see public accessors above). Defaults to
     // unset so legacy behavior (no scale, or registry-lookup) is preserved.
