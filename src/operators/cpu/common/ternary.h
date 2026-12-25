@@ -10,7 +10,7 @@
 //
 //   strip = 16 rows, group = 128 columns, tile = 4 groups, panel = 32 strips
 //   data[panel][tile][strip][group] = 464 bytes:
-//     27 x 16 code bytes, then 16 fp16 scales (host order), all in row lanes
+//     27 x 16 code bytes, then 16 two-byte scales (host order)
 //
 // A group has 43 codes (the last one holds two weights and a zero digit).
 // Eight codes take five bytes per row: c0..c4 sit in the low five bits of
@@ -21,6 +21,9 @@
 // Codes 40..42 take the last two bytes the same way: 40 | 42[2:0], 41 | 42[4:3].
 // Row r < 8 is byte lane 2r, row r >= 8 is byte lane 2(r - 8) + 1; the scales
 // are in plain row order.
+// A scale has no sign, 6 exponent bits (bias 32) and fp16's 10 mantissa bits,
+// so every positive fp16, subnormal ones included, is exact and widens to
+// fp32 with one shift and one add. A zero scale becomes 43 zero codes.
 
 #include <cstddef>
 #include <cstdint>
@@ -32,6 +35,7 @@ constexpr int kStripRows = 16, kGroupCols = 128, kTileGroups = 4, kPanelStrips =
 constexpr int kTileCols = kGroupCols * kTileGroups;     // 512
 constexpr int kPanelRows = kStripRows * kPanelStrips;   // 512
 constexpr int kCodes = 43, kCodeBytes = 27 * 16;
+constexpr uint32_t kScaleBias = (127u - 32u) << 23;     // fp32 bits = (scale << 13) + this
 constexpr size_t kGroupBytes = kCodeBytes + 32;         // 464
 constexpr size_t kTileBytes = kGroupBytes * kTileGroups;  // one strip of one tile
 
@@ -50,8 +54,8 @@ inline size_t offset(int64_t strip, int64_t tile, int64_t K) {
 
 // Pack `strips` strips of Q2_0 rows (q2: host-order scales, first row of
 // strip0) into dst, the start of the whole matrix. False if a row is not
-// ternary (code 3), its scales are not equal in pairs, or a scale is negative,
-// subnormal or not finite; dst is then partly written.
+// ternary (code 3), its scales are not equal in pairs, or a scale is negative
+// or not finite; dst is then partly written.
 bool pack_q2_0(const uint8_t* q2, int64_t K, int64_t strip0, int64_t strips, uint8_t* dst);
 
 }  // namespace ternary

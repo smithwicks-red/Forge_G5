@@ -207,11 +207,11 @@ static FORGE_PPC_INLINE void strip(const uint8_t* w, const uint8_t* t, float* y,
         const vu16 bias = vec_splats((unsigned short)(kCodes * kBias));
         const vi16 re = (vi16)vec_sub(vec_add(e, vec_mule(s.h, c128)), bias);
         const vi16 ro = (vi16)vec_sub(vec_add(o, vec_mulo(s.h, c128)), bias);
-        // fp16 -> fp32 for normal scales, eight at a time.
+        // Scales to fp32, eight at a time.
         const vu16 h0 = vec_ld(kCodeBytes, (const unsigned short*)w),
                    h1 = vec_ld(kCodeBytes + 16, (const unsigned short*)w);
         const vu16 k3 = vec_splats((unsigned short)3), k13 = vec_splats((unsigned short)13),
-                   ex = vec_splats((unsigned short)(112 << 7));
+                   ex = vec_splats((unsigned short)(kScaleBias >> 16));
         const vu16 a0 = vec_add(vec_sr(h0, k3), ex), b0 = vec_sl(h0, k13);
         const vu16 a1 = vec_add(vec_sr(h1, k3), ex), b1 = vec_sl(h1, k13);
         y0 = vec_madd(vec_ctf(vec_unpackh(re), 0), (vf32)vec_mergeh(a0, b0), y0);

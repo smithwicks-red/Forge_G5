@@ -20,7 +20,7 @@ static std::vector<uint8_t> make_q2(int N, int K, int mode, std::mt19937& rng) {
     uint16_t h = 0;
     for (size_t b = 0; b < q.size() / 18; ++b) {
         uint8_t* p = &q[b * 18];
-        if (b % 2 == 0) h = rng() % 200 == 0 ? 0 : (uint16_t)(0x0400 + rng() % 0x3800);
+        if (b % 2 == 0) h = rng() % 200 == 0 ? 0 : (uint16_t)(1 + rng() % (rng() % 9 ? 0x3c00 : 0x0400));
         std::memcpy(p, &h, 2);
         for (int j = 0; j < 64; ++j)
             p[2 + j / 4] |= (mode == 0 ? rng() % 3 : mode == 1 ? 2 : 0) << (2 * (j % 4));
@@ -104,6 +104,17 @@ static void bench() {
 }
 int main(int c, char** v) {
     if (c > 1 && !std::strcmp(v[1], "bench")) { bench(); return 0; }
+    for (int h = 1; h < 0x7c00; ++h) {  // every scale
+        static std::vector<uint8_t> q(512 * 8 * 18, 0x22), row(512 * 4 * 29);
+        static float a[512], b[512];
+        const uint16_t u = (uint16_t)h;
+        std::memcpy(&q[0], &u, 2);
+        std::memcpy(&q[18], &u, 2);
+        if (!tn::pack_q2_0(q.data(), 512, 0, 1, row.data())) { check(false, "pack scale"); break; }
+        forge::ops::dequantize_q2_0_row(q.data(), a, 512, 0);
+        forge::ops::dequantize_ternary_row(row.data(), b, 512, 0);
+        if (a[0] != b[0]) { check(false, "scale"); break; }
+    }
     run(1, 512, 512, 0, 0);
     run(1, 1024, 2560, 0, 0);
     run(1, 4608, 1024, 0, 0);
@@ -114,7 +125,7 @@ int main(int c, char** v) {
     std::mt19937 rng(5);
     for (int kind = 0; kind < 4; ++kind) {
         auto q = make_q2(512, 512, 0, rng);
-        uint16_t h = kind == 1 ? 0x03ff : 0x9000;
+        uint16_t h = kind == 1 ? 0x7c00 : 0x9000;
         if (kind == 0) q[18 * 777 + 9] |= 0xC0;            // a weight of +2
         else if (kind < 3) { std::memcpy(&q[18 * 40], &h, 2); std::memcpy(&q[18 * 41], &h, 2); }
         else { h = 0x2222; std::memcpy(&q[18 * 41], &h, 2); }  // scales differ in a pair

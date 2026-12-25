@@ -28,6 +28,15 @@ struct PairTable {
     }
 };
 
+// Non-negative finite fp16 -> the layout's scale; 0 for 0 (2^-24 gives 0x2000).
+inline uint16_t scale_from_fp16(uint16_t h) {
+    if (h >= 0x0400) return static_cast<uint16_t>(h + ((32 - 15) << 10));
+    if (h == 0) return 0;
+    int k = 9;  // highest set bit: h * 2^-24 = 2^(k - 24) * 1.xxx
+    while (!(h >> k)) --k;
+    return static_cast<uint16_t>((k - 24 + 32) << 10 | ((h << (10 - k)) & 0x3FF));
+}
+
 inline uint64_t load_le64(const uint8_t* p) {
     uint64_t v;
     std::memcpy(&v, p, 8);
@@ -81,11 +90,11 @@ bool pack_q2_0(const uint8_t* q2, int64_t K, int64_t strip0, int64_t strips, uin
                 uint16_t d0, d1;
                 std::memcpy(&d0, b0, 2);
                 std::memcpy(&d1, b1, 2);
-                if (d0 != d1 || !(d0 == 0 || (d0 >= 0x0400 && d0 < 0x7C00))) return false;
+                if (d0 != d1 || d0 >= 0x7C00) return false;
                 uint8_t c[44];
                 if (!row_codes(table.t, b0 + 2, b1 + 2, c)) return false;
-                if (d0 == 0) {  // the kernel takes normal scales only: 43 x (0, 0, 0)
-                    d0 = 0x0400;
+                d0 = scale_from_fp16(d0);
+                if (d0 == 0) {  // there is no zero scale: 43 x (0, 0, 0)
                     std::memset(c, 13, sizeof(c));
                 }
                 std::memcpy(out + kCodeBytes + 2 * r, &d0, 2);
@@ -119,7 +128,7 @@ void dequantize_ternary_row(const uint8_t* q_data, float* out, int K, int row) {
                            static_cast<size_t>(g % kTileGroups) * kGroupBytes;
         uint16_t h;
         std::memcpy(&h, p + kCodeBytes + 2 * (row % kStripRows), 2);
-        const uint32_t bits = (static_cast<uint32_t>(h) << 13) + (112u << 23);  // always normal
+        const uint32_t bits = (static_cast<uint32_t>(h) << 13) + kScaleBias;
         float s;
         std::memcpy(&s, &bits, 4);
         const float v[3] = {-s, 0.0f, s};
