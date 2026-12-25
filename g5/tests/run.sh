@@ -27,7 +27,7 @@ fi
 T="$*"
 [ -n "$T" ] || T="test_q32_vepi test_kquant_vepi test_kq970 test_tiles test_lowbit test_dense
   test_prefill_attn test_prefill_causal test_attn_decode test_act_range test_ssm test_kv_half
-  test_pool test_sampler"
+  test_pool test_sampler test_moe"
 case "$T" in *test_lowbit*)
   if [ -z "$GOLDEN" ]; then
     GOLDEN=$OUT/golden.bin

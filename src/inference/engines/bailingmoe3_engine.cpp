@@ -56,6 +56,9 @@ Bailingmoe3Engine::Bailingmoe3Engine(Model& model, InferenceContext& ctx)
     mla_derived_hist_.resize(n_layers_);
     mla_cache_.resize(n_layers_);
     gdn_cache_.resize(n_layers_);
+    mla_latent_hist_.resize(n_layers_);
+    mla_heads_.resize(n_layers_);
+    gdn_conv_cpu_.resize(n_layers_);
     recurrent_memory_.init(cfg, weights_);
 
     // CPU-first: 全部权重搬到 CPU, 避免逐次 ensure_cpu 拷贝 (尤其量化权重)。
@@ -138,6 +141,8 @@ void Bailingmoe3Engine::set_gpu_layers(int gpu_layers) {
 
 void Bailingmoe3Engine::reset() {
     for (auto& m : mla_derived_hist_)
+        m.clear();
+    for (auto& m : mla_latent_hist_)
         m.clear();
     for (auto& cache : mla_cache_)
         cache = MlaCache{};
@@ -231,6 +236,7 @@ TensorPtr Bailingmoe3Engine::forward_layer(const TensorPtr& hidden,
 // Absorbed MLA branch
 // ============================================================================
 
+#ifdef USE_CUDA
 // Dequantize a (possibly multi-dim) quantized tensor to FP32 in row-major order.
 // We flatten to [1, numel] so the stock 2-D dequant path processes the whole
 // tensor as one row (numel is a multiple of the quant block size). The resulting
@@ -270,14 +276,58 @@ static TensorPtr append_rows(const TensorPtr& prev, const TensorPtr& cur) {
     }
     return out;
 }
+#endif  // USE_CUDA
+
+// Head h of a [n_head, rows, cols] weight as a [rows, cols] view (no copy).
+static TensorPtr head_view(const TensorPtr& t, int h, int n_head, int64_t rows, int64_t cols) {
+    if (t->numel() != static_cast<int64_t>(n_head) * rows * cols)
+        throw std::runtime_error("bailingmoe3: unexpected attn_k_b/attn_v_b shape");
+    uint8_t* p = static_cast<uint8_t*>(t->data()) + t->nbytes() / n_head * h;
+    return std::make_shared<Tensor>(
+        Tensor::from_buffer(p, t->dtype(), {rows, cols}, DeviceType::CPU, false));
+}
+
+static TensorPtr fp32_rows(int64_t rows, int64_t cols) {
+    return std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{rows, cols},
+                                    DeviceType::CPU);
+}
+
+static float* f32(const TensorPtr& t) {
+    return static_cast<float*>(t->data());
+}
+
+void Bailingmoe3Engine::update_mla_rope(int64_t pos, int n, int rope_dim, float theta) {
+    if (pos == mla_cs_pos_ && n == mla_cs_len_)
+        return;
+    mla_cos_sin_.resize(static_cast<size_t>(n) * rope_dim);
+    for (int i = 0; i + 1 < rope_dim; i += 2) {
+        const float freq = std::pow(theta, -static_cast<float>(i) / static_cast<float>(rope_dim));
+        for (int t = 0; t < n; ++t) {
+            const float angle = static_cast<float>(pos + t) * freq;
+            float* cs = mla_cos_sin_.data() + static_cast<size_t>(t) * rope_dim + i;
+            cs[0] = std::cos(angle);
+            cs[1] = std::sin(angle);
+        }
+    }
+    mla_cs_pos_ = pos;
+    mla_cs_len_ = n;
+}
+
+// dst = src with its interleaved pairs rotated by the angles in cs
+static void rotate_pairs(const float* src, float* dst, const float* cs, int dim) {
+    for (int i = 0; i + 1 < dim; i += 2) {
+        const float a = src[i];
+        const float b = src[i + 1];
+        dst[i] = a * cs[i] - b * cs[i + 1];
+        dst[i + 1] = a * cs[i + 1] + b * cs[i];
+    }
+}
 
 TensorPtr Bailingmoe3Engine::apply_mla(const TensorPtr& normed, const LayerExecutionContext& lctx) {
     const auto& cfg = lctx.config;
     const auto& lw = lctx.weights;
-    const int seq_len = lctx.seq_len();
+    const int n = lctx.seq_len();
     const int64_t start_pos = lctx.start_pos();
-    const int64_t rope_pos = lctx.rope_pos();
-    const int seq_id = lctx.seq_id();
     const int layer_idx = lctx.layer_idx;
 
     if (!lw.wq_a() || !lw.wq_b() || !lw.attn_q_a_norm() || !lw.kv_a_proj() ||
@@ -291,131 +341,127 @@ TensorPtr Bailingmoe3Engine::apply_mla(const TensorPtr& normed, const LayerExecu
 
     // Dims per llama.cpp: attention.key_length_mla is the FULL query head dim
     // (rope tail included), since wq_b projects to n_heads * qk_head_dim = 3072.
-    const int n_heads = cfg.num_heads;
+    const int H = cfg.num_heads;
     const int qk_head_dim = cfg.mla_key_dim > 0 ? cfg.mla_key_dim : 192;
     const int v_dim = cfg.mla_value_dim > 0 ? cfg.mla_value_dim : 128;
     const int rope_dim = cfg.rope_dimension_count;
-    const int qk_nope_dim = qk_head_dim - rope_dim;  // 128
-    const int kv_lora = cfg.kv_lora_rank;            // 512
-    const int latent_dim = kv_lora + rope_dim;       // 576
-    const float theta = cfg.rope_theta;
+    const int nope_dim = qk_head_dim - rope_dim;  // 128
+    const int L = cfg.kv_lora_rank;               // 512
+    const int D = L + rope_dim;                   // 576
     const float scale = 1.0f / std::sqrt(static_cast<float>(qk_head_dim));
-
-    // Q low-rank path: q = wq_b @ RMSNorm(x @ wq_a; attn_q_a_norm)
-    TensorPtr q_low = ops::matmul_transB(normed, lw.wq_a());  // [seq, q_lora_rank]
-    if (!q_low)
-        return nullptr;
-    TensorPtr q_low_norm = ops::rms_norm(q_low, lw.attn_q_a_norm(), cfg.rms_norm_eps);
-    // wq_b 展平视图按层缓存: Tensor::view() 共享权重存储并保留原设备,
-    // 既无数据拷贝也无 host 往返, 仅省掉每 token 重建视图对象的开销。
-    auto& wq_cache = mla_cache_[layer_idx];
-    if (!wq_cache.wq_b_flat)
-        wq_cache.wq_b_flat = ops::flatten_rows(lw.wq_b());
-    TensorPtr q_flat = ops::matmul_transB(q_low_norm, wq_cache.wq_b_flat);
-    if (!q_flat)
-        return nullptr;
-
-    // K/V latent: c = kv_a_proj @ x, c = [kv_lora (nope) | rope_dim (rope)]
-    TensorPtr c_cur = ops::matmul_transB(normed, lw.kv_a_proj());  // [cur_n, latent_dim]
-    const int cur_n = static_cast<int>(c_cur->shape()[0]);
     const float eps = cfg.rms_norm_eps;
 
-    // 本 token 的新行: 拆分 nope/rope、RMSNorm、旋转 key、收缩 value。这些量仅
-    // 取决于绝对位置, 入库即固定 —— 历史部分直接从 mla_derived_hist_ 复用, 不再每
-    // token 全量重算 RoPE 与收缩值 (见 ops::bailingmoe3_mla_attention)。
-    auto c_nope_new = std::make_shared<Tensor>(DataType::FP32,
-                                              std::vector<int64_t>{cur_n, kv_lora},
-                                              DeviceType::CPU);
-    auto c_rope_new = std::make_shared<Tensor>(DataType::FP32,
-                                              std::vector<int64_t>{cur_n, rope_dim},
-                                              DeviceType::CPU);
-    {
-        const float* lat = static_cast<const float*>(c_cur->data());
-        float* nope = static_cast<float*>(c_nope_new->data());
-        float* rope = static_cast<float*>(c_rope_new->data());
-        for (int r = 0; r < cur_n; ++r) {
-            std::memcpy(nope + r * kv_lora, lat + r * latent_dim, kv_lora * sizeof(float));
-            std::memcpy(rope + r * rope_dim, lat + r * latent_dim + kv_lora,
-                       rope_dim * sizeof(float));
+    auto& heads = mla_heads_[layer_idx];
+    if (heads.kb.empty()) {
+        const auto kb = ensure_cpu(lw.attn_k_b());
+        const auto vb = ensure_cpu(lw.attn_v_b());
+        for (int h = 0; h < H; ++h) {
+            heads.kb.push_back(head_view(kb, h, H, L, nope_dim));
+            heads.vb.push_back(head_view(vb, h, H, v_dim, L));
         }
     }
-    TensorPtr c_nope_norm_new = ops::rms_norm(c_nope_new, lw.kv_a_norm(), eps);
+    auto& wq_b = mla_cache_[layer_idx].wq_b_flat;
+    if (!wq_b)
+        wq_b = ops::flatten_rows(lw.wq_b());
 
-    // k_pe_rot: 旋转新行 c_rope 到其绝对位置 (start_pos .. start_pos+cur_n-1)。
-    auto k_pe_rot_new = std::make_shared<Tensor>(DataType::FP32,
-                                                std::vector<int64_t>{cur_n, rope_dim},
-                                                DeviceType::CPU);
-    {
-        const float* cr = static_cast<const float*>(c_rope_new->data());
-        float* kr = static_cast<float*>(k_pe_rot_new->data());
-        for (int r = 0; r < cur_n; ++r) {
-            float* dst = kr + r * rope_dim;
-            std::memcpy(dst, cr + r * rope_dim, rope_dim * sizeof(float));
-            ops::apply_rope_interleaved(dst, rope_dim, rope_pos + r, theta);
-        }
-    }
-
-    // 权重 (attn_k_b / attn_v_b) 按层缓存为 FP32。
-    auto& weight_cache = mla_cache_[layer_idx];
-    if (!weight_cache.vb_fp32)
-        weight_cache.vb_fp32 = dequant_lead2(lw.attn_v_b());
-    if (!weight_cache.kb_fp32)
-        weight_cache.kb_fp32 = dequant_lead2(lw.attn_k_b());
-
-    // v_all: 收缩值 v[j][h*v_dim+d] = attn_v_b[h*v_dim+d] · c_nope_norm[j], 仅新行。
-    auto v_all_new = std::make_shared<Tensor>(DataType::FP32,
-                                             std::vector<int64_t>{cur_n, n_heads * v_dim},
-                                             DeviceType::CPU);
-    {
-        const float* cnp = static_cast<const float*>(c_nope_norm_new->data());
-        const float* vb_d = static_cast<const float*>(weight_cache.vb_fp32->data());
-        float* va = static_cast<float*>(v_all_new->data());
-        for (int j = 0; j < cur_n; ++j) {
-            const float* cj = cnp + static_cast<int64_t>(j) * kv_lora;
-            float* vj = va + static_cast<int64_t>(j) * n_heads * v_dim;
-            for (int h = 0; h < n_heads; ++h) {
-                const float* vbh = vb_d + static_cast<int64_t>(h) * v_dim * kv_lora;
-                float* vjh = vj + h * v_dim;
-                for (int d = 0; d < v_dim; ++d) {
-                    const float* vbk = vbh + static_cast<int64_t>(d) * kv_lora;
-                    float acc = 0.0f;
-                    for (int k = 0; k < kv_lora; ++k) acc += vbk[k] * cj[k];
-                    vjh[d] = acc;
-                }
-            }
-        }
-    }
-
-    // 追加到本 (layer, seq) 的派生历史, 得到覆盖全部绝对位置的完整张量。
-    auto& hist = mla_derived_hist_[layer_idx];
-    auto hit = hist.find(seq_id);
-    TensorPtr c_nope_norm_full, k_pe_rot_full, v_all_full;
-    int total = 0;
-    if (hit != hist.end() && hit->second.c_nope_norm) {
-        const int prev_n = static_cast<int>(hit->second.c_nope_norm->shape()[0]);
-        total = prev_n + cur_n;
-        c_nope_norm_full = append_rows(hit->second.c_nope_norm, c_nope_norm_new);
-        k_pe_rot_full = append_rows(hit->second.k_pe_rot, k_pe_rot_new);
-        v_all_full = append_rows(hit->second.v_all, v_all_new);
-        hist[seq_id] = MlaDerived{c_nope_norm_full, k_pe_rot_full, v_all_full};
+    // ---- low-rank query, K/V latent and output gate, all from the same input ----
+    TensorPtr q_low, latent, gate;
+    if (n == 1) {
+        q_low = fp32_rows(1, lw.wq_a()->shape()[0]);
+        latent = fp32_rows(1, D);
+        gate = fp32_rows(1, H);
+        const float* x = f32(normed);
+        ops::gemv_multi({{x, lw.wq_a(), f32(q_low)},
+                         {x, lw.kv_a_proj(), f32(latent)},
+                         {x, lw.attn_gate(), f32(gate)}});
     } else {
-        total = cur_n;
-        c_nope_norm_full = c_nope_norm_new;
-        k_pe_rot_full = k_pe_rot_new;
-        v_all_full = v_all_new;
-        hist[seq_id] = MlaDerived{c_nope_norm_full, k_pe_rot_full, v_all_full};
+        q_low = ops::matmul_transB(normed, lw.wq_a());
+        latent = ops::matmul_transB(normed, lw.kv_a_proj());
+        gate = ops::matmul_transB(normed, lw.attn_gate());
+    }
+    ops::sigmoid_inplace(gate);
+    const TensorPtr q = ops::matmul_transB(ops::rms_norm(q_low, lw.attn_q_a_norm(), eps), wq_b);
+
+    // ---- append this step's history rows ----
+    update_mla_rope(lctx.rope_pos(), n, rope_dim, cfg.rope_theta);
+    auto c = fp32_rows(n, L);
+    for (int t = 0; t < n; ++t)
+        std::memcpy(f32(c) + static_cast<size_t>(t) * L, f32(latent) + static_cast<size_t>(t) * D,
+                    L * sizeof(float));
+    c = ops::rms_norm(c, lw.kv_a_norm(), eps);
+    auto& hist = mla_latent_hist_[layer_idx][lctx.seq_id()];
+    const size_t used = static_cast<size_t>(start_pos) * D;
+    if (hist.size() < used)
+        throw std::runtime_error("bailingmoe3: attention history is missing positions before " +
+                                 std::to_string(start_pos));
+    hist.resize(used + static_cast<size_t>(n) * D);  // drops rows of a rewound sequence
+    for (int t = 0; t < n; ++t) {
+        float* row = hist.data() + used + static_cast<size_t>(t) * D;
+        std::memcpy(row, f32(c) + static_cast<size_t>(t) * L, L * sizeof(float));
+        rotate_pairs(f32(latent) + static_cast<size_t>(t) * D + L, row + L,
+                     mla_cos_sin_.data() + static_cast<size_t>(t) * rope_dim, rope_dim);
     }
 
-    // Output gate: sigmoid(x @ attn_gate) — one scalar per (token, head).
-    TensorPtr gate_t = ops::matmul_transB(normed, lw.attn_gate());  // [seq_len, n_heads]
-    ops::sigmoid_inplace(gate_t);
+    // ---- absorbed queries: [attn_k_b[h] q_nope | rotated q_rope] ----
+    const auto qa = fp32_rows(static_cast<int64_t>(n) * H, D);
+    const auto q_at = [&](int t, int h) {
+        return f32(q) + (static_cast<size_t>(t) * H + h) * qk_head_dim;
+    };
+    const auto qa_at = [&](int t, int h) {
+        return f32(qa) + (static_cast<size_t>(t) * H + h) * D;
+    };
+    for (int t = 0; t < n; ++t)
+        for (int h = 0; h < H; ++h)
+            rotate_pairs(q_at(t, h) + nope_dim, qa_at(t, h) + L,
+                         mla_cos_sin_.data() + static_cast<size_t>(t) * rope_dim, rope_dim);
+    if (n == 1) {
+        std::vector<ops::GemvJob> jobs;
+        for (int h = 0; h < H; ++h) jobs.push_back({q_at(0, h), heads.kb[h], qa_at(0, h)});
+        ops::gemv_multi(jobs);
+    } else {
+        const auto qn = fp32_rows(n, nope_dim);
+        for (int h = 0; h < H; ++h) {
+            for (int t = 0; t < n; ++t)
+                std::memcpy(f32(qn) + static_cast<size_t>(t) * nope_dim, q_at(t, h),
+                            nope_dim * sizeof(float));
+            const auto r = ops::matmul_transB(qn, heads.kb[h]);
+            for (int t = 0; t < n; ++t)
+                std::memcpy(qa_at(t, h), f32(r) + static_cast<size_t>(t) * L, L * sizeof(float));
+        }
+    }
 
-    // Absorbed MLA attention: low-rank contraction + causal softmax + output gate.
-    TensorPtr out = ops::bailingmoe3_mla_attention(
-        q_flat, c_nope_norm_full, k_pe_rot_full, weight_cache.kb_fp32, v_all_full,
-        gate_t, start_pos, seq_len, total, n_heads, kv_lora, qk_nope_dim, rope_dim,
-        v_dim, theta, scale);
+    const auto att = ops::mla_latent_attention(qa, hist.data(), static_cast<int>(start_pos), n, H,
+                                               D, scale);
+    const auto att_at = [&](int t, int h) {
+        return f32(att) + (static_cast<size_t>(t) * H + h) * D;
+    };
 
+    // ---- values: attn_v_b[h] per head, then the per-head gate ----
+    const auto out = fp32_rows(n, static_cast<int64_t>(H) * v_dim);
+    const auto out_at = [&](int t, int h) {
+        return f32(out) + (static_cast<size_t>(t) * H + h) * v_dim;
+    };
+    if (n == 1) {
+        std::vector<ops::GemvJob> jobs;
+        for (int h = 0; h < H; ++h) jobs.push_back({att_at(0, h), heads.vb[h], out_at(0, h)});
+        ops::gemv_multi(jobs);
+    } else {
+        const auto lat = fp32_rows(n, L);
+        for (int h = 0; h < H; ++h) {
+            for (int t = 0; t < n; ++t)
+                std::memcpy(f32(lat) + static_cast<size_t>(t) * L, att_at(t, h), L * sizeof(float));
+            const auto r = ops::matmul_transB(lat, heads.vb[h]);
+            for (int t = 0; t < n; ++t)
+                std::memcpy(out_at(t, h), f32(r) + static_cast<size_t>(t) * v_dim,
+                            v_dim * sizeof(float));
+        }
+    }
+    for (int t = 0; t < n; ++t)
+        for (int h = 0; h < H; ++h) {
+            const float g = f32(gate)[static_cast<size_t>(t) * H + h];
+            float* o = out_at(t, h);
+            for (int d = 0; d < v_dim; ++d) o[d] *= g;
+        }
     return ops::matmul_transB(out, lw.wo());
 }
 
@@ -579,15 +625,37 @@ TensorPtr Bailingmoe3Engine::apply_gdn(const TensorPtr& normed, const LayerExecu
     PERF_SCOPE("layer/gdn");
 
     // ---- 1) projections + depthwise causal conv + SiLU -> [seq_len, d_inner] ----
-    TensorPtr q0 = ops::matmul_transB(normed, lw.attn_q());
-    TensorPtr k0 = ops::matmul_transB(normed, lw.attn_k());
-    TensorPtr v0 = ops::matmul_transB(normed, lw.attn_v());
-    if (!q0 || !k0 || !v0)
-        return nullptr;
+    // (the decay, beta and output gate projections share the same input)
+    TensorPtr q0, k0, v0, decay, beta, out_gate;
+    if (seq_len == 1) {
+        const float* x = static_cast<const float*>(normed->data());
+        std::vector<ops::GemvJob> jobs;
+        const auto add = [&](TensorPtr& out, const TensorPtr& w) {
+            out = fp32_rows(1, w->shape()[0]);
+            jobs.push_back({x, w, f32(out)});
+        };
+        add(q0, lw.attn_q());
+        add(k0, lw.attn_k());
+        add(v0, lw.attn_v());
+        add(decay, lw.ssm_f_a());
+        add(beta, lw.ssm_beta());
+        add(out_gate, lw.ssm_g_a());
+        ops::gemv_multi(jobs);
+    } else {
+        q0 = ops::matmul_transB(normed, lw.attn_q());
+        k0 = ops::matmul_transB(normed, lw.attn_k());
+        v0 = ops::matmul_transB(normed, lw.attn_v());
+        decay = ops::matmul_transB(normed, lw.ssm_f_a());
+        beta = ops::matmul_transB(normed, lw.ssm_beta());
+        out_gate = ops::matmul_transB(normed, lw.ssm_g_a());
+    }
 
-    const auto conv_w_q = ops::load_conv_weight(lw.ssm_conv1d_q(), d_conv, d_inner);
-    const auto conv_w_k = ops::load_conv_weight(lw.ssm_conv1d_k(), d_conv, d_inner);
-    const auto conv_w_v = ops::load_conv_weight(lw.ssm_conv1d_v(), d_conv, d_inner);
+    auto& conv = gdn_conv_cpu_[layer_idx];
+    if (!conv.q) {
+        conv.q = ops::load_conv_weight(lw.ssm_conv1d_q(), d_conv, d_inner);
+        conv.k = ops::load_conv_weight(lw.ssm_conv1d_k(), d_conv, d_inner);
+        conv.v = ops::load_conv_weight(lw.ssm_conv1d_v(), d_conv, d_inner);
+    }
 
     float* conv_q = recurrent_memory_.conv_state_q_cpu(seq_id, layer_idx);
     float* conv_k = recurrent_memory_.conv_state_k_cpu(seq_id, layer_idx);
@@ -595,17 +663,15 @@ TensorPtr Bailingmoe3Engine::apply_gdn(const TensorPtr& normed, const LayerExecu
     if (!conv_q || !conv_k || !conv_v)
         return nullptr;
 
-    ops::conv1d_depthwise_silu(q0, conv_w_q, conv_q, seq_len, d_inner, d_conv);
-    ops::conv1d_depthwise_silu(k0, conv_w_k, conv_k, seq_len, d_inner, d_conv);
-    ops::conv1d_depthwise_silu(v0, conv_w_v, conv_v, seq_len, d_inner, d_conv);
+    ops::conv1d_depthwise_silu(q0, conv.q, conv_q, seq_len, d_inner, d_conv);
+    ops::conv1d_depthwise_silu(k0, conv.k, conv_k, seq_len, d_inner, d_conv);
+    ops::conv1d_depthwise_silu(v0, conv.v, conv_v, seq_len, d_inner, d_conv);
 
     // ---- 2) decay gate, per (head, dim) ----
-    TensorPtr decay = ops::matmul_transB(normed, lw.ssm_f_a());  // [seq_len, d_inner]
     ops::build_decay_gate(decay, lw.ssm_dt(), lw.ssm_a(), seq_len, num_heads, head_dim,
                           cfg.kda_gate_lower_bound);
 
     // ---- 3) beta input gate, per head ----
-    TensorPtr beta = ops::matmul_transB(normed, lw.ssm_beta());  // [seq_len, num_heads]
     ops::sigmoid_inplace(beta);
 
     // ---- 4+5) per-head gated delta rule ----
@@ -618,7 +684,6 @@ TensorPtr Bailingmoe3Engine::apply_gdn(const TensorPtr& normed, const LayerExecu
         return nullptr;
 
     // ---- 6) per-head RMSNorm + output gate ----
-    TensorPtr out_gate = ops::matmul_transB(normed, lw.ssm_g_a());  // [seq_len, d_inner]
     TensorPtr out = ops::gdn_output_gate(attn, out_gate, lw.ssm_norm(), seq_len,
                                          num_heads, head_dim, cfg.rms_norm_eps);
     if (!out)

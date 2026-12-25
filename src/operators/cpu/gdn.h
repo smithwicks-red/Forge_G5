@@ -125,5 +125,16 @@ TensorPtr bailingmoe3_mla_attention(const TensorPtr& q_flat,
                                     int v_dim, float theta, float scale,
                                     const MlaRopeYarn* yarn = nullptr);
 
+// Latent form of the same attention, without per-position values: keys and
+// values are both the history row [c_nope_norm | rotated c_rope] (D floats), so
+// one step reads total * D floats instead of total * (D + n_head * v_dim).
+//   score(j) = (q[t,h] . hist[j]) * scale, causal over j <= start_pos + t
+//   out[t,h] = sum_j softmax(score)_j * hist[j]
+// `q` is [seq * n_head, D] (absorbed queries, rope part rotated), `hist` is
+// [start_pos + seq, D]. Returns [seq * n_head, D]; the caller applies attn_v_b
+// to the first kv_lora columns.
+TensorPtr mla_latent_attention(const TensorPtr& q, const float* hist, int start_pos, int seq_len,
+                               int n_head, int dim, float scale);
+
 }  // namespace ops
 }  // namespace forge

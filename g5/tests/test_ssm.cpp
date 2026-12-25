@@ -101,7 +101,47 @@ static void journal(int n, int T, int keep) {
     snprintf(nm, sizeof nm, "journal n %d T %d keep %d", n, T, keep);
     check(nm, A == C && (keep != T || A == B));
 }
+// Kimi Delta Attention (kda_head_run): per-channel decay, transposed state.
+static void kda(int n, int T) {
+    std::vector<float> S((size_t)n * n + 4), q((size_t)T * n), k(q), v(q), a(q), b(T), o(q), ro(q);
+    fill(S, .3f); fill(q, .1f); fill(k, .1f); fill(v, 1.f); fill(a, 1.f); fill(b, .5f);
+    for (auto& e : a) e = -std::fabs(e);
+    float* s0 = S.data();
+    while ((uintptr_t)s0 & 15) ++s0;
+    std::vector<double> R(s0, s0 + (size_t)n * n), d(n);
+    const float scale = 1.f / std::sqrt((float)n);
+    check("kda_vec_ok", kda_vec_ok(s0, n));
+    kda_head_run(s0, n, T, q.data(), k.data(), v.data(), a.data(), n, b.data(), 1, o.data(), scale);
+    double e = 0, es = 0, m = 0, ms = 0;
+    for (int t = 0; t < T; ++t) {
+        const float *qq = &q[(size_t)t * n], *kk = &k[(size_t)t * n];
+        for (int j = 0; j < n; ++j) {
+            double sk = 0, sq = 0, kq = 0;
+            double* r = &R[(size_t)j * n];
+            for (int i = 0; i < n; ++i) {
+                r[i] *= std::exp((double)a[(size_t)t * n + i]);
+                sk += r[i] * kk[i];
+                kq += (double)kk[i] * qq[i];
+            }
+            d[j] = (v[(size_t)t * n + j] - sk) * b[t];
+            for (int i = 0; i < n; ++i) sq += r[i] * qq[i];
+            const double ref = (sq + d[j] * kq) * scale;
+            e = std::fmax(e, std::fabs(o[(size_t)t * n + j] - ref));
+            m = std::fmax(m, std::fabs(ref));
+            for (int i = 0; i < n; ++i) r[i] += d[j] * kk[i];
+        }
+    }
+    for (size_t i = 0; i < R.size(); ++i) {
+        es = std::fmax(es, std::fabs(R[i] - s0[i]));
+        ms = std::fmax(ms, std::fabs(R[i]));
+    }
+    char nm[80];
+    snprintf(nm, sizeof nm, "kda n %d T %d out %.1e state %.1e", n, T, e / m, es / ms);
+    check(nm, e / m < 2e-6 && es / ms < 2e-6);
+}
 int main() {
+    for (int n : {4, 32, 128})
+        for (int T : {1, 2, 7}) kda(n, T);
     for (int n : {32, 128})
         for (int keep : {0, 1, 3, 4}) journal(n, 4, keep);
     for (int taps : {3, 4})

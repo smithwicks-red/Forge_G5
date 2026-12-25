@@ -256,6 +256,129 @@ static inline void gated_norm_f32_vec(float* o, const float* z, const float* w, 
     for (; i < n; ++i) o[i] = o[i] * (inv_rms * w[i]) * (z[i] / (1.0f + std::exp(-z[i])));
 }
 
+// ---- Kimi Delta Attention (bailingmoe3) ------------------------------------
+// Like the Gated Delta Net above, but the state is stored transposed and the
+// decay is per channel: with S[j][i], i the key and j the output channel,
+//   if (Pend) S[j][i] += kp[i] * dp[j]
+//   S[j][i] *= g[i];  sk[j] = sum_i S[j][i] * k[i];  sq[j] = sum_i S[j][i] * q[i]
+// Four rows, eight independent sums per pass. All arrays 16-byte aligned.
+template <bool Pend>
+static inline void kda_pass_vec(float* S, int n, const float* g, const float* k, const float* q,
+                                const float* kp, const float* dp, float* sk, float* sq) {
+    const __vector float nz = vec_splats(-0.0f), zero = vec_splats(0.0f);
+    for (int j = 0; j < n; j += 4) {
+        float* r0 = S + (size_t)j * n;
+        float* r1 = r0 + n;
+        float* r2 = r1 + n;
+        float* r3 = r2 + n;
+        __vector float p0 = nz, p1 = nz, p2 = nz, p3 = nz;
+        if (Pend) {
+            p0 = ppc_splat_f32_at(dp + j);
+            p1 = ppc_splat_f32_at(dp + j + 1);
+            p2 = ppc_splat_f32_at(dp + j + 2);
+            p3 = ppc_splat_f32_at(dp + j + 3);
+        }
+        __vector float s0 = zero, s1 = zero, s2 = zero, s3 = zero;
+        __vector float t0 = zero, t1 = zero, t2 = zero, t3 = zero;
+        const bool more = j + 4 < n;
+        for (int i = 0; i < n; i += 4) {
+            if (more && (i & 31) == 0) {  // the next four rows, as in gdn_pass_vec
+                __builtin_prefetch(r0 + 4 * (size_t)n + i);
+                __builtin_prefetch(r1 + 4 * (size_t)n + i);
+                __builtin_prefetch(r2 + 4 * (size_t)n + i);
+                __builtin_prefetch(r3 + 4 * (size_t)n + i);
+            }
+            __vector float a0 = ppc_load_aligned(r0 + i), a1 = ppc_load_aligned(r1 + i);
+            __vector float a2 = ppc_load_aligned(r2 + i), a3 = ppc_load_aligned(r3 + i);
+            if (Pend) {
+                const __vector float u = ppc_load_aligned(kp + i);
+                a0 = vec_madd(p0, u, a0);
+                a1 = vec_madd(p1, u, a1);
+                a2 = vec_madd(p2, u, a2);
+                a3 = vec_madd(p3, u, a3);
+            }
+            const __vector float gi = ppc_load_aligned(g + i);
+            a0 = vec_madd(a0, gi, nz);
+            a1 = vec_madd(a1, gi, nz);
+            a2 = vec_madd(a2, gi, nz);
+            a3 = vec_madd(a3, gi, nz);
+            ppc_store_aligned(a0, r0 + i);
+            ppc_store_aligned(a1, r1 + i);
+            ppc_store_aligned(a2, r2 + i);
+            ppc_store_aligned(a3, r3 + i);
+            const __vector float ki = ppc_load_aligned(k + i), qi = ppc_load_aligned(q + i);
+            s0 = vec_madd(a0, ki, s0);
+            t0 = vec_madd(a0, qi, t0);
+            s1 = vec_madd(a1, ki, s1);
+            t1 = vec_madd(a1, qi, t1);
+            s2 = vec_madd(a2, ki, s2);
+            t2 = vec_madd(a2, qi, t2);
+            s3 = vec_madd(a3, ki, s3);
+            t3 = vec_madd(a3, qi, t3);
+        }
+        ppc_store_aligned(ppc_reduce4_f32(s0, s1, s2, s3), sk + j);
+        ppc_store_aligned(ppc_reduce4_f32(t0, t1, t2, t3), sq + j);
+    }
+}
+
+constexpr int KDA_MAX_DIM = 512;
+
+static inline bool kda_vec_ok(const float* state, int n) {
+    return g_ppc_ssm && n <= KDA_MAX_DIM && n % 4 == 0 &&
+           (reinterpret_cast<uintptr_t>(state) & 15) == 0;
+}
+
+// All tokens of one head. q, k, v, decay (log scale) and o advance by stride
+// per token, beta by beta_stride.
+static inline void kda_head_run(float* S, int n, int seq_len, const float* q, const float* k,
+                                const float* v, const float* decay, size_t stride,
+                                const float* beta, size_t beta_stride, float* o, float scale) {
+    alignas(16) float g[KDA_MAX_DIM], kb[2][KDA_MAX_DIM], qb[KDA_MAX_DIM];
+    alignas(16) float sk[KDA_MAX_DIM], sq[KDA_MAX_DIM], delta[KDA_MAX_DIM];
+    const __vector float nz = vec_splats(-0.0f), vscale = vec_splats(scale);
+    for (int t = 0; t < seq_len; ++t) {
+        float* kc = kb[t & 1];
+        __vector float kq = vec_splats(0.0f);
+        for (int i = 0; i < n; i += 4) {
+            const __vector float ki = ppc_load(k + i), qi = ppc_load(q + i);
+            ppc_store_aligned(ki, kc + i);
+            ppc_store_aligned(qi, qb + i);
+            ppc_store_aligned(ppc_exp_f32(ppc_load(decay + i)), g + i);
+            kq = vec_madd(ki, qi, kq);
+        }
+        alignas(16) float kq1[4];
+        ppc_store_aligned(ppc_reduce4_f32(kq, kq, kq, kq), kq1);
+        if (t > 0)
+            kda_pass_vec<true>(S, n, g, kc, qb, kb[(t - 1) & 1], delta, sk, sq);
+        else
+            kda_pass_vec<false>(S, n, g, kc, qb, nullptr, nullptr, sk, sq);
+        const __vector float vb = ppc_splat_f32_at(beta), vkq = ppc_load_aligned(kq1);
+        for (int j = 0; j < n; j += 4) {
+            const __vector float d =
+                vec_madd(vec_sub(ppc_load(v + j), ppc_load_aligned(sk + j)), vb, nz);
+            ppc_store_aligned(d, delta + j);
+            ppc_store(vec_madd(vec_madd(d, vkq, ppc_load_aligned(sq + j)), vscale, nz), o + j);
+        }
+        q += stride;
+        k += stride;
+        v += stride;
+        decay += stride;
+        o += stride;
+        beta += beta_stride;
+    }
+    if (seq_len > 0) gdn_flush_vec(S, n, delta, kb[(seq_len - 1) & 1]);
+}
+
+// p[i] = bound * sigmoid(a * (p[i] + b[i])), n % 4 == 0
+static inline void kda_decay_vec(float* p, const float* b, float a, float bound, int n) {
+    const __vector float one = vec_splats(1.0f), na = vec_splats(-a), vb = vec_splats(bound);
+    const __vector float nz = vec_splats(-0.0f);
+    for (int i = 0; i < n; i += 4) {
+        const __vector float x = vec_madd(vec_add(ppc_load(p + i), ppc_load(b + i)), na, nz);
+        ppc_store(ppc_div(vb, vec_add(one, cephes_exp_f32_vsx(x))), p + i);
+    }
+}
+
 #endif  // USE_ALTIVEC
 
 }  // namespace cpu

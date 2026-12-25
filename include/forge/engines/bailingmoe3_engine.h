@@ -120,6 +120,30 @@ private:
         TensorPtr v_all;        // [total, n_head*v_dim]
     };
     std::vector<std::unordered_map<int, MlaDerived>> mla_derived_hist_;
+
+    // CPU attention history: one row [c_nope_norm | rotated c_rope] per
+    // position, used as both key and value (see ops::mla_latent_attention).
+    std::vector<std::unordered_map<int, std::vector<float>>> mla_latent_hist_;
+
+    // Per-head views of attn_k_b / attn_v_b, still quantized.
+    struct MlaHeads {
+        std::vector<TensorPtr> kb;  // [kv_lora, qk_nope_dim]
+        std::vector<TensorPtr> vb;  // [v_dim, kv_lora]
+    };
+    std::vector<MlaHeads> mla_heads_;
+
+    // Conv weights of a GDN layer as FP32, loaded once.
+    struct GdnConvCpu {
+        TensorPtr q, k, v;
+    };
+    std::vector<GdnConvCpu> gdn_conv_cpu_;
+
+    // cos/sin of the MLA rope tail for positions pos .. pos + n - 1, shared by
+    // every layer of a step.
+    void update_mla_rope(int64_t pos, int n, int rope_dim, float theta);
+    std::vector<float> mla_cos_sin_;
+    int64_t mla_cs_pos_ = -1;
+    int mla_cs_len_ = 0;
 };
 
 }  // namespace forge
