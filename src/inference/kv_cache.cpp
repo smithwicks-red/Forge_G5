@@ -62,9 +62,9 @@ static inline uint16_t fp32_to_fp16(float f) {
         }
         return static_cast<uint16_t>((sign << 15) | (static_cast<uint32_t>(e + 15) << 10) | m);
     }
-    if (e >= -24) {  // subnormal
+    if (e >= -25) {  // subnormal: the result counts units of 2^-24
         mant |= 0x800000u;
-        const int shift = 13 - (-14 - e) + 1;  // bring msb into place, keep one guard bit
+        const int shift = -e - 1;  // 14 at 2^-15 .. 24 at 2^-25
         uint32_t m = mant >> shift;
         const uint32_t rem = mant & ((1u << shift) - 1u);
         const uint32_t half = 1u << (shift - 1);
@@ -84,7 +84,7 @@ static inline float fp16_to_fp32(uint16_t h) {
         if (mant == 0) {
             x = sign << 31;
         } else {
-            int e = -1;
+            int e = 0;
             while (!(mant & 0x400)) {
                 mant <<= 1;
                 --e;

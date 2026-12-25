@@ -42,7 +42,7 @@ static inline float fp16_to_fp32(uint16_t h) {
     if (exp == 0) {
         if (mant == 0) { x = sign << 31; }
         else {
-            int e = -1;
+            int e = 0;
             while (!(mant & 0x400)) { mant <<= 1; --e; }
             mant &= 0x3FF;
             x = (sign << 31) | ((127 + e - 14) << 23) | (mant << 13);
