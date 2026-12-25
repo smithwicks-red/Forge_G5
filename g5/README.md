@@ -13,7 +13,8 @@ measured on a real dual 2.3 GHz PowerPC 970MP with 12 GB RAM. Greedy output
 (`g5/check.sh`) is identical to the `g5` baseline on both test models.
 
 Branch `g5-all` joins `g5-max` (speed), `g5-models` (more model families and
-low-bit formats) and `g5-gpu` (an optional CPU and graphics card split, left out
+low-bit formats), `g5-bonsai` (Ternary Bonsai 2), `g5-moe` (Ling 3.0 tiny,
+LFM2.5-8B) and `g5-gpu` (an optional CPU and graphics card split, left out
 unless built with `-DFORGE_G5_GPU=ON`). It is tested under QEMU only so far.
 
 ## Results
