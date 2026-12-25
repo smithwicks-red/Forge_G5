@@ -4,6 +4,7 @@
 #include "forge/g5_gpu.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -22,11 +23,15 @@ namespace g5gpu {
 namespace {
 
 struct Ffn {
+    std::weak_ptr<Tensor> owner;  // the gate weight; another model may reuse its address
+    size_t bytes = 0;             // card memory
     int D = 0, F = 0, f = 0;
     Q8Mat gate, up, down;
     TensorPtr cpu_gate, cpu_up, cpu_down;  // units [f, F)
 };
 struct Head {
+    std::weak_ptr<Tensor> owner;
+    size_t bytes = 0;
     int N = 0, K = 0, n = 0;  // the card has rows [0, n)
     std::vector<Q8Mat> part;
     TensorPtr cpu;
@@ -39,7 +44,7 @@ struct Stats {
 };
 
 std::mutex g_mu;  // the GL context and all state below
-int g_state = 0;  // 0 not tried, 1 on, -1 off
+int g_state = 0;  // 0 not tried, 1 on, -1 off for good
 size_t g_budget = 0, g_used = 0;
 int g_share = -1, g_head_share = -1;  // percent, -1 = not measured yet
 std::map<const void*, std::unique_ptr<Ffn>> g_ffn;
@@ -47,6 +52,12 @@ std::map<const void*, std::unique_ptr<Head>> g_head;
 std::map<int, Tex> g_col;  // scratch RGBA32F columns: key = role * 65536 + texels
 GLuint g_swiglu;
 Stats g_sf, g_sh;
+// Largest difference from the CPU, in units of the output's rms.
+#ifdef _ARCH_PPC
+constexpr double kMaxRms = 0.05, kMaxOne = 0.5;
+#else  // PC test builds: Forge's AVX2 Q8_0 kernel saturates and is itself up to 30% off
+constexpr double kMaxRms = 0.5, kMaxOne = 3;
+#endif
 
 size_t row_bytes(int K) { return static_cast<size_t>(K / 32) * Q8_BLOCK; }
 const unsigned char* bytes(const TensorPtr& t) { return static_cast<const unsigned char*>(t->data()); }
@@ -151,6 +162,10 @@ bool q8_matrix(const TensorPtr& w) {
     return w && w->device() == DeviceType::CPU && w->dtype() == DataType::Q8_0 && w->ndim() == 2;
 }
 
+bool fp32_row(const TensorPtr& x, int n) {
+    return x && x->device() == DeviceType::CPU && x->dtype() == DataType::FP32 && x->numel() == n;
+}
+
 void drop(Ffn& l) {
     q8_free(&l.gate);
     q8_free(&l.up);
@@ -206,6 +221,7 @@ TensorPtr run_ffn(Ffn& l, const TensorPtr& x, Stats& st) {
         static std::vector<float> buf;
         buf.resize(l.D);
         readback(y, 0, 0, 1, l.D / 4, GL_FLOAT, buf.data());
+        if (gl_check("ffn")) return nullptr;
         float* o = static_cast<float*>(out->data());
         if (l.f < l.F)
             for (int i = 0; i < l.D; i++) o[i] += buf[i];
@@ -266,6 +282,7 @@ TensorPtr run_head(Head& h, const TensorPtr& x, Stats& st) {
         const int cols = h.y.w, rows = h.y.h;
         buf.resize(static_cast<size_t>(cols) * rows * 4);
         readback(&h.y, 0, 0, cols, rows, GL_FLOAT, buf.data());
+        if (gl_check("head")) return nullptr;
         for (int s = 0; s < cols; s++) {
             float* d = o + static_cast<size_t>(s) * kSlice;
             const int m = h.part[s].R / 4;
@@ -279,10 +296,65 @@ TensorPtr run_head(Head& h, const TensorPtr& x, Stats& st) {
     return out;
 }
 
+// Values the CPU path's 8-bit rounding leaves alone, so both sides see the same input.
 TensorPtr test_input(int D) {
     auto x = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, D}, DeviceType::CPU);
-    for (int i = 0; i < D; i++) static_cast<float*>(x->data())[i] = rndf();
+    float* p = static_cast<float*>(x->data());
+    for (int i = 0; i < D; i++) p[i] = i % 32 ? std::floor(rndf() * 127) / 128 : 127.0f / 128;
     return x;
+}
+
+// Does the card compute the same thing as the CPU? A driver may compile a shader
+// wrongly or run out of memory without saying so.
+bool agree(const char* what, const TensorPtr& got, const TensorPtr& want) {
+    if (!got) return false;
+    const int64_t n = want->numel();
+    const float *a = static_cast<const float*>(got->data()), *b = static_cast<const float*>(want->data());
+    double e = 0, m = 0, r = 0;
+    for (int64_t i = 0; i < n; i++) {
+        const double d = std::fabs(static_cast<double>(a[i]) - b[i]);
+        e += d * d;
+        m = d <= m ? m : d;  // a NaN sticks
+        r += static_cast<double>(b[i]) * b[i];
+    }
+    r = std::sqrt(r / n) + 1e-30;
+    e = std::sqrt(e / n) / r;
+    m /= r;
+    if (std::getenv("FORGE_GPU_LOG")) fprintf(stderr, "[g5gpu] check %s: rms %.4f max %.4f\n", what, e, m);
+    return e < kMaxRms && m < kMaxOne;
+}
+
+template <class T>
+void drop_all(std::map<const void*, std::unique_ptr<T>>& m, bool only_dead) {
+    for (auto i = m.begin(); i != m.end();) {
+        if (only_dead && !i->second->owner.expired()) { ++i; continue; }
+        g_used -= i->second->bytes;
+        drop(*i->second);
+        i = m.erase(i);
+    }
+}
+void turn_off(const char* why) {
+    fprintf(stderr, "[g5gpu] off: %s, using the CPU alone\n", why);
+    drop_all(g_ffn, false);
+    drop_all(g_head, false);
+    g_state = -1;
+}
+// The entry for w, if it still belongs to this weight.
+template <class T>
+T* find(std::map<const void*, std::unique_ptr<T>>& m, const TensorPtr& w) {
+    auto i = m.find(w->data());
+    if (i == m.end()) return nullptr;
+    if (i->second->owner.lock() == w) return i->second.get();
+    g_used -= i->second->bytes;
+    drop(*i->second);
+    m.erase(i);
+    return nullptr;
+}
+bool fits(size_t n) {
+    if (g_used + n <= g_budget) return true;
+    drop_all(g_head, true);  // memory of an unloaded model
+    drop_all(g_ffn, true);
+    return g_used + n <= g_budget;
 }
 
 template <class T, class Run>
@@ -323,61 +395,77 @@ int tune(const char* what, const TensorPtr& x, Make make, Run run) {
 
 }  // namespace
 
-void offer_head(const TensorPtr& w) {
-    std::lock_guard<std::mutex> lk(g_mu);
-    if (!q8_matrix(w) || !on() || g_head.count(w->data())) return;
-    const int N = static_cast<int>(w->shape()[0]), K = static_cast<int>(w->shape()[1]);
-    if (K % 64) return;
-    if (g_head_share < 0)
-        g_head_share = tune("output layer", test_input(K), [&](int p) {
-            const int n = head_rows(N, p);
-            return head_bytes(K, n) <= g_budget ? make_head(w, n) : nullptr;
-        }, run_head);
-    const int n = head_rows(N, g_head_share);
-    if (!n || g_used + head_bytes(K, n) > g_budget) return;
-    auto h = make_head(w, n);
-    if (!h) return;
-    g_used += head_bytes(K, n);
-    fprintf(stderr, "[g5gpu] output layer: %d of %d rows on the card, %d MB\n", n, N, static_cast<int>(g_used >> 20));
-    g_head[w->data()] = std::move(h);
-}
-
-bool offer_ffn(const TensorPtr& gate, const TensorPtr& up, const TensorPtr& down) {
-    std::lock_guard<std::mutex> lk(g_mu);
-    if (!q8_matrix(gate) || !q8_matrix(up) || !q8_matrix(down) || !on()) return false;
-    if (g_ffn.count(gate->data())) return true;
-    const int F = static_cast<int>(gate->shape()[0]), D = static_cast<int>(gate->shape()[1]);
-    if (D % 64 || F % 128 || up->shape() != gate->shape() || down->shape()[0] != D || down->shape()[1] != F) return false;
-    if (g_share < 0)
-        g_share = tune("feed-forward layer", test_input(D), [&](int p) {
-            const int f = ffn_units(F, p);
-            return g_used + ffn_bytes(D, f) <= g_budget ? make_ffn(gate, up, down, f) : nullptr;
-        }, run_ffn);
-    const int f = ffn_units(F, g_share);
-    if (!f || g_used + ffn_bytes(D, f) > g_budget) return false;
-    auto l = make_ffn(gate, up, down, f);
-    if (!l) return false;
-    g_used += ffn_bytes(D, f);
-    g_ffn[gate->data()] = std::move(l);
-    fprintf(stderr, "[g5gpu] feed-forward layer %d: %d of %d units on the card, %d MB used\n",
-            static_cast<int>(g_ffn.size()), f, F, static_cast<int>(g_used >> 20));
-    return true;
-}
-
-bool has_head(const TensorPtr& w) {
-    std::lock_guard<std::mutex> lk(g_mu);
-    return w && g_head.count(w->data());
-}
-
-TensorPtr ffn(const TensorPtr& x, const TensorPtr& gate, const TensorPtr&, const TensorPtr&) {
-    std::lock_guard<std::mutex> lk(g_mu);
-    gl_here();
-    return run_ffn(*g_ffn.at(gate->data()), x, g_sf);
-}
 TensorPtr head(const TensorPtr& x, const TensorPtr& w) {
     std::lock_guard<std::mutex> lk(g_mu);
-    gl_here();
-    return run_head(*g_head.at(w->data()), x, g_sh);
+    if (!q8_matrix(w) || !on()) return nullptr;
+    const int N = static_cast<int>(w->shape()[0]), K = static_cast<int>(w->shape()[1]);
+    Head* h = find(g_head, w);
+    if (!h) {
+        if (K % 64) return nullptr;
+        if (g_head_share < 0)
+            g_head_share = tune("output layer", test_input(K), [&](int p) {
+                const int n = head_rows(N, p);
+                return fits(head_bytes(K, n)) ? make_head(w, n) : nullptr;
+            }, run_head);
+        const int n = head_rows(N, g_head_share);
+        if (!n || !fits(head_bytes(K, n))) return nullptr;
+        auto u = make_head(w, n);
+        if (!u) { g_budget = g_used; return nullptr; }  // the driver is out of room: stop asking
+        const TensorPtr t = test_input(K);
+        Stats s;
+        if (!agree("output layer", run_head(*u, t, s), ops::matmul_transB(t, w))) {
+            drop(*u);
+            turn_off("the card's output layer is wrong");
+            return nullptr;
+        }
+        u->owner = w;
+        g_used += u->bytes = head_bytes(K, n);
+        fprintf(stderr, "[g5gpu] output layer: %d of %d rows on the card, %d MB\n", n, N, static_cast<int>(g_used >> 20));
+        h = u.get();
+        g_head[w->data()] = std::move(u);
+    }
+    if (!fp32_row(x, K)) return nullptr;
+    TensorPtr y = run_head(*h, x, g_sh);
+    if (!y) turn_off("OpenGL error");
+    return y;
+}
+
+TensorPtr ffn(const TensorPtr& x, const TensorPtr& gate, const TensorPtr& up, const TensorPtr& down) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (!q8_matrix(gate) || !q8_matrix(up) || !q8_matrix(down) || !on()) return nullptr;
+    const int F = static_cast<int>(gate->shape()[0]), D = static_cast<int>(gate->shape()[1]);
+    Ffn* l = find(g_ffn, gate);
+    if (!l) {
+        if (D % 64 || F % 128 || up->shape() != gate->shape() || down->shape()[0] != D || down->shape()[1] != F)
+            return nullptr;
+        if (g_share < 0)
+            g_share = tune("feed-forward layer", test_input(D), [&](int p) {
+                const int f = ffn_units(F, p);
+                return fits(ffn_bytes(D, f)) ? make_ffn(gate, up, down, f) : nullptr;
+            }, run_ffn);
+        const int f = ffn_units(F, g_share);
+        if (!f || !fits(ffn_bytes(D, f))) return nullptr;
+        auto u = make_ffn(gate, up, down, f);
+        if (!u) { g_budget = g_used; return nullptr; }
+        const TensorPtr t = test_input(D);
+        Stats s;
+        if (!agree("feed-forward layer", run_ffn(*u, t, s),
+                   ops::matmul_transB(ops::silu_multiply(ops::matmul_transB(t, gate), ops::matmul_transB(t, up)), down))) {
+            drop(*u);
+            turn_off("the card's feed-forward layer is wrong");
+            return nullptr;
+        }
+        u->owner = gate;
+        g_used += u->bytes = ffn_bytes(D, f);
+        l = u.get();
+        g_ffn[gate->data()] = std::move(u);
+        fprintf(stderr, "[g5gpu] feed-forward layer %d: %d of %d units on the card, %d MB used\n",
+                static_cast<int>(g_ffn.size()), f, F, static_cast<int>(g_used >> 20));
+    }
+    if (!fp32_row(x, D)) return nullptr;
+    TensorPtr y = run_ffn(*l, x, g_sf);
+    if (!y) turn_off("OpenGL error");
+    return y;
 }
 
 }  // namespace g5gpu

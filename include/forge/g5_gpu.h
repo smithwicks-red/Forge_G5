@@ -17,14 +17,9 @@
 namespace forge {
 namespace g5gpu {
 
-// Offer the output weight before the layers, so it gets card memory first: it is
-// one round trip for a quarter of a small model's work.
-void offer_head(const TensorPtr& w);
-// Try to place a layer on the card. False = use the CPU path.
-bool offer_ffn(const TensorPtr& gate, const TensorPtr& up, const TensorPtr& down);
-bool has_head(const TensorPtr& w);
-
-// x is 1 x D. Only valid after offer_ffn / has_head returned true.
+// x is one FP32 row. Both place the weights on the card on first use and return
+// nullptr when the caller should take the CPU path. Every placed layer is checked
+// against the CPU first; a wrong answer or an OpenGL error turns the card off.
 TensorPtr ffn(const TensorPtr& x, const TensorPtr& gate, const TensorPtr& up,
               const TensorPtr& down);
 TensorPtr head(const TensorPtr& x, const TensorPtr& w);

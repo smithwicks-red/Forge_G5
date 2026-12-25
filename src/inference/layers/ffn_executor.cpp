@@ -39,8 +39,8 @@ TensorPtr FfnExecutor::apply(const TensorPtr& x, const TensorPtr& residual, cons
         case FFNType::SiLUGated: {
 #ifdef FORGE_G5_GPU
             // The card and the CPU each take part of the hidden units.
-            if (dev == DeviceType::CPU && seq_len == 1 && g5gpu::offer_ffn(lw.w1(), lw.w3(), lw.w2()))
-                return g5gpu::ffn(x, lw.w1(), lw.w3(), lw.w2());
+            if (dev == DeviceType::CPU && seq_len == 1)
+                if (TensorPtr y = g5gpu::ffn(x, lw.w1(), lw.w3(), lw.w2())) return y;
 #endif
             TensorPtr ffn_mid;
             {

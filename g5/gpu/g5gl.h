@@ -145,7 +145,8 @@ static void gl_setup(void) {
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_DITHER);
 #ifdef GL_ARB_color_buffer_float
-    if (strstr((const char *)glGetString(GL_EXTENSIONS), "GL_ARB_color_buffer_float")) {
+    const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+    if (ext && strstr(ext, "GL_ARB_color_buffer_float")) {
         glClampColorARB(GL_CLAMP_FRAGMENT_COLOR_ARB, GL_FALSE);
         glClampColorARB(GL_CLAMP_READ_COLOR_ARB, GL_FALSE);
     }

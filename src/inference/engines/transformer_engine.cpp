@@ -46,8 +46,7 @@ namespace forge {
 // Logits for one position; an OpenGL card may share the work.
 static TensorPtr project_one(const TensorPtr& hidden, const TensorPtr& w) {
 #ifdef FORGE_G5_GPU
-    g5gpu::offer_head(w);
-    if (g5gpu::has_head(w)) return g5gpu::head(hidden, w);
+    if (TensorPtr y = g5gpu::head(hidden, w)) return y;
 #endif
     return ops::matmul_transB(hidden, w);
 }

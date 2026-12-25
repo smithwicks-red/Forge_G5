@@ -13,13 +13,18 @@
 using namespace forge;
 
 static std::mt19937 rng(1);
+#ifdef __AVX2__
+constexpr int kTop = 63;  // Forge's AVX2 kernel saturates on larger random weights
+#else
+constexpr int kTop = 127;
+#endif
 static TensorPtr q8(int N, int K) {
     auto t = std::make_shared<Tensor>(DataType::Q8_0, std::vector<int64_t>{N, K}, DeviceType::CPU);
     auto* p = static_cast<unsigned char*>(t->data());
     for (long i = 0; i < static_cast<long>(N) * (K / 32); i++, p += 34) {
         const uint16_t d = static_cast<uint16_t>(0x1000 + rng() % 0x400);  // ~0.0005..0.001
         std::memcpy(p, &d, 2);
-        for (int j = 0; j < 32; j++) p[2 + j] = static_cast<unsigned char>(static_cast<int>(rng() % 255) - 127);
+        for (int j = 0; j < 32; j++) p[2 + j] = static_cast<unsigned char>(static_cast<int>(rng() % (2 * kTop + 1)) - kTop);
     }
     return t;
 }
@@ -63,10 +68,22 @@ int main(int argc, char**) {
         for (int i = 0; i < F; i++) eg[i] = eg[i] / (1 + std::exp(-eg[i])) * eu[i];
         auto ey = exact(d, eg), eh = exact(h, xd);
         auto cpu = ops::matmul_transB(ops::silu_multiply(ops::matmul_transB(x, g), ops::matmul_transB(x, u)), d);
-        g5gpu::offer_head(h);
-        if (!g5gpu::has_head(h) || !g5gpu::offer_ffn(g, u, d)) { std::puts("not placed on the card"); return 2; }
-        check("ffn", err(cpu, ey), err(g5gpu::ffn(x, g, u, d), ey));
-        check("head", err(ops::matmul_transB(x, h), eh), err(g5gpu::head(x, h), eh));
+        auto sh = g5gpu::head(x, h), sy = g5gpu::ffn(x, g, u, d);
+        if (!sh || !sy) { std::puts("not placed on the card"); return 2; }
+        check("ffn", err(cpu, ey), err(sy, ey));
+        check("head", err(ops::matmul_transB(x, h), eh), err(sh, eh));
+
+        // Another model's weights at the address of an unloaded one must not get
+        // the old answer.
+        std::vector<char> room(h->nbytes());
+        auto at = [&] { return std::make_shared<Tensor>(Tensor::from_buffer(room.data(), DataType::Q8_0, h->shape())); };
+        std::memcpy(room.data(), q8(dims[2], D)->data(), room.size());
+        auto old = at();
+        if (!g5gpu::head(x, old)) { std::puts("not placed on the card"); return 2; }
+        old.reset();
+        std::memcpy(room.data(), h->data(), room.size());
+        auto fresh = at();
+        check("reused", err(ops::matmul_transB(x, h), eh), err(g5gpu::head(x, fresh), eh));
     }
     std::puts(bad ? "FAILED" : "all ok");
     return bad;
