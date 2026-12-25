@@ -61,6 +61,12 @@ public:
     std::vector<BatchSampleResult> sample_batch(const TensorPtr& logits_batch,
                                                  const InferenceBatch& batch);
 
+    // The k best candidates of the last CPU sample() call, best first, as
+    // {token, logit after repeat penalty}: what the temperature and the top-k /
+    // top-p filters then worked on. One pass over the vocabulary. Empty after a
+    // GPU sample.
+    std::vector<std::pair<int32_t, float>> last_candidates(int k) const;
+
     void set_config(const SamplerConfig& config);
     const SamplerConfig& config() const;
 

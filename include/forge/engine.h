@@ -54,6 +54,16 @@ public:
     // input: multi-layer target features). Engines without support return
     // false / nullptr; the default implementation captures nothing.
     virtual bool captures_layer_hiddens() const { return false; }
+    // Keep each layer's output during the next forwards (see layer_logits()).
+    // Returns the previous setting; false where the engine cannot.
+    virtual bool set_layer_capture(bool) { return false; }
+    // After a captured forward: what each layer's output, read through the final
+    // norm and the output matrix, gives the last position's `ids`. One row per
+    // layer, first layer first; the last row is the model's real logits. Only
+    // those rows of the matrix are read. Empty if nothing was captured.
+    virtual std::vector<std::vector<float>> layer_logits(const std::vector<int32_t>&) {
+        return {};
+    }
     virtual TensorPtr take_layer_hiddens(const std::vector<int>& layers) {
         (void)layers;
         return nullptr;

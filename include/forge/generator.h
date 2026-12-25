@@ -16,6 +16,21 @@ namespace forge {
 
 class SpeculativeExecutor;
 
+// What the model did to pick one token (see GenerationConfig::on_reading).
+struct TokenReading {
+    int32_t token = -1;
+    // Best candidates first: {token, logit after repeat penalty}.
+    std::vector<std::pair<int32_t, float>> candidates;
+    // Wall time of each layer, in ms. Empty for the first token of a reply,
+    // whose layers ran as part of reading the prompt.
+    std::vector<float> layer_ms;
+    // race[l][i]: score of candidates[i] if the model had stopped after layer l
+    // (InferenceEngine::layer_logits). Empty for the first token.
+    std::vector<std::vector<float>> race;
+    // Time spent collecting this reading; the rest of the step is unaffected.
+    double cost_ms = 0.0;
+};
+
 struct GenerationConfig {
     // Max tokens to generate. <= 0 means unlimited: generation then runs until
     // EOS, a stop token, an abort, or the KV context is exhausted (which is
@@ -48,6 +63,14 @@ struct GenerationConfig {
     // return value is ignored, because the working set has already committed to
     // the window this forward is filling.
     std::function<bool(double)> prefill_progress;
+    // Called for every token, just before the token callback. Which parts are
+    // filled in, and paid for, is up to the switches below; without on_reading
+    // nothing is collected. Turns speculative decoding off for the request,
+    // because a drafted token has no step of its own to look at.
+    std::function<void(const TokenReading&)> on_reading;
+    int reading_candidates = 0;   // how many candidates; 0 = none
+    bool reading_layers = false;  // layer_ms
+    bool reading_race = false;    // race; needs reading_candidates > 0
 };
 
 struct GenerationResult {

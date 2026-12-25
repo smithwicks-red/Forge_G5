@@ -5,6 +5,7 @@
  * (e.g. OpenCode with @ai-sdk/openai-compatible) can consume the server.
  */
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -303,6 +304,17 @@ bool parse_chat_request(const httplib::Request& http_req, fsrv::ChatCompletionRe
     }
     if (body.contains("return_progress") && body["return_progress"].is_boolean())
         out.stream_progress = body["return_progress"].get<bool>();
+    if (body.contains("readings") && body["readings"].is_object()) {
+        const json& rd = body["readings"];
+        const auto on = [&rd](const char* key) {
+            return rd.contains(key) && rd[key].is_boolean() && rd[key].get<bool>();
+        };
+        out.reading_pieces = on("pieces");
+        out.reading_layers = on("layers");
+        out.reading_race = on("race");
+        if (rd.contains("candidates") && rd["candidates"].is_number_integer())
+            out.reading_candidates = std::clamp(rd["candidates"].get<int>(), 0, 200);
+    }
     if (body.contains("stop")) {
         if (body["stop"].is_string()) {
             std::string s = body["stop"].get<std::string>();
@@ -639,9 +651,53 @@ void handle_chat_completions(const httplib::Request& http_req, httplib::Response
                 const std::string payload = "data: " + p.dump() + "\n\n";
                 return sink.write(payload.data(), payload.size());
             };
+            // Readings (see ChatCompletionRequest). A token can be part of a UTF-8
+            // character; replacement characters keep the JSON valid.
+            auto send_extra = [&](const char* key, json value) {
+                json c;
+                c["id"] = id;
+                c["object"] = "chat.completion.chunk";
+                c["created"] = created;
+                c["model"] = state.model_id();
+                c["choices"] = json::array();
+                c[key] = std::move(value);
+                const std::string payload =
+                    "data: " + c.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n";
+                if (sink.is_writable())
+                    sink.write(payload.data(), payload.size());
+            };
+            std::function<void(const std::vector<int32_t>&, int)> on_pieces;
+            if (creq.reading_pieces) {
+                on_pieces = [&](const std::vector<int32_t>& prompt, int cached) {
+                    json pieces = json::array();
+                    for (int32_t t : prompt)
+                        pieces.push_back(json::array({t, state.token_text(t)}));
+                    send_extra("prompt_pieces", json{{"cache", cached}, {"pieces", pieces}});
+                };
+            }
+            std::function<void(const forge::TokenReading&)> on_reading;
+            if (creq.wants_readings()) {
+                on_reading = [&](const forge::TokenReading& rd) {
+                    json r;
+                    r["token"] = rd.token;
+                    r["text"] = state.token_text(rd.token);
+                    r["cost_ms"] = rd.cost_ms;
+                    if (creq.reading_candidates > 0) {
+                        r["candidates"] = json::array();
+                        for (const auto& c : rd.candidates)
+                            r["candidates"].push_back(
+                                json::array({c.first, state.token_text(c.first), c.second}));
+                    }
+                    if (!rd.layer_ms.empty())
+                        r["layer_ms"] = rd.layer_ms;
+                    if (!rd.race.empty())
+                        r["race"] = rd.race;
+                    send_extra("reading", std::move(r));
+                };
+            }
             try {
                 r = state.chat_completion(creq, on_token, on_reasoning, tracker->get(),
-                                          on_prompt);
+                                          on_prompt, on_pieces, on_reading);
             } catch (const fsrv::ContextLengthExceededError& e) {
                 error_text = e.what();
                 error_type = "invalid_request_error";

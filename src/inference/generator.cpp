@@ -216,6 +216,33 @@ GenerationResult Generator::generate(const std::vector<int32_t>& prompt_tokens,
         }
     }
 
+    // ---- Readings (GenerationConfig::on_reading) ----
+    std::vector<std::chrono::steady_clock::time_point> layer_marks;
+    const std::function<bool(double)> mark_layer = [&layer_marks](double) {
+        layer_marks.push_back(std::chrono::steady_clock::now());
+        return true;
+    };
+    const bool race = config.on_reading && config.reading_race && config.reading_candidates > 0;
+    auto take_reading = [&](int32_t token, bool decode_step) {
+        const auto t0 = std::chrono::steady_clock::now();
+        TokenReading rd;
+        rd.token = token;
+        rd.candidates = sampler_.last_candidates(config.reading_candidates);
+        for (size_t i = 1; decode_step && i < layer_marks.size(); ++i)
+            rd.layer_ms.push_back(
+                std::chrono::duration<float, std::milli>(layer_marks[i] - layer_marks[i - 1])
+                    .count());
+        if (race && decode_step) {
+            std::vector<int32_t> ids;
+            for (const auto& c : rd.candidates) ids.push_back(c.first);
+            rd.race = engine->layer_logits(ids);
+        }
+        rd.cost_ms = std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - t0)
+                         .count();
+        config.on_reading(rd);
+    };
+
     // ---- Prefill phase ----
     int token_id;
     {
@@ -354,6 +381,8 @@ GenerationResult Generator::generate(const std::vector<int32_t>& prompt_tokens,
             PERF_SCOPE("generator/prefill_sampler");
             token_id = sampler_.sample(last_logits, prompt_len - 1);
         }
+        if (config.on_reading)
+            take_reading(token_id, false);
 
         result.token_ids.push_back(token_id);
 
@@ -459,12 +488,24 @@ GenerationResult Generator::generate(const std::vector<int32_t>& prompt_tokens,
     const int64_t step_limit =
         unlimited ? gen_cap_steps
                   : std::min<int64_t>(std::max(0, config.max_new_tokens - 1), gen_cap_steps);
+    // Only decode steps are captured: capturing the prompt would hold every
+    // layer's output for every prompt token, and turn chunked prefill off.
+    struct CaptureGuard {
+        InferenceEngine* engine;
+        bool before = false;
+        CaptureGuard(InferenceEngine* e, bool on) : engine(on ? e : nullptr) {
+            if (engine) before = engine->set_layer_capture(true);
+        }
+        ~CaptureGuard() {
+            if (engine) engine->set_layer_capture(before);
+        }
+    } capture(engine, race);
     for (int step = 1; step <= step_limit;) {
         if (aborted(config)) {
             goto decode_done;
         }
         // Speculation round: draft -> verify -> accept
-        if (spec_executor_ && spec_executor_->valid()) {
+        if (spec_executor_ && spec_executor_->valid() && !config.on_reading) {
             // Remaining budget for the drafter, counted in steps left in this loop.
             // With unlimited generation there is no token budget, so hand it the
             // context-derived step cap; `config.max_new_tokens - step` would go
@@ -552,6 +593,10 @@ GenerationResult Generator::generate(const std::vector<int32_t>& prompt_tokens,
             // logical offset added back in (see the prefill forward above).
             auto decode_req = ForwardRequest::from_ids(input_ids, pos);
             decode_req.rope_pos_offset = rope_pos_offset;
+            if (config.on_reading && config.reading_layers) {
+                layer_marks.clear();
+                decode_req.on_progress = &mark_layer;
+            }
             logits = engine->forward_request(decode_req);
         }
 
@@ -559,6 +604,8 @@ GenerationResult Generator::generate(const std::vector<int32_t>& prompt_tokens,
             PERF_SCOPE("decode/sampler");
             token_id = sampler_.sample(logits, pos);
         }
+        if (config.on_reading)
+            take_reading(token_id, true);
 
         result.token_ids.push_back(token_id);
         pos += 1;

@@ -154,6 +154,14 @@ struct ChatCompletionRequest {
     // llama.cpp's return_progress: when streaming, report how much of the prompt
     // has been read in `prompt_progress` chunks (choices: []) before the reply.
     bool stream_progress = false;
+    // Forge extension, streaming only: what the model did for each token, in a
+    // `reading` chunk (choices: []) before the token's text. Off costs nothing.
+    //   "readings": {"pieces": bool, "candidates": N, "layers": bool, "race": bool}
+    bool reading_pieces = false;  // the prompt as the model sees it, once
+    int reading_candidates = 0;
+    bool reading_layers = false;
+    bool reading_race = false;
+    bool wants_readings() const { return reading_candidates > 0 || reading_layers; }
     std::vector<std::string> stop;  // OpenAI stop strings (up to 4, OpenAI spec)
     // Function calling: OpenAI `tools` (functions) and `tool_choice`.
     // tool_choice "none" disables calling; any other value ("auto" or a
@@ -223,7 +231,12 @@ public:
         const std::function<bool(const std::string& delta)>& on_token,
         const std::function<bool(const std::string& reasoning_delta)>& on_reasoning = {},
         MetricsRegistry::RequestScope* scope = nullptr,
-        const PromptProgress& on_prompt = {});
+        const PromptProgress& on_prompt = {},
+        const std::function<void(const std::vector<int32_t>& prompt, int cached)>& on_pieces = {},
+        const std::function<void(const TokenReading&)>& on_reading = {});
+
+    /// Text of one token, raw bytes (possibly part of a UTF-8 character).
+    std::string token_text(int32_t token) const { return tokenizer_->decode_token(token); }
 
     const std::string& model_id() const { return model_id_; }
     /// Model architecture string (e.g. "qwen35"), for the dashboard header.

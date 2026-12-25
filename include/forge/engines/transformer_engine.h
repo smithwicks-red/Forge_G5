@@ -1,5 +1,7 @@
 #pragma once
 
+#include <utility>
+
 #include "forge/context.h"
 #include "forge/engine.h"
 #include "forge/engines/expert_page_cache.h"
@@ -125,6 +127,11 @@ public:
     // Opt-in: a draft provider flips this on so forward_layers stashes per-layer
     // hiddens. Off by default so normal generation has zero overhead / uses graphs.
     void set_capture_layer_hiddens(bool on) { capture_layer_hiddens_ = on; }
+    bool set_layer_capture(bool on) override {
+        if (!on) layer_hiddens_.clear();
+        return std::exchange(capture_layer_hiddens_, on);
+    }
+    std::vector<std::vector<float>> layer_logits(const std::vector<int32_t>& ids) override;
     TensorPtr take_layer_hiddens(const std::vector<int>& layers) override;
     KVCache& kv_cache_ref() { return kv_cache_; }
     const KVCache& kv_cache_ref() const { return kv_cache_; }

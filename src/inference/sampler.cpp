@@ -466,6 +466,18 @@ int Sampler::temperature_sample_impl(const float* logits_in, int vocab_size, flo
     }
 }
 
+std::vector<std::pair<int32_t, float>> Sampler::last_candidates(int k) const {
+    std::vector<std::pair<int32_t, float>> out;
+    const int n = static_cast<int>(logits_scratch_.size());
+    k = std::min(k, n);
+    if (k <= 0) return out;
+    std::vector<ProbIdx> best;
+    parallel_top_k(logits_scratch_.data(), best, n, k);
+    out.reserve(best.size());
+    for (const auto& c : best) out.push_back({static_cast<int32_t>(c.second), c.first});
+    return out;
+}
+
 void Sampler::set_config(const SamplerConfig& config) {
     config_ = config;
     if (config.seed != 0)

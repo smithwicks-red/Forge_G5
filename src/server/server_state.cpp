@@ -426,7 +426,9 @@ bool ServerState::load(const ServerOptions& opt, std::string& error) {
 ChatCompletionResult ServerState::chat_completion(
     const ChatCompletionRequest& req, const std::function<bool(const std::string& delta)>& on_token,
     const std::function<bool(const std::string& reasoning_delta)>& on_reasoning,
-    MetricsRegistry::RequestScope* scope, const PromptProgress& on_prompt) {
+    MetricsRegistry::RequestScope* scope, const PromptProgress& on_prompt,
+    const std::function<void(const std::vector<int32_t>& prompt, int cached)>& on_pieces,
+    const std::function<void(const TokenReading&)>& on_reading) {
     // Single model / KV cache instance: serialize inference across HTTP workers.
     std::lock_guard<std::mutex> lock(inference_mutex_);
 
@@ -1184,6 +1186,14 @@ ChatCompletionResult ServerState::chat_completion(
     if (scope && scope->recording())
         scope->set_prefix_reused(prefix_len);
 
+    if (on_pieces)
+        on_pieces(prompt_ids, prefix_len);
+    if (on_reading) {
+        gen_cfg.on_reading = on_reading;
+        gen_cfg.reading_candidates = req.reading_candidates;
+        gen_cfg.reading_layers = req.reading_layers;
+        gen_cfg.reading_race = req.reading_race;
+    }
     if (on_prompt) {
         const int total = static_cast<int>(prompt_ids.size());
         gen_cfg.prefill_progress = [&on_prompt, total, prefix_len](double fraction) {

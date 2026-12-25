@@ -98,6 +98,42 @@ void TransformerEngine::reset() {
     graph_runtime_.invalidate_cuda_graph();
 }
 
+std::vector<std::vector<float>> TransformerEngine::layer_logits(const std::vector<int32_t>& ids) {
+    std::vector<std::vector<float>> out;
+    const auto& cfg = model_.config();
+    TensorPtr head = weights_.output_weight;
+    if (!head && cfg.tie_embeddings) head = weights_.token_embedding;
+    if (ids.empty() || !head || !weights_.output_norm ||
+        static_cast<int>(layer_hiddens_.size()) != cfg.num_layers + 1)
+        return out;
+    auto idx = std::make_shared<Tensor>(DataType::INT32,
+                                        std::vector<int64_t>{static_cast<int64_t>(ids.size())},
+                                        DeviceType::CPU);
+    std::memcpy(idx->data(), ids.data(), ids.size() * sizeof(int32_t));
+    // An embedding lookup is "these rows, as floats", which is what is needed.
+    const TensorPtr rows = ops::embedding(ensure_cpu(head), idx, nullptr);
+    if (!rows || rows->dtype() != DataType::FP32) return out;
+    const int64_t H = rows->shape()[1];
+    const float* w = static_cast<const float*>(rows->data());
+    const TensorPtr norm = ensure_cpu(weights_.output_norm);
+    for (int l = 1; l <= cfg.num_layers; ++l) {
+        TensorPtr h = ensure_cpu(layer_hiddens_[l]);
+        const int64_t n = h->shape()[0];
+        if (n > 1) h = std::make_shared<Tensor>(h->slice(0, n - 1, n));
+        h = ops::rms_norm(h, norm, cfg.rms_norm_eps);
+        const float* x = static_cast<const float*>(h->data());
+        std::vector<float> row(ids.size());
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const float* r = w + static_cast<int64_t>(i) * H;
+            float sum = 0.0f;
+            for (int64_t k = 0; k < H; ++k) sum += x[k] * r[k];
+            row[i] = sum;
+        }
+        out.push_back(std::move(row));
+    }
+    return out;
+}
+
 TensorPtr TransformerEngine::take_layer_hiddens(const std::vector<int>& layers) {
     if (layer_hiddens_.empty()) {
         return nullptr;
