@@ -928,12 +928,14 @@ template <bool A, bool Q5>
 static FORGE_PPC_INLINE void kq45_row1(const uint8_t* x, const int8_t* q, const int16_t* bs8,
                                        const float* d4, int nb, int pf, float* out) {
     const int BB = Q5 ? 176 : 144, QS = Q5 ? 48 : 16;
+    const int pfs = g_ppc_pfs;
     const kq_vuc m4 = vec_splats((unsigned char)15), s4 = vec_splats((unsigned char)4);
     const kq_vuc m16 = vec_splats((unsigned char)16);
     const kq_vsi z = vec_splats(0);
     kq_vf acc = vec_splats(0.0f);
     for (int i = 0; i < nb; ++i, x += BB, q += 256, bs8 += 8, d4 += 4) {
         if (pf) ppc_dcbt_span<256>(x + pf);
+        if (pfs) ppc_stream_ahead<BB>(x, pfs);
         const kq4_iscales h = decode_kq4_ihead<A>(x);
         kq_vuc H0 = vec_splats((unsigned char)0), H1 = vec_splats((unsigned char)0);
         if (Q5) {
@@ -1018,12 +1020,14 @@ static FORGE_PPC_INLINE kq_vf q6_d(const uint8_t* x) {
 
 static FORGE_PPC_NOSCHED void q6_K_row1(const uint8_t* x, const int8_t* q, const int16_t* bs,
                                         const int16_t*, const float* d4, int nb, int pf, float* out) {
+    const int pfs = g_ppc_pfs;
     const kq_vsi z = vec_splats(0);
     const kq_vf nz = vec_splats(-0.0f);
     const __vector unsigned int five = vec_splats(5u);
     kq_vf acc = vec_splats(0.0f);
     for (int i = 0; i < nb; ++i, x += 210, q += 256, bs += 16, d4 += 4) {
         if (pf) ppc_dcbt_span<256>(x + pf);
+        if (pfs) ppc_stream_ahead<210>(x, pfs);
         // 14 aligned quadwords realigned with one permute (see q6_K_block_vepi)
         const kq_vuc pm = vec_lvsl(0, x);
         const kq_vsc sc8 = (kq_vsc)vec_perm(vec_ld(192, x), vec_ld(207, x), pm);

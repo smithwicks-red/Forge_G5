@@ -86,9 +86,15 @@ references; QEMU timings mean nothing):
       powerpc64-linux-gnu-g++ $F g5/tests/$t.cpp hm.o -static -pthread -o $t && qemu-ppc64 -cpu power7 ./$t
     done
 
-`test_sampler` also needs the Forge libraries of a cross build to link.
+`test_sampler`, `test_prefill_causal` and `test_kv_half` also need the Forge
+libraries of a cross build to link.
 `g5/tests/bench_kernels.cpp` is an on-G5 kernel microbenchmark (MAC/cycle);
 `g5/tests/bench_ops.cpp` times whole weight operations and the memory bus.
+
+Comparing greedy text between builds: the K-quant paths round activations to
+int8, so a last-bit difference can move Qwen3.5 logits by about 0.1. Where two
+words are that close, the text may change without a bug (the same happens when
+switches of one build are flipped). Compare logits before blaming a kernel.
 
 ## Run-time switches
 
@@ -119,6 +125,7 @@ flushing. On `g5-ship` none of these changed the greedy output of `g5/check.sh`.
 | `FORGE_PPC_PATTN` | 1 | Vector prefill attention. |
 | `FORGE_PPC_EXP` | 1 | Accurate vector `expf`. |
 | `FORGE_PPC_PF` | 768 | Prefetch distance in bytes for quantized and dense weights (0 disables it there; activation panels and the recurrent state are always prefetched). |
+| `FORGE_PPC_PFS` | 0 | Decode kernels: also start a hardware prefetch stream (`dcbt` TH=1) on the next page this many bytes early (try 1024). Off until timed on a G5. |
 | `FORGE_PPC_ROWS` | 1 | Weight rows per decode pass (2 measured slower; 2 also turns off the `KQ1I` decode kernels). |
 | `FORGE_PPC_KQ1I` | 1 | One-row K-quant decode kernels with the integer epilogue (g5-max; bit-identical to the `KQX4` arithmetic). |
 | `FORGE_PPC_KQS` | 1 | Interleaved four-row K-quant prefill kernels (g5-max; bit-identical to `KQX4`). |
