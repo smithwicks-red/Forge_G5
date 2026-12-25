@@ -458,7 +458,8 @@ ModelConfig Model::parse_config_from_ninf(ModelLoader& loader) {
     return cfg;
 }
 
-bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>& layer_devices) {
+bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>& layer_devices)
+try {
     const auto& mapping = WeightMapper::get_mapping(config_.arch_type);
 
     // Determine layer device helpers
@@ -1159,6 +1160,9 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
     LOG_INFO("Loaded " + std::to_string(weight_store_.size()) + " weights from " + format_name_ +
              " for arch: " + config_.arch_type);
     return true;
+} catch (const std::exception& e) {
+    LOG_ERROR(std::string("Model load failed: ") + e.what());
+    return false;
 }
 
 bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceTarget>& layer_devices) {

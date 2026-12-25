@@ -255,7 +255,7 @@ static inline void gemm_ternary(const float* a, const uint8_t* w, float* out, in
     }
     const int pf = ppc_pf_bytes();
     cpu::parallel_for_chunks(N / kStripRows, 1, [&](int c0, int c1) {
-        alignas(128) uint8_t tab[kTileTab];
+        alignas(16) uint8_t tab[kTileTab];
         alignas(16) int16_t q[kTileGroups * kActStride];
         for (int m0 = 0; m0 < M; m0 += kRows) {
             const int m1 = m0 + kRows < M ? m0 + kRows : M;
