@@ -48,6 +48,7 @@ struct ChatTemplateMessage {
 struct ChatTemplateInput {
     std::vector<ChatTemplateMessage> messages;
     bool add_generation_prompt = true;
+    bool no_think = false;  // pass enable_thinking=false to the template
     std::string system_prompt;  // if non-empty, prepended as a system message
     // JSON array of {"name","description","parameters"} objects passed to the
     // template as the `tools` variable (native tool-calling templates render

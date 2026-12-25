@@ -130,6 +130,8 @@ static void print_usage(const char* prog) {
            "       --system-prompt TEXT  System prompt\n"
            "\n"
            "       --no-jinja             Force fallback to hardcoded chat templates\n"
+           "       --no-think             Answer without a thinking phase, if the chat template\n"
+           "                              can turn it off (enable_thinking=false)\n"
            "       --embed               Embedding mode: encode -p <text> and print the\n"
            "                           pooled embedding vector (embedding models only)\n"
            "\n"
@@ -434,6 +436,8 @@ CliArgs parse_args(int argc, char** argv) {
             args.common.offload_embedding = false;
         } else if (arg == "--no-jinja") {
             args.no_jinja = true;
+        } else if (arg == "--no-think") {
+            args.no_think = true;
         } else if (arg == "--prefetch") {
             args.common.prefetch = true;
         } else if (arg == "--no-prefetch") {

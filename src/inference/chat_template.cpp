@@ -179,6 +179,8 @@ std::string ChatTemplateEngine::render_jinja(const ChatTemplateInput& input) con
                          {"bos_token", tok_->decode_token(tok_->bos_token_id())},
                          {"eos_token", tok_->decode_token(tok_->eos_token_id())},
                          {"add_generation_prompt", input.add_generation_prompt}};
+    if (input.no_think)
+        ctx_json["enable_thinking"] = false;
 
     if (!input.tools_json.empty()) {
         json tools = json::parse(input.tools_json, nullptr, false);
