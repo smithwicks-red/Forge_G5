@@ -136,6 +136,12 @@ template <> struct QuantTraits<DataType::Q2_0> {
     static constexpr const char* name  = "q2_0";
 };
 
+template <> struct QuantTraits<DataType::TERNARY> {
+    static constexpr int block_elements = 128;
+    static constexpr int block_size    = 29;  // average; rows are interleaved in strips of 16
+    static constexpr const char* name  = "ternary";
+};
+
 // ---- Runtime traits table ----
 
 // Dequantize row function: dequantize one row of a quantized weight matrix.

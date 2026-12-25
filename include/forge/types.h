@@ -30,6 +30,7 @@ enum class DataType : uint32_t {
     IQ3_XXS = 23,  // 98 bytes/block, 256 elements/block (3.0625 bpw)
     IQ1_M = 24,    // 56 bytes/block, 256 elements/block (1.75 bpw)
     Q2_0 = 25,     // 18 bytes/block, 64 elements/block: fp16 scale, 2-bit codes 0..3 = -1..2
+    TERNARY = 26,  // 29 bytes per 128 elements, in memory only (cpu/common/ternary.h)
     FP8_E4M3 = 21, // e4m3, 1 byte/element (Forge codec: bias 7, max finite 240,
                    // no NaN). Phase 6-C W8A8 storage dtype. KV cache uses the
                    // separate KVCacheDType::FP8_E4M3 -- two independent systems.

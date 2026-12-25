@@ -995,6 +995,11 @@ static TensorPtr matmul_transB_stored(const TensorPtr& a, const TensorPtr& b, co
                 PERF_SCOPE("matmul_transB/q5_1_gemv_vsx");
                 cpu::gemv_q5_1_transB_vsx(a_data, static_cast<const uint8_t*>(b->data()),
                                            o_data, M, K, N);
+#ifdef FORGE_PPC_TERNARY_KERNELS
+            } else if (b->dtype() == DataType::TERNARY) {
+                PERF_SCOPE("matmul_transB/ternary_lut");
+                cpu::gemm_ternary(a_data, static_cast<const uint8_t*>(b->data()), o_data, M, K, N);
+#endif
 #ifdef FORGE_PPC_LOWBIT_KERNELS
             } else if (cpu::gemm_lowbit(b->dtype(), a_data, static_cast<const uint8_t*>(b->data()),
                                         o_data, M, K, N)) {

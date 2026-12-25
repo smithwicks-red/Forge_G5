@@ -17,6 +17,7 @@
 #include "gemv.h"
 #include "gemm.h"
 #include "dense_kernels.h"
+#include "ternary_kernels.h"
 #include "ssm_kernels.h"
 #include "quants.h"
 

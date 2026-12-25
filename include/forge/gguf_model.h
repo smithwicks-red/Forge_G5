@@ -110,7 +110,11 @@ private:
     int fd_ = -1;
     // Fill dst (mapped_size_ bytes, zeroed) with the tensor payloads at their
     // file offsets, in host byte order. Used when the file's order differs.
-    bool read_and_convert(uint8_t* dst) const;
+    bool read_and_convert(uint8_t* dst);
+    // The same for one Q2_0 matrix, packed to TERNARY (smaller) in its place.
+    // False: not ternary, or a read error; the caller then loads it as it is.
+    bool read_ternary(GgufLoadedTensor& lt, uint8_t* dst) const;
+    bool read_exact(uint8_t* p, size_t n, size_t at) const;
 
     void* mapped_data_ = nullptr;
     size_t mapped_size_ = 0;

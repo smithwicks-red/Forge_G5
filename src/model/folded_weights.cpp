@@ -77,9 +77,10 @@ void FoldedWeights::attach(const std::string& name, const TensorPtr& t) {
     if (!t || !names_.count(name)) return;
     // Fused kernels for the common formats read the input themselves and would
     // skip the rotation.
-    if (t->dtype() != DataType::Q2_0 || t->ndim() != 2 || t->device() != DeviceType::CPU)
+    if ((t->dtype() != DataType::Q2_0 && t->dtype() != DataType::TERNARY) ||
+         t->ndim() != 2 || t->device() != DeviceType::CPU)
         throw std::runtime_error("Hadamard-folded weight '" + name +
-                                 "' must be Q2_0 and on the CPU, is " + dtype_name(t->dtype()));
+                                 "' must be Q2_0 (or packed from it) and on the CPU, is " + dtype_name(t->dtype()));
     const int64_t K = t->shape()[1];
     const bool ssm_out = name.size() > 15 && name.compare(name.size() - 15, 15, ".ssm_out.weight") == 0;
     const bool permute = v_grouped_ && ssm_out;
