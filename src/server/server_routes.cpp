@@ -302,6 +302,11 @@ bool parse_chat_request(const httplib::Request& http_req, fsrv::ChatCompletionRe
         if (so.contains("include_usage") && so["include_usage"].is_boolean())
             out.stream_include_usage = so["include_usage"].get<bool>();
     }
+    if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_object()) {
+        const json& kw = body["chat_template_kwargs"];
+        if (kw.contains("enable_thinking") && kw["enable_thinking"].is_boolean())
+            (kw["enable_thinking"].get<bool>() ? out.think : out.no_think) = true;
+    }
     if (body.contains("return_progress") && body["return_progress"].is_boolean())
         out.stream_progress = body["return_progress"].get<bool>();
     if (body.contains("readings") && body["readings"].is_object()) {

@@ -48,6 +48,10 @@ public:
         const std::vector<ChatTemplateMessage>& msgs, const std::vector<ToolSpec>& tools,
         const std::string& tool_choice, bool* active);
 
+    /// The prompt itself ended with an open `<think>`, so the reply starts inside
+    /// it and only its closing tag will be seen (Qwen3.5 with thinking on).
+    void begin_in_think();
+
     /// Streaming path: split one decoded delta. Returns the client-visible
     /// part; the reasoning part is written to `reasoning_out` (may be null).
     std::string process_delta(const std::string& delta, std::string* reasoning_out);
@@ -68,6 +72,7 @@ private:
     AgentPipelineConfig cfg_;
     const ToolCallDialect* prompt_dialect_ = nullptr;  // catalogue rendering
     ReasoningFilter filter_;                           // streaming state
+    bool in_think_ = false;                            // see begin_in_think()
 };
 
 /// Build a config from the environment: FORGE_TOOL_DIALECT selects the

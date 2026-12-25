@@ -163,6 +163,9 @@ struct ChatCompletionRequest {
     bool reading_race = false;
     bool wants_readings() const { return reading_candidates > 0 || reading_layers; }
     std::vector<std::string> stop;  // OpenAI stop strings (up to 4, OpenAI spec)
+    // llama.cpp's "chat_template_kwargs": {"enable_thinking": true or false}, if the
+    // template has the choice. false is forge-cli --no-think. Not sent: the template decides.
+    bool think = false, no_think = false;
     // Function calling: OpenAI `tools` (functions) and `tool_choice`.
     // tool_choice "none" disables calling; any other value ("auto" or a
     // forced function object) enables it. Best-effort: no grammar constraint.

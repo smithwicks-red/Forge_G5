@@ -41,5 +41,5 @@ if [ ! -f "$BUILD/CMakeCache.txt" ] || [ "$(cat $BUILD/.g5stamp 2>/dev/null)" !=
     -DFORGE_CPU_FEATURES=ALTIVEC $CMAKE_EXTRA
   echo "$STAMP" > "$BUILD/.g5stamp"
 fi
-$P/bin/cmake --build "$BUILD" --target forge-cli -- -j2 2>&1 | tee "$BUILD/last-build.log" | grep -E "error|warning: unused|\[1?[0-9]?[05]0%\]|Linking|Built target" || true
+$P/bin/cmake --build "$BUILD" --target forge-cli forge-server -- -j2 2>&1 | tee "$BUILD/last-build.log" | grep -E "error|warning: unused|\[1?[0-9]?[05]0%\]|Linking|Built target" || true
 test -x "$BUILD/forge-cli" && file "$BUILD/forge-cli"

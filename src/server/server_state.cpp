@@ -589,7 +589,16 @@ ChatCompletionResult ServerState::chat_completion(
     input.messages = tooled_messages;
     input.add_generation_prompt = true;
     input.tools_json = tools_json;
+    input.no_think = req.no_think;
+    input.think = req.think;
     std::vector<int32_t> prompt_ids = chat_template_->apply(input);
+    {
+        std::string tail;  // the last tokens, as far back as the first that is not blank
+        for (size_t i = prompt_ids.size(); i-- > 0 && tail.find_first_not_of(" \r\n") == std::string::npos;)
+            tail = tokenizer_->decode_token(prompt_ids[i]) + tail;
+        if (tail.find("<think>") != std::string::npos)
+            pipeline.begin_in_think();
+    }
 
     // Replace the message-count placeholder with the real tokenised size, now
     // that the template has been rendered. The dashboard reads this from the

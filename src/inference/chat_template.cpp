@@ -181,6 +181,8 @@ std::string ChatTemplateEngine::render_jinja(const ChatTemplateInput& input) con
                          {"add_generation_prompt", input.add_generation_prompt}};
     if (input.no_think)
         ctx_json["enable_thinking"] = false;
+    else if (input.think)
+        ctx_json["enable_thinking"] = true;
 
     if (!input.tools_json.empty()) {
         json tools = json::parse(input.tools_json, nullptr, false);

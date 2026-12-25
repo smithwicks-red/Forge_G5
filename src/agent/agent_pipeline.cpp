@@ -56,6 +56,11 @@ std::vector<ChatTemplateMessage> AgentPipeline::inject_tools(
     return out;
 }
 
+void AgentPipeline::begin_in_think() {
+    in_think_ = true;
+    filter_.feed("<think>", nullptr, nullptr);
+}
+
 std::string AgentPipeline::process_delta(const std::string& delta, std::string* reasoning_out) {
     std::string visible;
     std::string reasoning;
@@ -65,9 +70,10 @@ std::string AgentPipeline::process_delta(const std::string& delta, std::string* 
     return visible;
 }
 
-AgentPipeline::Final AgentPipeline::finalize(const std::string& raw_text,
+AgentPipeline::Final AgentPipeline::finalize(const std::string& reply,
                                              const std::vector<std::string>* allowed) {
     Final f;
+    const std::string raw_text = in_think_ ? "<think>" + reply : reply;
     ReasoningFilter::strip(raw_text, &f.text, &f.reasoning);
     // A stripped leading think block usually leaves blank lines behind.
     if (raw_text.find("<think>") != std::string::npos) {
