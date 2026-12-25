@@ -16,6 +16,7 @@
 #include <sstream>
 #include <stdexcept>
 
+#include "forge/inference/layers/qwen35_recurrent_memory.h"
 #include "forge/agent/tool_dialect.h"
 #include "forge/agent/tool_registry.h"
 #include "forge/arch_registry.h"
@@ -1081,6 +1082,8 @@ ChatCompletionResult ServerState::chat_completion(
             // never be evicted.
             prefix_cache_.release_prefix(sess_seq, km->storage());
             km->storage().release(sess_seq);
+            if (auto* recurrent = ctx_->engine()->recurrent_memory())
+                recurrent->reset_seq(sess_seq);
             prefix_len = (multimodal || !prefix_cache_enabled_)
                              ? 0
                              : prefix_cache_.try_lookup(prompt_ids, sess_seq, km->storage());
@@ -1125,8 +1128,10 @@ ChatCompletionResult ServerState::chat_completion(
         // also nuke the radix cache. On a miss seq 0 is already empty.
         gen_cfg.reset_kv_cache = false;
     } else {
-        // Contiguous single-entry mirror (behavior unchanged).
-        if (!cached_kv_tokens.empty()) {
+        // Contiguous single-entry mirror. Engines with state outside the KV
+        // cache (recurrent layers, conv windows) cannot resume from a prefix:
+        // rolling back the KV would leave the previous request's state behind.
+        if (!cached_kv_tokens.empty() && ctx_->engine()->prefix_cache_supported()) {
             const size_t lim = std::min(cached_kv_tokens.size(), prompt_ids.size());
             size_t m = 0;
             while (m < lim && cached_kv_tokens[m] == prompt_ids[m]) {
