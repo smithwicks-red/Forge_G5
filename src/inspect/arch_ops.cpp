@@ -120,6 +120,7 @@ ArchFamily family_for_arch(const std::string& arch) {
         {"deepseek", ArchFamily::Mla},  {"deepseek_v2", ArchFamily::Mla},
         {"deepseek_v3", ArchFamily::Mla}, {"deepseek2", ArchFamily::Mla},
         {"phimoe", ArchFamily::Moe},    {"gemma4", ArchFamily::Moe},
+        {"minicpm5_moe", ArchFamily::Moe},
         {"qwen35", ArchFamily::Hybrid},
     };
     for (const auto& e : kTable) {

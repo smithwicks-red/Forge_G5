@@ -556,6 +556,28 @@ static void parse_yarn_keys(ModelLoader& loader, const std::string& arch, ModelC
     }
 }
 
+// llama.cpp "minicpm5_moe" GGUFs; run by Minicpm5Engine.
+ModelConfig parse_minicpm5_moe_config(ModelLoader& loader, const std::string& arch) {
+    auto cfg = parse_common_gguf_config(loader, arch);
+    cfg.tie_embeddings = gguf_ties_embeddings(loader);
+    cfg.ffn_type = FFNType::MoE;
+    // Half-split RoPE pairs, Q/K stored that way already (no load-time permute).
+    cfg.use_neox_rope = false;
+    cfg.rope_type = RopeType::NeoX;
+    parse_mla_moe_keys(loader, arch, cfg);
+    if (cfg.moe_gating_func == 0) cfg.moe_gating_func = 2;  // llama.cpp: sigmoid if unset
+    cfg.expert_shared_count =
+        static_cast<int>(loader.get_metadata_int(arch + ".expert_shared_count", 0));
+    if (cfg.n_expert <= 0 || cfg.n_expert_used <= 0 || cfg.n_expert_used > cfg.n_expert)
+        throw std::runtime_error("minicpm5_moe: invalid expert_count / expert_used_count");
+    if (cfg.moe_gating_func != 1 && cfg.moe_gating_func != 2)
+        throw std::runtime_error("minicpm5_moe: unsupported expert_gating_func");
+    const std::string scaling = loader.get_metadata_str(arch + ".rope.scaling.type", "none");
+    if (scaling != "none")
+        throw std::runtime_error("minicpm5_moe: unsupported rope scaling type '" + scaling + "'");
+    return cfg;
+}
+
 // llama.cpp "deepseek2" GGUFs; run by Deepseek2Engine. The absorbed attention is
 // ordinary attention over one KV head of kv_lora + rope_dim values, so that is
 // what num_kv_heads / head_dim describe here (and what sizes the KV cache).
