@@ -172,7 +172,18 @@ bool ServerState::load(const ServerOptions& opt, std::string& error) {
     }
     model_->set_offload_embedding(true);
     model_->set_prefetch(true);
-    if (!model_->load(opt.common.model_path, opt.common.n_gpu_layers)) {
+    if (opt.progress) {
+        GgufModel::set_load_progress([last = -1](uint64_t done, uint64_t total) mutable {
+            const int pct = static_cast<int>(done * 100 / total);
+            if (pct == last)
+                return;
+            last = pct;
+            std::cout << "@progress load " << done << " " << total << std::endl;
+        });
+    }
+    const bool model_ok = model_->load(opt.common.model_path, opt.common.n_gpu_layers);
+    GgufModel::set_load_progress(nullptr);
+    if (!model_ok) {
         error = "Failed to load model: " + opt.common.model_path;
         return false;
     }
@@ -415,7 +426,7 @@ bool ServerState::load(const ServerOptions& opt, std::string& error) {
 ChatCompletionResult ServerState::chat_completion(
     const ChatCompletionRequest& req, const std::function<bool(const std::string& delta)>& on_token,
     const std::function<bool(const std::string& reasoning_delta)>& on_reasoning,
-    MetricsRegistry::RequestScope* scope) {
+    MetricsRegistry::RequestScope* scope, const PromptProgress& on_prompt) {
     // Single model / KV cache instance: serialize inference across HTTP workers.
     std::lock_guard<std::mutex> lock(inference_mutex_);
 
@@ -1173,6 +1184,14 @@ ChatCompletionResult ServerState::chat_completion(
     if (scope && scope->recording())
         scope->set_prefix_reused(prefix_len);
 
+    if (on_prompt) {
+        const int total = static_cast<int>(prompt_ids.size());
+        gen_cfg.prefill_progress = [&on_prompt, total, prefix_len](double fraction) {
+            const int read = static_cast<int>(fraction * (total - prefix_len));
+            return on_prompt(prefix_len + read, total, prefix_len);
+        };
+    }
+
     GenerationResult result;
     try {
         Generator gen(*ctx_, sampler_cfg);
@@ -1193,6 +1212,28 @@ ChatCompletionResult ServerState::chat_completion(
         }
         cached_kv_tokens.clear();
         throw;
+    }
+
+    if (result.prefill_aborted) {
+        // Stopped while reading. Nothing of this turn is recorded, so the
+        // conversation stays as it was after the last answered one; keep the
+        // cached rows that still describe it.
+        if (paged_mode) {
+            if (auto* km = ctx_->engine()->kv_memory())
+                km->storage().release(sess_seq);
+        } else {
+            cached_kv_tokens.resize(
+                std::min(cached_kv_tokens.size(), static_cast<size_t>(result.prefill_kept)));
+        }
+        if (scope && scope->recording()) {
+            scope->finish(result, RequestStatus::Aborted);
+            publish_engine_gauges();
+        }
+        ChatCompletionResult out;
+        out.prompt_tokens = result.num_prompt_tokens;
+        out.prefill_ms = result.prefill_ms;
+        out.finish_reason = "stop";
+        return out;
     }
 
     // Remember the conversation and our reply so the next delta request can be

@@ -1467,6 +1467,9 @@ TensorPtr TransformerEngine::forward_layers(const TensorPtr& hidden, const Forwa
                                          creq.n_tokens)
                             : hidden;
         for (int layer = 0; layer < cfg.num_layers; ++layer) {
+            req.report_progress(static_cast<int64_t>(ci) * chunk_len * cfg.num_layers +
+                                    static_cast<int64_t>(layer) * creq.n_tokens,
+                                static_cast<int64_t>(seq_len) * cfg.num_layers);
             DeviceTarget layer_dev = layer_device_target(layer);
 #ifdef USE_CUDA
             if (layer_dev.is_cuda())
@@ -1513,6 +1516,7 @@ TensorPtr TransformerEngine::forward_layers(const TensorPtr& hidden, const Forwa
     }
     if (n_chunks > 1)
         cur_hidden = concat_rows(chunk_outs);
+    req.report_progress(1, 1);
 
     // Use unified weights for output norm and projection
     auto output_norm = weights_.output_norm;

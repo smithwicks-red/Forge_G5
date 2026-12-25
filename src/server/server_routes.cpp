@@ -301,6 +301,8 @@ bool parse_chat_request(const httplib::Request& http_req, fsrv::ChatCompletionRe
         if (so.contains("include_usage") && so["include_usage"].is_boolean())
             out.stream_include_usage = so["include_usage"].get<bool>();
     }
+    if (body.contains("return_progress") && body["return_progress"].is_boolean())
+        out.stream_progress = body["return_progress"].get<bool>();
     if (body.contains("stop")) {
         if (body["stop"].is_string()) {
             std::string s = body["stop"].get<std::string>();
@@ -516,7 +518,9 @@ void handle_chat_completions(const httplib::Request& http_req, httplib::Response
         SlotGuard guard{state};
         fsrv::ChatCompletionResult r;
         try {
-            r = state.chat_completion(creq, nullptr, nullptr, tracker->get());
+            r = state.chat_completion(
+                creq, nullptr, nullptr, tracker->get(),
+                [&http_req](int, int, int) { return !http_req.is_connection_closed(); });
         } catch (const fsrv::ContextLengthExceededError& e) {
             // Client-fixable request: reject with 400 before any prefill work,
             // mirroring vLLM's max-context admission error.
@@ -609,8 +613,35 @@ void handle_chat_completions(const httplib::Request& http_req, httplib::Response
                 std::string payload = make_chunk(json{{"content", delta}}, nullptr);
                 return sink.write(payload.data(), payload.size());
             };
+            // Runs before each layer of the prompt: the first chance to notice
+            // that the client left, which used to take until the first token.
+            double read_start = -1.0, last_sent = -1.0;
+            auto on_prompt = [&](int processed, int total, int cached) -> bool {
+                if (!sink.is_writable())
+                    return false;
+                const double now = forge::now_mono_ms_f();
+                if (read_start < 0.0)
+                    read_start = now;
+                if (!creq.stream_progress ||
+                    (last_sent >= 0.0 && processed < total && now - last_sent < 200.0))
+                    return true;
+                last_sent = now;
+                json p;
+                p["id"] = id;
+                p["object"] = "chat.completion.chunk";
+                p["created"] = created;
+                p["model"] = state.model_id();
+                p["choices"] = json::array();
+                p["prompt_progress"] = {{"total", total},
+                                        {"cache", cached},
+                                        {"processed", processed},
+                                        {"time_ms", static_cast<int64_t>(now - read_start)}};
+                const std::string payload = "data: " + p.dump() + "\n\n";
+                return sink.write(payload.data(), payload.size());
+            };
             try {
-                r = state.chat_completion(creq, on_token, on_reasoning, tracker->get());
+                r = state.chat_completion(creq, on_token, on_reasoning, tracker->get(),
+                                          on_prompt);
             } catch (const fsrv::ContextLengthExceededError& e) {
                 error_text = e.what();
                 error_type = "invalid_request_error";
@@ -931,7 +962,9 @@ void handle_responses(const httplib::Request& http_req, httplib::Response& res,
         SlotGuard guard{state};
         fsrv::ChatCompletionResult r;
         try {
-            r = state.chat_completion(creq, nullptr, nullptr, tracker->get());
+            r = state.chat_completion(
+                creq, nullptr, nullptr, tracker->get(),
+                [&http_req](int, int, int) { return !http_req.is_connection_closed(); });
         } catch (const fsrv::ContextLengthExceededError& e) {
             if (tracker) tracker->discard();
             record_early_exit(arrival_ms, 0, forge::RequestStatus::BadRequest, false,
@@ -1072,8 +1105,12 @@ void handle_responses(const httplib::Request& http_req, httplib::Response& res,
                                 {"delta", delta}});
             };
 
+            // The Responses stream has no event for prompt progress; this only
+            // notices a client that left while the prompt is read.
+            auto on_prompt = [&](int, int, int) -> bool { return sink.is_writable(); };
             try {
-                r = state.chat_completion(creq, on_token, on_reasoning, tracker->get());
+                r = state.chat_completion(creq, on_token, on_reasoning, tracker->get(),
+                                          on_prompt);
             } catch (const fsrv::ContextLengthExceededError& e) {
                 error_text = e.what();
                 error_type = "invalid_request_error";

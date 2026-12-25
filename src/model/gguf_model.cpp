@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
 #include <thread>
@@ -25,6 +26,32 @@
 #endif
 
 namespace forge {
+
+namespace {
+std::mutex g_load_progress_mutex;
+GgufModel::LoadProgress g_load_progress;
+
+// Adds up the bytes of one pass over the file and reports them.
+class LoadMeter {
+public:
+    explicit LoadMeter(uint64_t total) : total_(total) {}
+    void add(uint64_t bytes) {
+        if (total_ == 0) return;
+        std::lock_guard<std::mutex> lock(g_load_progress_mutex);
+        done_ += bytes;
+        if (g_load_progress) g_load_progress(done_, total_);
+    }
+
+private:
+    uint64_t total_;
+    uint64_t done_ = 0;
+};
+}  // namespace
+
+void GgufModel::set_load_progress(LoadProgress fn) {
+    std::lock_guard<std::mutex> lock(g_load_progress_mutex);
+    g_load_progress = std::move(fn);
+}
 
 static const char* ggml_dtype_name(GgmlDType dt) {
     switch (dt) {
@@ -520,7 +547,10 @@ bool GgufModel::load(const std::string& path) {
             return false;
         }
         uint8_t* base = static_cast<uint8_t*>(mapped_data_);
-        uint64_t converted = 0;
+        uint64_t converted = 0, all = 0;
+        for (const auto& lt : tensors_)
+            if (lt.data_size > 0) all += static_cast<uint64_t>(lt.data_size);
+        LoadMeter meter(all);
         for (const auto& lt : tensors_) {
             const bool in_bounds = lt.file_offset >= 0 && lt.data_size >= 0 &&
                                    static_cast<uint64_t>(lt.file_offset) +
@@ -533,6 +563,7 @@ bool GgufModel::load(const std::string& path) {
                 return false;
             }
             converted += static_cast<uint64_t>(lt.data_size);
+            meter.add(static_cast<uint64_t>(lt.data_size));
         }
         LOG_INFO("GGUF: converted " + std::to_string(converted / (1024 * 1024)) + " MB of " +
                  (kHostBigEndian ? "little" : "big") + "-endian tensor data to host order");
@@ -822,7 +853,10 @@ bool GgufModel::read_ternary(GgufLoadedTensor& lt, uint8_t* dst) const {
 
 bool GgufModel::read_and_convert(uint8_t* dst) {
     constexpr size_t kChunk = 512 * 1024;  // stays in the L2 cache while converted
-    uint64_t converted = 0, packed = 0;
+    uint64_t converted = 0, packed = 0, all = 0;
+    for (const auto& lt : tensors_)
+        if (lt.data_size > 0) all += static_cast<uint64_t>(lt.data_size);
+    LoadMeter meter(all);
     for (auto& lt : tensors_) {
         const size_t unit = byteswap_unit_bytes(lt.dtype);
         if (unit == 0 || lt.file_offset < 0 || lt.data_size < 0 ||
@@ -836,6 +870,7 @@ bool GgufModel::read_and_convert(uint8_t* dst) {
         converted += total;
         if (read_ternary(lt, dst)) {
             packed += static_cast<uint64_t>(lt.data_size);
+            meter.add(total);
             continue;
         }
         const size_t step = kChunk / unit * unit;
@@ -847,6 +882,7 @@ bool GgufModel::read_and_convert(uint8_t* dst) {
                 return false;
             }
             if (!byteswap_tensor_data(lt.dtype, p, want)) return false;
+            meter.add(want);
         }
     }
     LOG_INFO("GGUF: read and converted " + std::to_string(converted / (1024 * 1024)) + " MB of " +
@@ -890,18 +926,25 @@ void GgufModel::prefetch_pages(int nthreads) {
 
     constexpr uint64_t PAGE = 4096;
 
+    // The conversion pass already read, and reported, the whole file.
+    LoadMeter meter(file_swapped_ ? 0 : static_cast<uint64_t>(mapped_size_));
     std::atomic<uint64_t> checksum{0};
     std::vector<std::thread> workers;
     workers.reserve(static_cast<size_t>(nthreads));
     for (int t = 0; t < nthreads; ++t) {
-        workers.emplace_back([this, t, nthreads, &checksum]() {
+        workers.emplace_back([this, t, nthreads, &checksum, &meter]() {
             const uint64_t total = static_cast<uint64_t>(mapped_size_);
             const uint64_t begin = (total * static_cast<uint64_t>(t)) / static_cast<uint64_t>(nthreads);
             const uint64_t end = (total * static_cast<uint64_t>(t + 1)) / static_cast<uint64_t>(nthreads);
             const volatile uint8_t* vp = static_cast<const volatile uint8_t*>(mapped_data_);
             uint64_t s = 0;
-            for (uint64_t off = begin; off < end; off += PAGE)
-                s += vp[off];
+            constexpr uint64_t STEP = 4 * 1024 * 1024;
+            for (uint64_t at = begin; at < end; at += STEP) {
+                const uint64_t stop = std::min(end, at + STEP);
+                for (uint64_t off = at; off < stop; off += PAGE)
+                    s += vp[off];
+                meter.add(stop - at);
+            }
             checksum.fetch_add(s, std::memory_order_relaxed);
         });
     }

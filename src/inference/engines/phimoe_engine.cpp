@@ -677,6 +677,7 @@ TensorPtr PhimoeEngine::forward_request(const ForwardRequest& req) {
     // has no norm_bias / output_bias support)
     auto cur_hidden = hidden;
     for (int layer = 0; layer < cfg.num_layers; ++layer) {
+        req.report_progress(layer, cfg.num_layers);
         DeviceType layer_dev = layer_device(layer);
         cur_hidden = transfer_hidden(cur_hidden, layer_dev);
         {
@@ -687,6 +688,7 @@ TensorPtr PhimoeEngine::forward_request(const ForwardRequest& req) {
         }
         if (!cur_hidden) return nullptr;
     }
+    req.report_progress(1, 1);
 
     // Custom head: RMSNorm + output_norm_bias, then matmul + output_bias
     {

@@ -267,6 +267,20 @@ GenerationResult Generator::generate(const std::vector<int32_t>& prompt_tokens,
             // exhaust the page pool.
         }
 
+        const std::function<bool(double)> on_progress = [&](double fraction) {
+            return config.prefill_progress(fraction) || tiered;
+        };
+        auto forward_prompt = [&](ForwardRequest& req) -> TensorPtr {
+            if (config.prefill_progress)
+                req.on_progress = &on_progress;
+            try {
+                return engine->forward_request(req);
+            } catch (const ForwardAborted&) {
+                result.prefill_aborted = true;
+                return nullptr;
+            }
+        };
+
         TensorPtr logits;
         if (has_emb) {
             // Multimodal: prefill directly from the pre-built embeddings
@@ -277,7 +291,7 @@ GenerationResult Generator::generate(const std::vector<int32_t>& prompt_tokens,
             auto prefill_req =
                 ForwardRequest::from_embedding(emb, fwd_len, fwd_start_slot, 0);
             prefill_req.rope_pos_offset = rope_pos_offset;
-            logits = engine->forward_request(prefill_req);
+            logits = forward_prompt(prefill_req);
         } else {
             auto input_ids = std::make_shared<Tensor>(DataType::INT32,
                                                       std::vector<int64_t>{fwd_len},
@@ -299,7 +313,33 @@ GenerationResult Generator::generate(const std::vector<int32_t>& prompt_tokens,
             // and this is a no-op.
             auto prefill_req = ForwardRequest::from_ids(input_ids, fwd_start_slot);
             prefill_req.rope_pos_offset = rope_pos_offset;
-            logits = engine->forward_request(prefill_req);
+            logits = forward_prompt(prefill_req);
+        }
+
+        if (result.prefill_aborted) {
+            // The layers that ran wrote rows past prefix_len. Rewind to the reused
+            // prefix; without one, or where rows cannot be rewound (recurrent
+            // state, ring buffers that may have wrapped), start over. Paged
+            // storage belongs to the caller, which releases the sequence.
+            auto* kv = engine->kv_cache();
+            auto* kv_mem = engine->kv_memory();
+            if (!kv_mem || !kv_mem->is_paged()) {
+                bool can_rewind = prefix_len > 0 && kv && engine->prefix_cache_supported();
+                for (int l = 0; can_rewind && l < cfg.num_layers; ++l)
+                    can_rewind = !kv->use_ring_buffer(l);
+                if (can_rewind) {
+                    kv->rollback(prefix_len);
+                    result.prefill_kept = prefix_len;
+                } else {
+                    ctx_.reset_kv_cache();
+                }
+            }
+            result.finished = true;
+            result.finish_reason = "aborted";
+            result.prefill_ms = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - prefill_start)
+                                    .count();
+            return result;
         }
 
         // The engine may return sparse logits ([1, vocab]: prefill projects only

@@ -181,10 +181,12 @@ TensorPtr Bailingmoe3Engine::forward_request(const ForwardRequest& req) {
         out_w = weights_.token_embedding;
 
     for (int layer = 0; layer < n_layers_; ++layer) {
+        req.report_progress(layer, n_layers_);
         hidden = forward_layer(hidden, make_layer_context(layer, req, DeviceTarget::cpu()));
         if (!hidden)
             return nullptr;
     }
+    req.report_progress(1, 1);
     // Without return_all_logits only the last position's row is used.
     const int64_t rows = hidden->shape()[0];
     if (!req.return_all_logits && rows > 1)

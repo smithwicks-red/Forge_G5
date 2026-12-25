@@ -88,6 +88,9 @@ struct ServerOptions {
     //                 FORGE_PROFILING=ON build for operator-level data; the
     //                 summary line works in any build)
     bool perf = false;
+    // --progress: print "@progress load <bytes> <total>" lines on stdout while
+    // the model file is read, for a program that started the server.
+    bool progress = false;
     bool perf_detail = false;
     // Live web dashboard (--dashboard). Parsed by forge::parse_dashboard_arg()
     // and served by forge_dashboard on its OWN loopback port, never on --port:
@@ -148,6 +151,9 @@ struct ChatCompletionRequest {
     // OpenAI's stream_options.include_usage: when streaming, emit a final
     // usage-only chunk (choices: []) carrying token counts and timings.
     bool stream_include_usage = false;
+    // llama.cpp's return_progress: when streaming, report how much of the prompt
+    // has been read in `prompt_progress` chunks (choices: []) before the reply.
+    bool stream_progress = false;
     std::vector<std::string> stop;  // OpenAI stop strings (up to 4, OpenAI spec)
     // Function calling: OpenAI `tools` (functions) and `tool_choice`.
     // tool_choice "none" disables calling; any other value ("auto" or a
@@ -206,11 +212,18 @@ public:
     /// request landed, not the moment this function was entered (admission
     /// control, JSON parsing and the queue wait all sit in between and the
     /// user perceives them). chat_completion fills it in and finishes it.
+    ///
+    /// `on_prompt(processed, total, cached)` is called before each layer of the
+    /// prompt forward, in tokens; processed counts the cached ones. Returning
+    /// false (the client left) stops reading: the reply is then empty, and the
+    /// part of the conversation that was already cached stays cached.
+    using PromptProgress = std::function<bool(int processed, int total, int cached)>;
     ChatCompletionResult chat_completion(
         const ChatCompletionRequest& req,
         const std::function<bool(const std::string& delta)>& on_token,
         const std::function<bool(const std::string& reasoning_delta)>& on_reasoning = {},
-        MetricsRegistry::RequestScope* scope = nullptr);
+        MetricsRegistry::RequestScope* scope = nullptr,
+        const PromptProgress& on_prompt = {});
 
     const std::string& model_id() const { return model_id_; }
     /// Model architecture string (e.g. "qwen35"), for the dashboard header.

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <variant>
 
 #include "model_loader.h"
@@ -105,6 +106,14 @@ public:
     // hits the first forward pass when the model lives on slow storage (USB).
     // nthreads <= 0 uses min(8, hardware_concurrency). No-op if no mmap active.
     void prefetch_pages(int nthreads = 0);
+
+    // Progress of the one pass that reads the whole file while loading: the
+    // byte-order conversion where the host needs one, otherwise prefetch_pages().
+    // Process-wide; set it around the load to watch and clear it afterwards.
+    // Calls are serialized but may come from worker threads. done never
+    // decreases, and the last call has done == total.
+    using LoadProgress = std::function<void(uint64_t done, uint64_t total)>;
+    static void set_load_progress(LoadProgress fn);
 
 private:
     int fd_ = -1;

@@ -134,6 +134,7 @@ TensorPtr Xing4_0Engine::forward_request(const ForwardRequest& req) {
         return nullptr;
 
     for (int layer = 0; layer < n_layers_; ++layer) {
+        req.report_progress(layer, n_layers_);
         DeviceTarget layer_dev = layer_device_target(layer);
 #ifdef USE_CUDA
         if (layer_dev.is_cuda())
@@ -146,6 +147,8 @@ TensorPtr Xing4_0Engine::forward_request(const ForwardRequest& req) {
             return nullptr;
         }
     }
+
+    req.report_progress(1, 1);
 
     // Average the residual streams -> single stream for the head.
     DeviceTarget last_dev = layer_device_target(n_layers_ - 1);

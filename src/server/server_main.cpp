@@ -111,6 +111,8 @@ fsrv::ServerOptions parse_args(int argc, char** argv) {
             opt.max_inflight = std::stoi(value_of(i, "--max-inflight"));
         } else if (arg == "--enable-code-exec") {
             opt.enable_code_exec = true;
+        } else if (arg == "--progress") {
+            opt.progress = true;
         } else if (arg == "--perf") {
             opt.perf = true;
         } else if (arg == "--perf-detail") {
@@ -189,6 +191,9 @@ fsrv::ServerOptions parse_args(int argc, char** argv) {
                 << "      --spec-ngram-min N, --spec-ngram-mod[-n|-min|-max],\n"
                 << "      --no-ngram, --spec-mtp, --spec-stats   See forge-cli --help\n"
                 << "\n"
+                << "      --progress          Print '@progress load BYTES TOTAL' lines while the\n"
+                << "                          model file is read (for a program that starts\n"
+                << "                          the server and shows a bar)\n"
                 << "      --perf              Log a per-request perf summary after each\n"
                 << "                          completion (prefill/decode ms, tok/s)\n"
                 << "      --perf-detail       --perf + top operators from PerfProfiler\n"

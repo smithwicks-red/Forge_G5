@@ -42,6 +42,12 @@ struct GenerationConfig {
     // decode boundary and reports finish_reason "aborted". Owned by the caller
     // and must outlive the generate() call.
     const std::atomic<bool>* abort_flag = nullptr;
+    // Called during the prompt forward (see ForwardRequest::on_progress) with the
+    // share done, 0..1. Returning false stops it: generate() then returns no
+    // tokens, finish_reason "aborted" and prefill_aborted. Under tiered KV the
+    // return value is ignored, because the working set has already committed to
+    // the window this forward is filling.
+    std::function<bool(double)> prefill_progress;
 };
 
 struct GenerationResult {
@@ -51,6 +57,11 @@ struct GenerationResult {
     int num_generated_tokens = 0;
     bool finished = false;
     std::string finish_reason;
+    // The prompt forward was stopped by prefill_progress. The first
+    // prefill_kept rows of a contiguous KV cache still hold the prompt's leading
+    // tokens; everything after them is gone.
+    bool prefill_aborted = false;
+    int prefill_kept = 0;
     const SpeculativeStats* spec_stats = nullptr;  // set by Generator after generate()
 
     // ---- Per-request timing (always populated, independent of FORGE_PROFILING) ----

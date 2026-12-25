@@ -11,10 +11,18 @@
 // 内部转换为 ForwardRequest 后再进入 engine 内部路径。
 
 #include <cstdint>
+#include <functional>
+#include <stdexcept>
 
 #include "forge/tensor.h"
 
 namespace forge {
+
+// Thrown out of forward_request() when ForwardRequest::on_progress asks to stop.
+// The KV rows from start_pos on are then partly written; the caller rewinds them.
+struct ForwardAborted : std::runtime_error {
+    ForwardAborted() : std::runtime_error("forward aborted by caller") {}
+};
 
 struct ForwardRequest {
     // 输入 token id。从 hidden state 直接进入时(forward_from_hidden)为空。
@@ -57,6 +65,19 @@ struct ForwardRequest {
 
     // 是否返回所有位置的 logits, 而不是仅最后一个位置。
     bool return_all_logits = false;
+
+    // Called on the calling thread before each layer and once after the last one,
+    // with the share of the layer work done so far (0..1, never decreasing).
+    // Returning false throws ForwardAborted. Null (the default, and every decode
+    // step) costs one pointer test per layer. Must outlive the forward. The CUDA
+    // graph path has no layer loop to hook and does not call it.
+    const std::function<bool(double)>* on_progress = nullptr;
+
+    void report_progress(int64_t done, int64_t total) const {
+        if (on_progress && total > 0 &&
+            !(*on_progress)(static_cast<double>(done) / static_cast<double>(total)))
+            throw ForwardAborted();
+    }
 
     // 本次请求结束后的位置, 便于调用方推进 cursor。
     int64_t end_pos() const { return start_pos + static_cast<int64_t>(n_tokens); }
