@@ -349,6 +349,7 @@ add_library(
   src/inference/engines/deepseek2_engine.cpp
   src/inference/engines/xing4_engine.cpp
   src/inference/engines/generic_engine.cpp
+  src/inference/layers/moe_ffn.cpp
   src/inference/layers/norm_executor.cpp
   src/inference/layers/rope_executor.cpp
   src/inference/layers/attn_rot_executor.cpp

@@ -223,5 +223,15 @@ TensorPtr matmul_transB_shared_input(const TensorPtr& input,
 TensorPtr matmul_transB_batched_pairs(const TensorPtr& inputs,
                                        const std::vector<TensorPtr>& weights);
 
+// Independent one-row products out[N] = x[K] * w[N, K]^T (CPU). Formats and
+// shapes may differ; where the backend has kernels for it, all of them run in
+// one parallel region and a shared x is quantized once.
+struct GemvJob {
+    const float* x;
+    TensorPtr w;
+    float* out;
+};
+void gemv_multi(const std::vector<GemvJob>& jobs);
+
 }  // namespace ops
 }  // namespace forge

@@ -7,6 +7,7 @@
 
 #include "cpu/common/thread_pool.h"
 #include "forge/engine.h"
+#include "forge/inference/layers/moe_ffn.h"
 #include "forge/inference/tensor_device_utils.h"
 #include "forge/logger.h"
 #include "forge/operator_elementwise.h"
@@ -179,6 +180,10 @@ TensorPtr Bailingmoe3Engine::forward_request(const ForwardRequest& req) {
         if (!hidden)
             return nullptr;
     }
+    // Without return_all_logits only the last position's row is used.
+    const int64_t rows = hidden->shape()[0];
+    if (!req.return_all_logits && rows > 1)
+        hidden = std::make_shared<Tensor>(hidden->slice(0, rows - 1, rows));
     auto normed = ops::rms_norm(hidden, ensure_cpu(weights_.output_norm), model_.config().rms_norm_eps);
     auto logits = ops::matmul_transB(normed, ensure_cpu(out_w));
     return logits;
@@ -895,6 +900,13 @@ TensorPtr Bailingmoe3Engine::apply_moe_ffn(const TensorPtr& x,
     PERF_SCOPE("layer/moe");
 
     TensorPtr ffn_normed = ops::rms_norm(x, lw.ffn_norm(), cfg.rms_norm_eps);
+
+    if (!cuda_mode_) {
+        TensorPtr out = swiglu_cpu(ffn_normed, lw.ffn_gate_shexp(), lw.ffn_up_shexp(),
+                                   lw.ffn_down_shexp());
+        add_routed_experts_cpu(ffn_normed, cfg, lw, out);
+        return ops::add(x, out);
+    }
 
     // 共享专家 (SiLU FFN)。
     TensorPtr shared_out;

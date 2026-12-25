@@ -8,6 +8,7 @@
 #include "cpu/common/thread_pool.h"
 #include "forge/cuda_kernels.h"
 #include "forge/inference/layers/ffn_executor.h"
+#include "forge/inference/layers/moe_ffn.h"
 #include "forge/inference/layers/per_head_norm.h"
 #include "forge/inference/layers/qwen35_linear_attention.h"  // conv1d_cpu (shared static)
 #include "forge/inference/layers/qwen35_rope.h"
@@ -35,6 +36,17 @@ Lfm2Engine::Lfm2Engine(Model& model, InferenceContext& ctx)
       attn_(kv_cache_, (kv_memory_ && kv_memory_->is_paged()) ? &kv_memory_->storage() : nullptr) {
     if (!init_weights()) {
         throw std::runtime_error("Lfm2Engine: failed to initialize weights");
+    }
+    const auto& cfg = model.config();
+    if (cfg.arch_type != "lfm2moe") return;
+    if (cfg.n_expert <= 0 || cfg.n_expert_used <= 0 || cfg.n_expert_used > cfg.n_expert)
+        throw std::runtime_error("lfm2moe: missing or invalid expert counts");
+    for (int il = cfg.leading_dense_block_count; il < cfg.num_layers; ++il) {
+        const auto& lw = weights_.layers[il];
+        if (!lw.ffn_gate_inp() || !lw.ffn_exp_probs_b() || !lw.ffn_gate_exps() ||
+            !lw.ffn_up_exps() || !lw.ffn_down_exps())
+            throw std::runtime_error("lfm2moe: layer " + std::to_string(il) +
+                                     " is missing expert weights");
     }
 }
 
@@ -111,6 +123,18 @@ TensorPtr Lfm2Engine::apply_ffn(const TensorPtr& hidden_after_attn,
                                 const LayerExecutionContext& lctx) {
     const auto& cfg = lctx.config;
     const auto& lw = lctx.weights;
+
+    if (lw.ffn_gate_exps()) {
+        if (lctx.device.type != DeviceType::CPU)
+            throw std::runtime_error("lfm2moe models run on the CPU only; use --n-gpu-layers 0");
+        PERF_SCOPE("layer/moe");
+        const auto x = ops::rms_norm(hidden_after_attn, lw.ffn_norm(), cfg.rms_norm_eps);
+        auto out = std::make_shared<Tensor>(DataType::FP32, hidden_after_attn->shape(),
+                                            DeviceType::CPU);
+        std::memcpy(out->data(), ensure_cpu(hidden_after_attn)->data(), out->nbytes());
+        add_routed_experts_cpu(x, cfg, lw, out);
+        return out;
+    }
 
     if (!lw.w1() || !lw.w3() || !lw.w2()) {
         return hidden_after_attn;

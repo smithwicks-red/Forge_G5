@@ -143,6 +143,10 @@ void init_lfm2_layer_weights(LayerWeightInitContext& ctx) {
     load_if_present(store, lw, "shortconv_conv", base + ".shortconv_conv");
     load_if_present(store, lw, "shortconv_in_proj", base + ".shortconv_in_proj");
     load_if_present(store, lw, "shortconv_out_proj", base + ".shortconv_out_proj");
+
+    for (const char* key :
+         {"ffn_gate_inp", "ffn_exp_probs_b", "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"})
+        load_if_present(store, lw, key, base + "." + key);  // lfm2moe
 }
 
 // Spark-X2.5: standard GQA slots (fused attn_qkv already split into wq/wk/wv by
