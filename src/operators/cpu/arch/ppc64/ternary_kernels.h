@@ -120,21 +120,38 @@ struct Sums {
     vu8 h;        // high bytes; 43 * 5 < 256
 };
 
-static FORGE_PPC_INLINE void look1(Sums& s, vu8 i, const uint8_t* t) {
-    const vu8 p = vec_perm(vec_ld(0, t), vec_ld(16, t), i);
-    s.s1 = vec_add(s.s1, (vu16)p);
-    s.s2 = vec_add(s.s2, (vu16)vec_sld(p, p, 15));
-    s.h = vec_add(s.h, vec_perm(vec_ld(32, t), vec_ld(48, t), i));
+// The four quarters of a table (low 0-15, 16-31, high 0-15, 16-31) through
+// four base pointers and shared index registers, so that no address is
+// computed in the loop: opaque to GCC, which would otherwise rebuild offsets
+// with an li before most loads.
+struct TabPtr {
+    const uint8_t *l0, *l1, *h0, *h1;
+};
+static FORGE_PPC_INLINE long opaque(long v) {
+    __asm__("" : "+r"(v));
+    return v;
+}
+static FORGE_PPC_INLINE const uint8_t* opaque(const uint8_t* v) {
+    __asm__("" : "+b"(v));
+    return v;
 }
 
-// Codes i (table t) and j (the next table). Two 7-bit entries fit a byte.
-static FORGE_PPC_INLINE void look2(Sums& s, vu8 i, vu8 j, const uint8_t* t) {
-    const vu8 p = vec_add(vec_perm(vec_ld(0, t), vec_ld(16, t), i),
-                          vec_perm(vec_ld(64, t), vec_ld(80, t), j));
+static FORGE_PPC_INLINE void add_low(Sums& s, vu8 p) {
     s.s1 = vec_add(s.s1, (vu16)p);
     s.s2 = vec_add(s.s2, (vu16)vec_sld(p, p, 15));
-    s.h = vec_add(s.h, vec_perm(vec_ld(32, t), vec_ld(48, t), i));
-    s.h = vec_add(s.h, vec_perm(vec_ld(96, t), vec_ld(112, t), j));
+}
+
+static FORGE_PPC_INLINE void look1(Sums& s, vu8 i, const TabPtr& t, long oi) {
+    add_low(s, vec_perm(vec_ld(oi, t.l0), vec_ld(oi, t.l1), i));
+    s.h = vec_add(s.h, vec_perm(vec_ld(oi, t.h0), vec_ld(oi, t.h1), i));
+}
+
+// Codes i and j with their tables. Two 7-bit entries fit a byte.
+static FORGE_PPC_INLINE void look2(Sums& s, vu8 i, vu8 j, const TabPtr& t, long oi, long oj) {
+    add_low(s, vec_add(vec_perm(vec_ld(oi, t.l0), vec_ld(oi, t.l1), i),
+                       vec_perm(vec_ld(oj, t.l0), vec_ld(oj, t.l1), j)));
+    s.h = vec_add(s.h, vec_perm(vec_ld(oi, t.h0), vec_ld(oi, t.h1), i));
+    s.h = vec_add(s.h, vec_perm(vec_ld(oj, t.h0), vec_ld(oj, t.h1), j));
 }
 
 // y[16] += dx * (one strip of one tile) * x
@@ -146,6 +163,15 @@ static FORGE_PPC_INLINE void strip(const uint8_t* w, const uint8_t* t, float* y,
     const vu8 m18 = vec_splats((unsigned char)0x18), m08 = vec_splats((unsigned char)0x08),
               m10 = vec_splats((unsigned char)0x10);
     vf32 y0 = vec_splats(0.0f), y1 = y0, y2 = y0, y3 = y0;
+    const long o1 = opaque(64l), o2 = opaque(128l), o3 = opaque(192l), o4 = opaque(256l),
+               o5 = opaque(320l), o6 = opaque(384l), o7 = opaque(448l);
+    TabPtr tp = {opaque(t), opaque(t + 16), opaque(t + 32), opaque(t + 48)};
+    auto advance = [&](int codes) __attribute__((always_inline)) {
+        tp.l0 += codes * kTabBytes;
+        tp.l1 += codes * kTabBytes;
+        tp.h0 += codes * kTabBytes;
+        tp.h1 += codes * kTabBytes;
+    };
     for (int g = 0; g < kTileGroups; ++g, w += kGroupBytes) {
         if (pf) {
             __builtin_prefetch(w + pf);
@@ -156,23 +182,23 @@ static FORGE_PPC_INLINE void strip(const uint8_t* w, const uint8_t* t, float* y,
         Sums s = {vec_splats((unsigned short)0), vec_splats((unsigned short)0),
                   vec_splats((unsigned char)0)};
         const uint8_t* v = w;
-        for (int b = 0; b < 5; ++b, v += 80, t += 8 * kTabBytes) {
+        for (int b = 0; b < 5; ++b, v += 80, advance(8)) {
             const vu8 v0 = vec_ld(0, v), v1 = vec_ld(16, v), v2 = vec_ld(32, v),
                       v3 = vec_ld(48, v), v4 = vec_ld(64, v);
-            look2(s, v0, v1, t);
-            look2(s, v2, v3, t + 128);
+            look2(s, v0, v1, tp, 0, o1);
+            look2(s, v2, v3, tp, o2, o3);
             const vu8 c5 = vec_sel(vec_srl(v0, n5), vec_srl(v1, n2), m18);
             const vu8 c6 = vec_sel(vec_srl(v2, n5), vec_srl(v3, n2), m18);
             const vu8 c7 = vec_sel(vec_sel(vec_srl(v4, n5), vec_srl(v1, n4), m08),
                                    vec_srl(v3, n3), m10);
-            look2(s, v4, c5, t + 256);
-            look2(s, c6, c7, t + 384);
+            look2(s, v4, c5, tp, o4, o5);
+            look2(s, c6, c7, tp, o6, o7);
         }
         {
             const vu8 v0 = vec_ld(0, v), v1 = vec_ld(16, v);
-            look2(s, v0, v1, t);
-            look1(s, vec_sel(vec_srl(v0, n5), vec_srl(v1, n2), m18), t + 128);
-            t += 3 * kTabBytes;
+            look2(s, v0, v1, tp, 0, o1);
+            look1(s, vec_sel(vec_srl(v0, n5), vec_srl(v1, n2), m18), tp, o2);
+            advance(3);
         }
         const vu16 prev = vec_and((vu16)vec_sld(s.s1, s.s1, 15), vec_splats((unsigned short)0xFF00));
         const vu16 e = vec_sub(s.s2, prev);
@@ -200,7 +226,7 @@ static FORGE_PPC_INLINE void strip(const uint8_t* w, const uint8_t* t, float* y,
 }
 
 // y[16 * strips] += tile * x for consecutive strips of one tile.
-static __attribute__((noinline)) void run_strips(const uint8_t* w0, int64_t K, int64_t s0,
+static __attribute__((noinline)) FORGE_PPC_NOSCHED void run_strips(const uint8_t* w0, int64_t K, int64_t s0,
                                                  int64_t s1, int64_t tile, const uint8_t* tab,
                                                  float* y, vf32 dx, int pf) {
     for (int64_t s = s0; s < s1;) {
