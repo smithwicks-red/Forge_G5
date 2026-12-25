@@ -34,6 +34,8 @@ rest. Everything else, prefill included, stays on the CPU.
 At startup it times several shares and keeps the CPU alone unless the card wins
 by 3%. `FORGE_GPU_SHARE` and `FORGE_GPU_HEAD` (percent) force the shares,
 `FORGE_GPU_MB` caps card memory, `FORGE_GPU_LOG=1` prints where the time went.
+Each layer put on the card is first compared with the CPU's answer; a wrong one,
+or an OpenGL error later, turns the card off and the CPU carries on.
 Code: `src/operators/cpu/g5_gpu.cpp`. Test: `g5/tests/test_gpu_split.cpp`.
 
 ## On Linux, without the card
@@ -54,5 +56,9 @@ RADEON_GPU_ID=R580`. Shader input is limited to G <= 4 tiles per pass on both
 - The split, compiled for the 970 and run under QEMU with a big-endian Mesa
   (softpipe): closer to an exact reference than the CPU path alone, because the
   card's part does not round activations to 8 bits.
+- With `FORGE_G5_GPU` off, the changed Forge files compile to the same machine code
+  as before the split.
+- On 2,400 tokens (a PyTorch model of both paths) the next word equals exact
+  arithmetic 98.5% of the time on the CPU and 99.1% with the shareable work on the card.
 - The GPU path multiplies unquantized activations, so its text would not be
   byte-identical to Forge's CPU path even when both are right.
