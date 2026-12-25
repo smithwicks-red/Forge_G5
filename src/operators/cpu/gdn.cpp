@@ -206,6 +206,17 @@ void sigmoid_inplace(const TensorPtr& x) {
     for (int64_t i = 0; i < n; ++i) p[i] = 1.0f / (1.0f + std::exp(-p[i]));
 }
 
+void sigmoid_gate_inplace(const TensorPtr& x, const TensorPtr& gate) {
+    float* p = static_cast<float*>(x->data());
+    const float* g = static_cast<const float*>(gate->data());
+    const int n = static_cast<int>(x->numel());
+#if defined(USE_ALTIVEC)
+    cpu::sigmoid_gate_f32_vec(g, p, n);
+#else
+    for (int i = 0; i < n; ++i) p[i] *= 1.0f / (1.0f + std::exp(-g[i]));
+#endif
+}
+
 void build_decay_gate(const TensorPtr& logits, const TensorPtr& ssm_dt_bias,
                       const TensorPtr& ssm_a, int seq_len, int num_heads, int head_dim,
                       float gate_lower_bound) {

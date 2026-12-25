@@ -30,6 +30,7 @@ ModelConfig parse_spark25_config(ModelLoader& loader, const std::string& arch);
 ModelConfig parse_dflash_config(ModelLoader& loader, const std::string& arch);
 ModelConfig parse_bailingmoe3_config(ModelLoader& loader, const std::string& arch);
 ModelConfig parse_deepseek2_config(ModelLoader& loader, const std::string& arch);
+ModelConfig parse_minicpm5_moe_config(ModelLoader& loader, const std::string& arch);
 ModelConfig parse_xing4_0_config(ModelLoader& loader, const std::string& arch);
 
 }  // namespace forge

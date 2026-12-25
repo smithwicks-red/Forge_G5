@@ -36,6 +36,44 @@ static inline void mul_f32_vec(const float* a, const float* b, float* out, int n
         out[i] = a[i] * b[i];
 }
 
+// exp(v), error < 1e-6
+static inline __m256 exp_f32_avx2(__m256 v) {
+    // Cephes-style exp: exp(x) = 2^(x/ln2)
+    __m256 x = _mm256_mul_ps(v, _mm256_set1_ps(1.4426950408889634f));  // 1/ln2
+    // Clamp to the FP32-exp range so large activations don't overflow the
+    // 8-bit exponent field (which would yield garbage silu for |gate|>~61).
+    x = _mm256_min_ps(x, _mm256_set1_ps(88.3762626647949f));
+    x = _mm256_max_ps(x, _mm256_set1_ps(-88.3762626647949f));
+    __m256i emm0 = _mm256_cvttps_epi32(x);
+    __m256 z = _mm256_cvtepi32_ps(emm0);
+    __m256 mask = _mm256_cmp_ps(x, z, _MM_CMPINT_LT);
+    z = _mm256_sub_ps(z, _mm256_and_ps(mask, _mm256_set1_ps(1.0f)));
+    emm0 = _mm256_cvttps_epi32(z);
+    __m256 f = _mm256_sub_ps(x, z);  // f in [0, 1)
+
+    emm0 = _mm256_add_epi32(emm0, _mm256_set1_epi32(127));
+    emm0 = _mm256_slli_epi32(emm0, 23);
+    __m256 pow2n = _mm256_castsi256_ps(emm0);
+
+    // Cephes 6th-order polynomial for 2^f, f in [0, 1)
+    __m256 P0 = _mm256_set1_ps(1.0f);
+    __m256 P1 = _mm256_set1_ps(0.6931471805599453f);     // ln2
+    __m256 P2 = _mm256_set1_ps(0.2402265069591007f);     // ln2^2/2
+    __m256 P3 = _mm256_set1_ps(0.05549525927235975f);    // ln2^3/6
+    __m256 P4 = _mm256_set1_ps(0.009608917886916534f);   // ln2^4/24
+    __m256 P5 = _mm256_set1_ps(0.001333355814681543f);   // ln2^5/120
+    __m256 P6 = _mm256_set1_ps(0.0001540353039338152f);  // ln2^6/720
+
+    __m256 poly = _mm256_add_ps(P5, _mm256_mul_ps(f, P6));
+    poly = _mm256_add_ps(P4, _mm256_mul_ps(f, poly));
+    poly = _mm256_add_ps(P3, _mm256_mul_ps(f, poly));
+    poly = _mm256_add_ps(P2, _mm256_mul_ps(f, poly));
+    poly = _mm256_add_ps(P1, _mm256_mul_ps(f, poly));
+    poly = _mm256_add_ps(P0, _mm256_mul_ps(f, poly));
+
+    return _mm256_mul_ps(poly, pow2n);
+}
+
 // ---- silu_mul_f32_vec: out[i] = silu(gate[i]) * up[i] ----
 // Uses Cephes-style exp approximation (max error < 1e-6).
 static inline void silu_mul_f32_vec(const float* gate, const float* up, float* out, int n) {
@@ -46,40 +84,7 @@ static inline void silu_mul_f32_vec(const float* gate, const float* up, float* o
         // SiLU: x * sigmoid(x) = x / (1 + exp(-x))
         __m256 neg_gv = _mm256_sub_ps(_mm256_setzero_ps(), gv);
 
-        // Cephes-style exp: exp(x) = 2^(x/ln2)
-        __m256 x = _mm256_mul_ps(neg_gv, _mm256_set1_ps(1.4426950408889634f));  // 1/ln2
-        // Clamp to the FP32-exp range so large activations don't overflow the
-        // 8-bit exponent field (which would yield garbage silu for |gate|>~61).
-        x = _mm256_min_ps(x, _mm256_set1_ps(88.3762626647949f));
-        x = _mm256_max_ps(x, _mm256_set1_ps(-88.3762626647949f));
-        __m256i emm0 = _mm256_cvttps_epi32(x);
-        __m256 z = _mm256_cvtepi32_ps(emm0);
-        __m256 mask = _mm256_cmp_ps(x, z, _MM_CMPINT_LT);
-        z = _mm256_sub_ps(z, _mm256_and_ps(mask, _mm256_set1_ps(1.0f)));
-        emm0 = _mm256_cvttps_epi32(z);
-        __m256 f = _mm256_sub_ps(x, z);  // f in [0, 1)
-
-        emm0 = _mm256_add_epi32(emm0, _mm256_set1_epi32(127));
-        emm0 = _mm256_slli_epi32(emm0, 23);
-        __m256 pow2n = _mm256_castsi256_ps(emm0);
-
-        // Cephes 6th-order polynomial for 2^f, f in [0, 1)
-        __m256 P0 = _mm256_set1_ps(1.0f);
-        __m256 P1 = _mm256_set1_ps(0.6931471805599453f);     // ln2
-        __m256 P2 = _mm256_set1_ps(0.2402265069591007f);     // ln2^2/2
-        __m256 P3 = _mm256_set1_ps(0.05549525927235975f);    // ln2^3/6
-        __m256 P4 = _mm256_set1_ps(0.009608917886916534f);   // ln2^4/24
-        __m256 P5 = _mm256_set1_ps(0.001333355814681543f);   // ln2^5/120
-        __m256 P6 = _mm256_set1_ps(0.0001540353039338152f);  // ln2^6/720
-
-        __m256 poly = _mm256_add_ps(P5, _mm256_mul_ps(f, P6));
-        poly = _mm256_add_ps(P4, _mm256_mul_ps(f, poly));
-        poly = _mm256_add_ps(P3, _mm256_mul_ps(f, poly));
-        poly = _mm256_add_ps(P2, _mm256_mul_ps(f, poly));
-        poly = _mm256_add_ps(P1, _mm256_mul_ps(f, poly));
-        poly = _mm256_add_ps(P0, _mm256_mul_ps(f, poly));
-
-        __m256 exp_neg = _mm256_mul_ps(poly, pow2n);
+        __m256 exp_neg = exp_f32_avx2(neg_gv);
         __m256 one = _mm256_set1_ps(1.0f);
         __m256 sigmoid = _mm256_div_ps(gv, _mm256_add_ps(one, exp_neg));
         _mm256_storeu_ps(out + i, _mm256_mul_ps(sigmoid, uv));
@@ -92,7 +97,9 @@ static inline void silu_mul_f32_vec(const float* gate, const float* up, float* o
 }
 
 // ---- gelu_mul_f32_vec: out[i] = gelu(gate[i]) * up[i] ----
-// Uses Padé tanh approximation (clamped to [-1,1]).
+// 0.5 * x * (1 + tanh(y)) = x / (1 + exp(-2y)), y = sqrt(2/pi) * (x + 0.044715 x^3).
+// A rational tanh was used here before; its error of up to 2% swamped the small
+// values that negative gates give.
 static inline void gelu_mul_f32_vec(const float* gate, const float* up, float* out, int n) {
     const float sqrt_2_over_pi = 0.7978845608028654f;
     const float coeff = 0.044715f;
@@ -104,13 +111,8 @@ static inline void gelu_mul_f32_vec(const float* gate, const float* up, float* o
         __m256 x3 = _mm256_mul_ps(gv, _mm256_mul_ps(gv, gv));
         __m256 inner = _mm256_mul_ps(_mm256_set1_ps(sqrt_2_over_pi),
                                       _mm256_add_ps(gv, _mm256_mul_ps(_mm256_set1_ps(coeff), x3)));
-        __m256 inner2 = _mm256_mul_ps(inner, inner);
-        __m256 tanh_approx =
-            _mm256_mul_ps(inner, _mm256_div_ps(_mm256_add_ps(_mm256_set1_ps(27.0f), inner2),
-                                                _mm256_add_ps(_mm256_set1_ps(27.0f), _mm256_mul_ps(_mm256_set1_ps(9.0f), inner2))));
-        tanh_approx = _mm256_min_ps(_mm256_max_ps(tanh_approx, _mm256_set1_ps(-1.0f)), _mm256_set1_ps(1.0f));
-        __m256 one_plus_tanh = _mm256_add_ps(_mm256_set1_ps(1.0f), tanh_approx);
-        __m256 gelu_val = _mm256_mul_ps(_mm256_set1_ps(0.5f), _mm256_mul_ps(gv, one_plus_tanh));
+        __m256 e = exp_f32_avx2(_mm256_mul_ps(inner, _mm256_set1_ps(-2.0f)));
+        __m256 gelu_val = _mm256_div_ps(gv, _mm256_add_ps(_mm256_set1_ps(1.0f), e));
         _mm256_storeu_ps(out + i, _mm256_mul_ps(gelu_val, uv));
     }
     for (; i < n; ++i) {

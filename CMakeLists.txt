@@ -343,6 +343,7 @@ add_library(
   src/inference/engines/lfm2_engine.cpp
   src/inference/engines/gemma4_engine.cpp
   src/inference/engines/mellum_engine.cpp
+  src/inference/engines/minicpm5_engine.cpp
   src/inference/engines/gemma_embedding2_engine.cpp
   src/inference/engines/spark25_engine.cpp
   src/inference/engines/phimoe_engine.cpp

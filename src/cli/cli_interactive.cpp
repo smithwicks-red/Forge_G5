@@ -184,6 +184,7 @@ void interactive_chat(InferenceContext& ctx, Model& model, Tokenizer& tokenizer,
         // Build ChatTemplateInput: extract system message, pass rest as messages
         ChatTemplateInput tmpl_input;
         tmpl_input.add_generation_prompt = true;
+        tmpl_input.no_think = args.no_think;
         for (const auto& msg : conversation) {
             if (msg.role == "system") {
                 tmpl_input.system_prompt = msg.content;

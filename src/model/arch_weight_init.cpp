@@ -207,6 +207,7 @@ void init_gemma4_layer_weights(LayerWeightInitContext& ctx) {
     load_if_present(store, lw, "ffn_gate_exps", base + ".ffn_gate_exps");
     load_if_present(store, lw, "ffn_up_exps", base + ".ffn_up_exps");
     load_if_present(store, lw, "ffn_down_exps", base + ".ffn_down_exps");
+    load_if_present(store, lw, "ffn_down_exps_s", base + ".ffn_down_exps_s");
     load_if_present(store, lw, "ffn_gate_up_exps", base + ".ffn_gate_up_exps");
     load_if_present(store, lw, "ffn_pre_norm_2", base + ".ffn_pre_norm_2");
     load_if_present(store, lw, "ffn_post_norm_1", base + ".ffn_post_norm_1");
@@ -306,6 +307,18 @@ void init_bailingmoe3_layer_weights(LayerWeightInitContext& ctx) {
         load_if_present(store, lw, "w2", base + ".down_proj");
         load_if_present(store, lw, "w3", base + ".up_proj");
     }
+}
+
+void init_minicpm5_moe_layer_weights(LayerWeightInitContext& ctx) {
+    const std::string base = "layers." + std::to_string(ctx.layer_idx) + ".";
+    for (const char* key :
+         {"attn_norm", "ffn_norm", "wq", "wk", "wv", "wo", "attn_gate", "ffn_gate_inp",
+          "ffn_exp_probs_b", "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "ffn_gate_shexp",
+          "ffn_up_shexp", "ffn_down_shexp"})
+        load_if_present(ctx.store, ctx.lw, key, base + key);
+    load_if_present(ctx.store, ctx.lw, "w1", base + "gate_proj");
+    load_if_present(ctx.store, ctx.lw, "w2", base + "down_proj");
+    load_if_present(ctx.store, ctx.lw, "w3", base + "up_proj");
 }
 
 // llama.cpp deepseek2: MLA with a low-rank or (Lite) direct query projection,

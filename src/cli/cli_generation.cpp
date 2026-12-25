@@ -118,6 +118,14 @@ void publish_cli_engine_gauges(InferenceContext& ctx, const PrefixCache* prefix_
     reg.publish_engine_gauges(g);
 }
 
+// ChatML models whose vocab eos is another token (MiniCPM5: </s>) still end their
+// turn with <|im_end|>. Same rule as forge-server.
+static void add_turn_end_stop(const Tokenizer& tokenizer, GenerationConfig& gen_cfg) {
+    const int32_t id = tokenizer.token_to_id("<|im_end|>");
+    if (id >= 0 && id != tokenizer.unk_token_id() && id != gen_cfg.eos_token_id)
+        gen_cfg.stop_token_ids.push_back(id);
+}
+
 GenerationStats generate_streaming(InferenceContext& ctx, const Tokenizer& tokenizer,
                                    const std::vector<int32_t>& prompt_tokens, int max_new_tokens,
                                    float temperature, int top_k, float top_p, float repeat_penalty,
@@ -140,6 +148,7 @@ GenerationStats generate_streaming(InferenceContext& ctx, const Tokenizer& token
     gen_cfg.do_sample = do_sample;
     gen_cfg.seed = seed;
     gen_cfg.eos_token_id = eos_token_id;
+    add_turn_end_stop(tokenizer, gen_cfg);
 
     SamplerConfig sampler_cfg;
     sampler_cfg.temperature = temperature;
@@ -301,6 +310,7 @@ GenerationStats generate_batch(InferenceContext& ctx, const Tokenizer& tokenizer
     gen_cfg.do_sample = do_sample;
     gen_cfg.seed = seed;
     gen_cfg.eos_token_id = eos_token_id;
+    add_turn_end_stop(tokenizer, gen_cfg);
 
     SamplerConfig sampler_cfg;
     sampler_cfg.temperature = temperature;

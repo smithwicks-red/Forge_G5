@@ -731,9 +731,14 @@ try {
                 set_if(base + ".ffn_up_exps", blk + ".ffn_up_exps.weight");
                 set_if(base + ".ffn_down_exps", blk + ".ffn_down_exps.weight");
                 set_if(base + ".ffn_gate_up_exps", blk + ".ffn_gate_up_exps.weight");
-                set_if(base + ".ffn_pre_norm_2", blk + ".ffn_pre_norm_2.weight");
-                set_if(base + ".ffn_post_norm_1", blk + ".ffn_post_norm_1.weight");
-                set_if(base + ".ffn_post_norm_2", blk + ".ffn_post_norm_2.weight");
+                set_if(base + ".ffn_down_exps_s", blk + ".ffn_down_exps.scale");
+                // llama.cpp's names, then the ones Forge used to look for
+                for (const char* n : {"pre_ffw_norm_2", "ffn_pre_norm_2"})
+                    set_if(base + ".ffn_pre_norm_2", blk + "." + n + ".weight");
+                for (const char* n : {"post_ffw_norm_1", "ffn_post_norm_1"})
+                    set_if(base + ".ffn_post_norm_1", blk + "." + n + ".weight");
+                for (const char* n : {"post_ffw_norm_2", "ffn_post_norm_2"})
+                    set_if(base + ".ffn_post_norm_2", blk + "." + n + ".weight");
                 // Per-layer embeddings
                 set_if(base + ".per_layer_inp_gate", blk + ".inp_gate.weight");
                 set_if(base + ".per_layer_proj", blk + ".proj.weight");
@@ -843,6 +848,23 @@ try {
                 set_if(base + ".wo", blk + ".attn_output.weight");
                 set_if(base + ".attn_q_norm", blk + ".attn_q_norm.weight");
                 set_if(base + ".attn_k_norm", blk + ".attn_k_norm.weight");
+            } else if (config_.arch_type == "minicpm5_moe") {
+                static constexpr const char* kNames[][2] = {
+                    {".wq", ".attn_q.weight"},
+                    {".wk", ".attn_k.weight"},
+                    {".wv", ".attn_v.weight"},
+                    {".wo", ".attn_output.weight"},
+                    {".attn_gate", ".attn_gate.weight"},
+                    {".ffn_gate_inp", ".ffn_gate_inp.weight"},
+                    {".ffn_exp_probs_b", ".exp_probs_b.bias"},
+                    {".ffn_gate_exps", ".ffn_gate_exps.weight"},
+                    {".ffn_up_exps", ".ffn_up_exps.weight"},
+                    {".ffn_down_exps", ".ffn_down_exps.weight"},
+                    {".ffn_gate_shexp", ".ffn_gate_shexp.weight"},
+                    {".ffn_up_shexp", ".ffn_up_shexp.weight"},
+                    {".ffn_down_shexp", ".ffn_down_shexp.weight"},
+                };
+                for (const auto& nm : kNames) set_if(base + nm[0], blk + nm[1]);
             } else if (config_.arch_type == "deepseek2") {
                 static constexpr const char* kNames[][2] = {
                     {".wq", ".attn_q.weight"},

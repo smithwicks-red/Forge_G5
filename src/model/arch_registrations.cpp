@@ -26,6 +26,7 @@
 #include "forge/engines/generic_engine.h"
 #include "forge/engines/lfm2_engine.h"
 #include "forge/engines/mellum_engine.h"
+#include "forge/engines/minicpm5_engine.h"
 #include "forge/engines/phimoe_engine.h"
 #include "forge/engines/qwen35_engine.h"
 #include "forge/engines/spark25_engine.h"
@@ -272,6 +273,17 @@ static WeightInitAutoRegister _winit_lfm2("lfm2", init_lfm2_layer_weights);
 static ArchCapabilityAutoRegister _cap_lfm2("lfm2",
                                             ArchCapability{.use_gqa = true,
                                                            .use_qk_norm = true});
+
+// MiniCPM5-MoE (MiniCPM5-15B-A2.5B): gated attention, routed + shared experts. CPU only.
+static EngineAutoRegister _eng_minicpm5_moe(
+    "minicpm5_moe", [](Model& m, InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
+        return std::make_unique<Minicpm5Engine>(m, c);
+    });
+static ConfigParserAutoRegister _cfg_minicpm5_moe("minicpm5_moe", parse_minicpm5_moe_config);
+static WeightInitAutoRegister _winit_minicpm5_moe("minicpm5_moe",
+                                                  init_minicpm5_moe_layer_weights);
+static ArchCapabilityAutoRegister _cap_minicpm5_moe("minicpm5_moe",
+                                                    ArchCapability{.use_gqa = true});
 
 // LFM2-MoE (LFM2.5-8B-A1B): the same blocks with sparse feed-forward layers. CPU only.
 static EngineAutoRegister _eng_lfm2moe(

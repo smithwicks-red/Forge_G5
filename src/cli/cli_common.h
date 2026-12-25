@@ -84,6 +84,7 @@ struct CliArgs {
 
     // Chat template
     bool no_jinja = false;  // Force fallback to hardcoded templates
+    bool no_think = false;  // Render the chat template with enable_thinking=false
 
     // System prompt
     std::string system_prompt;

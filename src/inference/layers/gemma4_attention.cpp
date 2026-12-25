@@ -1,6 +1,7 @@
 #include "forge/inference/layers/gemma4_attention.h"
 
 #include <cmath>
+#include <vector>
 
 #include "forge/cuda_kernels.h"
 #include "forge/inference/layers/per_head_norm.h"
@@ -19,41 +20,42 @@ namespace {
 void rope_gemma4_cpu(const float* q_data, const float* k_data, float* q_out, float* k_out,
                      int seq_len, int num_heads, int num_kv_heads, int head_dim, int64_t start_pos,
                      float theta, const float* freq_factors) {
-    int half_dim = head_dim / 2;
-    int q_stride = num_heads * head_dim;
-    int k_stride = num_kv_heads * head_dim;
-    float q_scale = std::sqrt(static_cast<float>(head_dim));
+    const int half_dim = head_dim / 2;
+    const float q_scale = std::sqrt(static_cast<float>(head_dim));
 
-    for (int s = 0; s < seq_len; ++s) {
-        int64_t pos = start_pos + s;
-        for (int h = 0; h < num_heads; ++h) {
-            for (int d = 0; d < half_dim; ++d) {
-                float base_freq = 1.0f / std::pow(theta, 2.0f * d / head_dim);
-                float freq = freq_factors ? base_freq / freq_factors[d] : base_freq;
-                float angle = pos * freq;
-                float cos_a = std::cos(angle);
-                float sin_a = std::sin(angle);
+    // Angles depend only on (position, dimension): one cos/sin table per
+    // position serves every head.
+    std::vector<float> freq(half_dim);
+    for (int d = 0; d < half_dim; ++d) {
+        freq[d] = 1.0f / std::pow(theta, 2.0f * d / head_dim);
+        if (freq_factors) freq[d] /= freq_factors[d];
+    }
 
-                int q_idx0 = s * q_stride + h * head_dim + d;
-                int q_idx1 = q_idx0 + half_dim;
-
-                float q0 = q_data[q_idx0];
-                float q1 = q_data[q_idx1];
-                q_out[q_idx0] = (q0 * cos_a - q1 * sin_a) * q_scale;
-                q_out[q_idx1] = (q0 * sin_a + q1 * cos_a) * q_scale;
-
-                if (k_data && h < num_kv_heads) {
-                    int k_idx0 = s * k_stride + h * head_dim + d;
-                    int k_idx1 = k_idx0 + half_dim;
-
-                    float k0 = k_data[k_idx0];
-                    float k1 = k_data[k_idx1];
-                    k_out[k_idx0] = k0 * cos_a - k1 * sin_a;
-                    k_out[k_idx1] = k0 * sin_a + k1 * cos_a;
+    cpu::parallel_for(seq_len, [&](int s) {
+        const int64_t pos = start_pos + s;
+        std::vector<float> table(2 * static_cast<size_t>(half_dim));
+        float* c = table.data();
+        float* sn = c + half_dim;
+        for (int d = 0; d < half_dim; ++d) {
+            const float angle = pos * freq[d];
+            c[d] = std::cos(angle);
+            sn[d] = std::sin(angle);
+        }
+        const auto rotate = [&](const float* in, float* out, int heads, float scale) {
+            const size_t row = static_cast<size_t>(s) * heads * head_dim;
+            for (int h = 0; h < heads; ++h) {
+                const float* a = in + row + static_cast<size_t>(h) * head_dim;
+                float* o = out + row + static_cast<size_t>(h) * head_dim;
+                for (int d = 0; d < half_dim; ++d) {
+                    const float x0 = a[d], x1 = a[d + half_dim];
+                    o[d] = (x0 * c[d] - x1 * sn[d]) * scale;
+                    o[d + half_dim] = (x0 * sn[d] + x1 * c[d]) * scale;
                 }
             }
-        }
-    }
+        };
+        rotate(q_data, q_out, num_heads, q_scale);
+        if (k_data) rotate(k_data, k_out, num_kv_heads, 1.0f);
+    });
 }
 
 }  // namespace
@@ -122,7 +124,14 @@ TensorPtr Gemma4Attention::attend(const TensorPtr& normed, const LayerExecutionC
 
     if (has_kv) {
         TensorPtr k = ops::matmul_transB(normed, lw.wk());
-        v = lw.wv() ? ops::matmul_transB(normed, lw.wv()) : k;
+        if (lw.wv()) {
+            v = ops::matmul_transB(normed, lw.wv());
+        } else {
+            // Full-attention layers of the 26B have no attn_v: V is the raw K projection.
+            // It needs its own buffer, both are normalised in place below.
+            v = std::make_shared<Tensor>(k->dtype(), k->shape(), k->device());
+            v->copy_from(*k);
+        }
 
         // ---- K-Norm ----
         if (lw.attn_k_norm()) {
