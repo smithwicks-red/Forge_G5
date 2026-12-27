@@ -666,6 +666,14 @@ struct act_rows4 {
     }
 };
 
+// GCC 14 crashes (internal compiler error) on vec_ld / vec_st of an array member
+// inside a template on 32-bit PowerPC. Passing the array through a function
+// first avoids it and compiles to the same code.
+template <typename T>
+static FORGE_PPC_INLINE T* lb_ptr(T* p) {
+    return p;
+}
+
 struct wblock_int {
     alignas(16) uint8_t u[256];
     alignas(16) int16_t sc[8][8];
@@ -694,9 +702,9 @@ static FORGE_PPC_INLINE void expand_group(const F& f, wblock_int& w) {
         g.u0 = vec_add(vec_sub(vec_xor(g.u0, g.m0), g.m0), b);
         g.u1 = vec_add(vec_sub(vec_xor(g.u1, g.m1), g.m1), b);
     }
-    vec_st(g.u0, 32 * IB, w.u);
-    vec_st(g.u1, 32 * IB + 16, w.u);
-    vec_st(g.sc, 0, w.sc[IB]);
+    vec_st(g.u0, 32 * IB, lb_ptr(w.u));
+    vec_st(g.u1, 32 * IB + 16, lb_ptr(w.u));
+    vec_st(g.sc, 0, lb_ptr(w.sc[IB]));
 }
 
 template <typename F>
@@ -711,13 +719,13 @@ static void expand_int(const uint8_t* x, wblock_int& w) {
     expand_group<F, 6>(f, w);
     expand_group<F, 7>(f, w);
     // 2^-kShift is folded in by vec_ctf.
-    vec_st(f.d(), 0, w.d);
+    vec_st(f.d(), 0, lb_ptr(w.d));
     if constexpr (F::kMins) {
         vi16 a, b;
         f.mins(a, b);
-        vec_st(a, 0, w.mn);
-        vec_st(b, 16, w.mn);
-        vec_st(f.dmin(), 0, w.dmin);
+        vec_st(a, 0, lb_ptr(w.mn));
+        vec_st(b, 16, lb_ptr(w.mn));
+        vec_st(f.dmin(), 0, lb_ptr(w.dmin));
     }
 }
 
@@ -727,16 +735,16 @@ static void expand_nl(const uint8_t* x, wblock_nl& w) {
     for (int g = 0; g < 8; ++g) {
         vu8 u0, u1;
         nl_get(f.quants(g), u0, u1);
-        vec_st(u0, 32 * g, w.u);
-        vec_st(u1, 32 * g + 16, w.u);
+        vec_st(u0, 32 * g, lb_ptr(w.u));
+        vec_st(u1, 32 * g + 16, lb_ptr(w.u));
     }
     vf32 s[2];
     f.scales(s[0], s[1]);
     for (int h = 0; h < 2; ++h) {
-        vec_st(vec_splat(s[h], 0), 0, w.sc[4 * h]);
-        vec_st(vec_splat(s[h], 1), 0, w.sc[4 * h + 1]);
-        vec_st(vec_splat(s[h], 2), 0, w.sc[4 * h + 2]);
-        vec_st(vec_splat(s[h], 3), 0, w.sc[4 * h + 3]);
+        vec_st(vec_splat(s[h], 0), 0, lb_ptr(w.sc[4 * h]));
+        vec_st(vec_splat(s[h], 1), 0, lb_ptr(w.sc[4 * h + 1]));
+        vec_st(vec_splat(s[h], 2), 0, lb_ptr(w.sc[4 * h + 2]));
+        vec_st(vec_splat(s[h], 3), 0, lb_ptr(w.sc[4 * h + 3]));
     }
 }
 
@@ -761,15 +769,15 @@ static FORGE_PPC_INLINE vf32 block_x4_int(const wblock_int& w, const int8_t* a, 
         FORGE_LB_ROW(s3, 3)
 #    undef FORGE_LB_ROW
     }
-    vf32 v = vec_madd(vec_ctf(ppc_reduce4_i32(s0, s1, s2, s3), SHIFT), vec_ld(0, w.d),
+    vf32 v = vec_madd(vec_ctf(ppc_reduce4_i32(s0, s1, s2, s3), SHIFT), vec_ld(0, lb_ptr(w.d)),
                       vec_splats(-0.0f));
     if (MINS) {
-        const vi16 m0 = vec_ld(0, w.mn), m1 = vec_ld(16, w.mn);
+        const vi16 m0 = vec_ld(0, lb_ptr(w.mn)), m1 = vec_ld(16, lb_ptr(w.mn));
         vi32 r[4];
         for (int i = 0; i < 4; ++i)
             r[i] = vec_msum(m1, vec_ld(32 * i + 16, bs),
                             vec_msum(m0, vec_ld(32 * i, bs), vec_splats(0)));
-        v = vec_nmsub(vec_ctf(ppc_reduce4_i32(r[0], r[1], r[2], r[3]), 0), vec_ld(0, w.dmin), v);
+        v = vec_nmsub(vec_ctf(ppc_reduce4_i32(r[0], r[1], r[2], r[3]), 0), vec_ld(0, lb_ptr(w.dmin)), v);
     }
     return v;
 }

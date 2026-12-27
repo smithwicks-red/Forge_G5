@@ -361,12 +361,17 @@ inline const int g_ppc_kqx4i = ppc_env_int("FORGE_PPC_KQX4", 1, 0, 1);
 inline const int g_ppc_q32i = ppc_env_int("FORGE_PPC_Q32I", 1, 0, 1);
 // FORGE_PPC_Q32R: prefill weights of the 32-element-block formats repacked on
 // first use into the block-interleaved, 16-byte-aligned layout with fp32
-// scales (dot_q32_x4r_range). 0 = off, 1 = Q8_0 only (default), 2 = every
+// scales (dot_q32_x4r_range). 0 = off, 1 = Q8_0 only (default on 64-bit), 2 = every
 // 32-element-block format. The repack is a second copy of each covered
 // matrix (about 2.2x those bytes in total for Q8_0, more for Q4_x/Q5_x); it
 // lives until exit. 0.5B Q8_0: 384 MB extra. FORGE_PPC_Q32R_LOG=1 prints the repack totals at exit.
-inline const int g_ppc_q32r = ppc_env_int("FORGE_PPC_Q32R", 1, 0, 2);
+// 32-bit builds default to 0: a second copy of the weights does not fit a 2 GB
+// G4 (FORGE_PPC_Q32R=1 turns it back on for A/B tests).
+inline const int g_ppc_q32r = ppc_env_int("FORGE_PPC_Q32R", sizeof(void*) > 4 ? 1 : 0, 0, 2);
 inline const int g_ppc_q32r_log = ppc_env_int("FORGE_PPC_Q32R_LOG", 0, 0, 1);
+// FORGE_PPC_Q32R_RESERVE: MB of address space a repack must leave free
+// (32-bit builds only; 0 = no check).
+inline const int g_ppc_q32r_reserve = ppc_env_int("FORGE_PPC_Q32R_RESERVE", 512, 0, 2048);
 // FORGE_PPC_Q32W2=1: with repacked weights, two weight rows per pass over the
 // four activation rows (dot_q32_w2x4r_range), so each activation load feeds
 // two weight rows. Bit-identical; 0 = one row per pass (A/B only).

@@ -4,17 +4,20 @@
 //   g++-mp-16 -m64 -std=c++20 -O3 -maltivec -DUSE_ALTIVEC -DFORGE_ARCH_PPC \
 //     -Isrc -Isrc/operators -Iinclude -I/opt/local/include/LegacySupport \
 //     g5/tests/bench_kernels.cpp src/core/host_mem_pool.cpp -L/opt/local/lib -lMacportsLegacySupport
-// Reports ns and 2.3 GHz cycles per (block x 4 rows) = 1024 MACs, and the
+// Run as: bench_kernels [clock in MHz, default 2300]
+// Reports ns and cycles per (block x 4 rows) = 1024 MACs, and the
 // vmsummbm-bound floor (64 vmsummbm per 1024 MACs).
 #include "operators/cpu/arch/ppc64/kernels.h"
 #include <sys/time.h>
 #include <cstdio>
+#include <cstdlib>
 #include <random>
 #include <vector>
 #include <type_traits>
 using namespace forge::cpu;
 
 static double now() { timeval t; gettimeofday(&t, nullptr); return t.tv_sec + t.tv_usec * 1e-6; }
+static double ghz = 2.3;
 static std::mt19937 rng(1);
 static volatile float sink;
 template <typename V> static float lane0(V v) {  // vec_extract differs on Darwin GCC
@@ -30,10 +33,11 @@ static void report(const char* name, F f, double units_per_call) {
     double t0 = now(), t;
     for (;;) { for (int r = 0; r < reps; ++r) f(); t = now() - t0; if (t > 0.5) break; reps *= 2; t0 = now(); }
     const double ns = t * 1e9 / (reps * units_per_call);
-    printf("%-34s %8.1f ns  %7.1f cyc / 1024 MAC  (%.2f MAC/cyc)\n", name, ns, ns * 2.3, 1024.0 / (ns * 2.3));
+    printf("%-34s %8.1f ns  %7.1f cyc / 1024 MAC  (%.2f MAC/cyc)\n", name, ns, ns * ghz, 1024.0 / (ns * ghz));
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1) ghz = std::atof(argv[1]) * 1e-3;
     // ---- vmsummbm throughput floor: 8 independent chains, operands in registers
     {
         __vector signed char a = vec_splats((signed char)1);

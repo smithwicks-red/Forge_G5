@@ -6,22 +6,29 @@
 #   JOBS=n    tests at a time                       default: 2
 #   EXTRA=... more compiler flags
 #   GOLDEN=f  golden.bin for test_lowbit        default: from branch g5-golden
+#   BITS=32   test 32-bit code for the G4 (7450) instead of the G5       default: 64
 # One line per test; the exit code is the number of tests that failed.
 cd "$(dirname "$0")/../.." || exit 99
 B=${1:-build-g5}; [ $# -gt 0 ] && shift
 OUT=${OUT:-$B/g5-tests}; mkdir -p "$OUT" || exit 99
-F="-std=c++20 -O2 -mcpu=970 -maltivec -DUSE_ALTIVEC -DFORGE_ARCH_PPC -Isrc -Isrc/operators -Iinclude $EXTRA"
+BITS=${BITS:-64}
+if [ "$BITS" = 32 ]; then CPU=7450; else CPU=970; fi
+F="-std=c++20 -O2 -mcpu=$CPU -maltivec -DUSE_ALTIVEC -DFORGE_ARCH_PPC -Isrc -Isrc/operators -Iinclude $EXTRA"
 A="$B/libforge_infer.a $B/libforge_model.a $B/src/operators/libforge_ops.a $B/libforge_core.a"
 for a in $A; do [ -f $a ] || { echo "missing $a: build forge-cli first"; exit 99; }; done
 if [ "$(uname)" = Darwin ]; then
   P=/opt/local; RUN=
   for v in 16 15 14; do [ -x $P/bin/g++-mp-$v ] && { CXX=${CXX:-$P/bin/g++-mp-$v}; break; }; done
-  F="$F -m64 -I$P/include/LegacySupport"
+  F="$F -m$BITS -I$P/include/LegacySupport"
   LS="$A $A -L$P/lib -lMacportsLegacySupport"
   DUP=
 else
-  CXX=${CXX:-powerpc64-linux-gnu-g++}; RUN="qemu-ppc64 -cpu power7"
-  LS="-Wl,--start-group $A -Wl,--end-group -static -pthread"
+  if [ "$BITS" = 32 ]; then
+    CXX=${CXX:-powerpc-linux-gnu-g++}; RUN="qemu-ppc -cpu 7447a"; F="$F -mabi=altivec"; ATOMIC=-latomic
+  else
+    CXX=${CXX:-powerpc64-linux-gnu-g++}; RUN="qemu-ppc64 -cpu power7"; ATOMIC=
+  fi
+  LS="-Wl,--start-group $A -Wl,--end-group -static -pthread $ATOMIC"
   DUP="-Wl,--allow-multiple-definition"
 fi
 T="$*"

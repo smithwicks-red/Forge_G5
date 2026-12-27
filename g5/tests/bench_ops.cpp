@@ -6,6 +6,8 @@
 //     -Isrc -Isrc/operators -Iinclude -I/opt/local/include/LegacySupport \
 //     g5/tests/bench_ops.cpp src/core/host_mem_pool.cpp -L/opt/local/lib -lMacportsLegacySupport
 //   ./bench_ops [seconds per measurement, default 0.4] [large size in MB, default 48]
+//               [clock in MHz, default 2300] [most threads, default 2]
+// On a G4: build 32-bit with -mcpu=7450 and pass its clock and 1 thread.
 #include "operators/cpu/arch/ppc64/kernels.h"
 #include <sys/time.h>
 #include <cstdio>
@@ -55,8 +57,12 @@ static float stream_read(const uint8_t* p, size_t n, int ahead) {
 static volatile float sink;
 
 int main(int argc, char** argv) {
+    setvbuf(stdout, nullptr, _IOLBF, 0);
     if (argc > 1) secs = std::atof(argv[1]);
     const size_t big_mb = argc > 2 ? std::atoi(argv[2]) : 48;
+    const double hz = (argc > 3 ? std::atof(argv[3]) : 2300.0) * 1e6;
+    const int max_th = argc > 4 ? std::atoi(argv[4]) : 2;
+    printf("bench_ops: %d-bit, %.0f MHz, up to %d thread(s)\n", (int)sizeof(void*) * 8, hz * 1e-6, max_th);
     const int K = 2048, MMAX = 32;
     const size_t bytes = big_mb << 20;
     Buf w(bytes);
@@ -66,7 +72,7 @@ int main(int argc, char** argv) {
     for (auto& x : a) x = std::uniform_real_distribution<float>(-2, 2)(rng);
     std::vector<float> out;
 
-    for (int th = 1; th <= 2; ++th) {
+    for (int th = 1; th <= max_th; ++th) {
         set_num_threads(th);
         for (int ahead : {0, 256, 768, 1536}) {
             const double t = time_call([&] {
@@ -103,11 +109,11 @@ int main(int argc, char** argv) {
                 const int N = (int)((big ? bytes : (size_t)256 << 10) / op.row) & ~31;
                 if (big && M == 32) continue;
                 out.assign((size_t)M * N, 0.0f);
-                for (int th = 1; th <= 2; ++th) {
+                for (int th = 1; th <= max_th; ++th) {
                     set_num_threads(th);
                     const double t = time_call([&] { op.f(a.data(), w.p, out.data(), M, K, N); });
                     printf("%-5s M%-3d %s %dT  %6.2f MAC/cycle/core  %6.2f GB/s weights\n", op.name, M,
-                           big ? "RAM" : "L2 ", th, (double)M * K * N / (t * 2.3e9 * th), op.row * N / t * 1e-9);
+                           big ? "RAM" : "L2 ", th, (double)M * K * N / (t * hz * th), op.row * N / t * 1e-9);
                 }
             }
 
@@ -123,7 +129,7 @@ int main(int argc, char** argv) {
                 gdn_head_run(S + h * n * n, n, T, q.data(), k.data(), n, v.data(), n, g.data(), b.data(),
                              1, o.data(), n, 1.0f, [](int, float*, const float*, const float*, float) {});
         });
-        printf("gdn state update  1T  %6.2f cycles per 4 state values\n", t * 2.3e9 / (16.0 * T * n * n / 4));
+        printf("gdn state update  1T  %6.2f cycles per 4 state values\n", t * hz / (16.0 * T * n * n / 4));
     }
     return 0;
 }

@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <sys/mman.h>
 
 #include "cpu/common/thread_pool.h"
 #include "../../common/quant_helpers.h"
@@ -742,6 +743,7 @@ struct q32r_cache_t {
     std::map<const void*, entry> map;
     std::vector<void*> graveyard;
     double secs = 0; size_t bytes = 0; int count = 0;
+    bool full = false;
 };
 inline void q32r_log_at_exit();
 inline q32r_cache_t& q32r_cache() {
@@ -755,8 +757,8 @@ inline q32r_cache_t& q32r_cache() {
 inline void q32r_log_at_exit() {
     q32r_cache_t& c = q32r_cache();
     if (c.count)
-        std::fprintf(stderr, "[ppc] q32 repack: %d matrices, %.1f MB, %.2f s\n", c.count,
-                     c.bytes / 1048576.0, c.secs);
+        std::fprintf(stderr, "[ppc] q32 repack: %d matrices, %.1f MB, %.2f s%s\n", c.count,
+                     c.bytes / 1048576.0, c.secs, c.full ? " (stopped: address space)" : "");
 }
 
 // Fingerprint of 128-byte spans from 16 rows spread over the matrix plus the
@@ -771,6 +773,15 @@ inline uint64_t q32r_fingerprint(const uint8_t* w, size_t row_bytes, int N) {
     for (int k = 0; k < 16; ++k) mix(w + (size_t)((int64_t)N * k / 16) * row_bytes);
     mix(w + (size_t)N * row_bytes - span);
     return h;
+}
+
+inline bool q32r_headroom_ok() {
+    if (sizeof(void*) > 4 || g_ppc_q32r_reserve == 0) return true;
+    const size_t len = (size_t)g_ppc_q32r_reserve << 20;
+    void* p = mmap(nullptr, len, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (p == MAP_FAILED) return false;
+    munmap(p, len);
+    return true;
 }
 
 // The repacked rows of w (row stride *rrow bytes), built on first use; nullptr
@@ -792,13 +803,18 @@ static inline const uint8_t* q32r_get(const uint8_t* w, int K, int N, size_t* rr
             return it->second.data;
         }
     }
+    if (c.full) return nullptr;
     try {
         c.graveyard.reserve(c.graveyard.size() + 1);  // so the move below cannot throw
         const auto t0 = std::chrono::steady_clock::now();
         const size_t rb = (size_t)(nb4 / 4) * q32r_group_bytes<SHIFT>();
         // malloc + manual 128-byte alignment
         void* base = std::malloc(rb * N + 127);
-        if (base == nullptr) return nullptr;
+        if (base == nullptr || !q32r_headroom_ok()) {
+            std::free(base);
+            c.full = true;
+            return nullptr;
+        }
         uint8_t* data = reinterpret_cast<uint8_t*>(((uintptr_t)base + 127) & ~(uintptr_t)127);
         cpu::parallel_for_chunks(N, 16, [&](int n0, int n1) {
             for (int n = n0; n < n1; ++n)
