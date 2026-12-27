@@ -974,6 +974,13 @@ void TransformerEngine::init_kv_cache(const ModelConfig& cfg) {
     const int KV_MIN_SEQ_FLOOR = 4096;
 
     int kv_max_seq = cfg.max_seq_len;  // native trained length
+    // 32-bit CPU builds (a G4 has 2 GB at most): without --ctx-size, do not size
+    // the cache for the trained length. FORGE_DEFAULT_CTX overrides it (0 = trained).
+    if (sizeof(void*) == 4 && kv_cache_max_seq_len_ <= 0) {
+        const char* env = std::getenv("FORGE_DEFAULT_CTX");
+        const int dflt = env && *env ? std::atoi(env) : 2048;
+        if (dflt > 0) kv_max_seq = std::min(kv_max_seq, std::max(256, dflt));
+    }
     if (kv_cache_max_seq_len_ > 0) {
         // Explicit --ctx-size: honour it verbatim (llama.cpp semantics).
         // Exceeding the trained length is allowed so RoPE-scaled (YaRN)
@@ -1042,7 +1049,12 @@ void TransformerEngine::init_kv_cache(const ModelConfig& cfg) {
             (size_t)n_ubatch *
             ((size_t)cfg.hidden_dim + (size_t)cfg.num_heads * (size_t)cfg.head_dim) *
             sizeof(float) * 4;
-        size_t headroom = 256ull * 1024 * 1024 + activation_bytes;
+        // FORGE_KV_RESERVE_MB: the fixed margin. 256 MB covers GPU workspace; a 32-bit
+        // CPU build has none, and 256 MB would leave a 2 GB Mac at 256 tokens.
+        size_t reserve_mb = sizeof(void*) == 4 && kv_dev == DeviceType::CPU ? 64 : 256;
+        if (const char* env = std::getenv("FORGE_KV_RESERVE_MB"))
+            if (*env) reserve_mb = static_cast<size_t>(std::min(2048, std::max(0, std::atoi(env))));
+        size_t headroom = reserve_mb * 1024 * 1024 + activation_bytes;
 
         // Reserve for the draft model before sizing the KV cache.
         //

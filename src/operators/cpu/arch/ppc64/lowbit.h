@@ -552,7 +552,7 @@ static float lb_row_int(const uint8_t* row, const act_row& a, int /*groups*/) {
     const vf32 nz = vec_splats(-0.0f);
     for (int i = 0; i < a.nb; ++i) {
         const uint8_t* x = row + (size_t)i * F::kBytes;
-        if (pf) ppc_dcbt_span<F::kBytes>(x + pf);
+        if (pf) ppc_pf_head<F::kBytes>(x, pf);
         const F f(x);
         const int8_t* q = a.qs.data() + (size_t)i * 256;
         const int32_t* b = F::kBias ? a.bias.data() + (size_t)i * 64 : nullptr;
@@ -597,7 +597,7 @@ static float lb_row_nl(const uint8_t* row, const act_row& a, int groups) {
     alignas(16) uint8_t tail[F::kBytes];
     for (int i = 0; i < a.nb; ++i) {
         const uint8_t* x = row + (size_t)i * F::kBytes;
-        if (pf) ppc_dcbt_span<F::kBytes>(x + pf);
+        if (pf) ppc_pf_head<F::kBytes>(x, pf);
         const int left = groups - 8 * i;
         if (left < 8) {
             std::memset(tail, 0, sizeof(tail));
@@ -860,7 +860,7 @@ static void lb_gemm_int(const float* a, const uint8_t* w, float* out, int M, int
         act, out, M, N,
         [&](int n, int i, wblock_int& b) {
             const uint8_t* x = w + (size_t)n * row_bytes + (size_t)i * F::kBytes;
-            ppc_dcbt_span<F::kBytes>(x + 2 * F::kBytes);
+            ppc_pf_next_row<F::kBytes>(x + 2 * F::kBytes);
             expand_int<F>(x, b);
         },
         [](const wblock_int& b, const int8_t* q, const int16_t* bs) FORGE_PPC_NOSCHED {
@@ -876,7 +876,7 @@ static void lb_gemm_nl(const float* a, const uint8_t* w, float* out, int M, int 
         act, out, M, N,
         [&](int n, int i, wblock_nl& b) {
             const uint8_t* x = w + (size_t)n * row_bytes + (size_t)i * F::kBytes;
-            ppc_dcbt_span<F::kBytes>(x + 2 * F::kBytes);
+            ppc_pf_next_row<F::kBytes>(x + 2 * F::kBytes);
             const size_t left = row_bytes - (size_t)i * F::kBytes;
             alignas(16) uint8_t tail[F::kBytes];
             if (left < (size_t)F::kBytes) {

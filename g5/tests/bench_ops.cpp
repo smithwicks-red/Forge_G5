@@ -7,11 +7,14 @@
 //     g5/tests/bench_ops.cpp src/core/host_mem_pool.cpp -L/opt/local/lib -lMacportsLegacySupport
 //   ./bench_ops [seconds per measurement, default 0.4] [large size in MB, default 48]
 //               [clock in MHz, default 2300] [most threads, default 2]
+//               [format] [rows M] [ram|l2]: only that measurement, as one line
+//               "GB/s <n> MAC/cycle <n>", for sweeps over the environment switches
 // On a G4: build 32-bit with -mcpu=7450 and pass its clock and 1 thread.
 #include "operators/cpu/arch/ppc64/kernels.h"
 #include <sys/time.h>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <vector>
 using namespace forge::cpu;
@@ -62,7 +65,10 @@ int main(int argc, char** argv) {
     const size_t big_mb = argc > 2 ? std::atoi(argv[2]) : 48;
     const double hz = (argc > 3 ? std::atof(argv[3]) : 2300.0) * 1e6;
     const int max_th = argc > 4 ? std::atoi(argv[4]) : 2;
-    printf("bench_ops: %d-bit, %.0f MHz, up to %d thread(s)\n", (int)sizeof(void*) * 8, hz * 1e-6, max_th);
+    const char* only = argc > 5 ? argv[5] : nullptr;
+    const int only_m = argc > 6 ? std::atoi(argv[6]) : 1;
+    const int only_big = argc > 7 && argv[7][0] == 'r';
+    if (!only) printf("bench_ops: %d-bit, %.0f MHz, up to %d thread(s)\n", (int)sizeof(void*) * 8, hz * 1e-6, max_th);
     const int K = 2048, MMAX = 32;
     const size_t bytes = big_mb << 20;
     Buf w(bytes);
@@ -72,7 +78,7 @@ int main(int argc, char** argv) {
     for (auto& x : a) x = std::uniform_real_distribution<float>(-2, 2)(rng);
     std::vector<float> out;
 
-    for (int th = 1; th <= max_th; ++th) {
+    for (int th = 1; !only && th <= max_th; ++th) {
         set_num_threads(th);
         for (int ahead : {0, 256, 768, 1536}) {
             const double t = time_call([&] {
@@ -105,13 +111,18 @@ int main(int argc, char** argv) {
     for (const Op& op : ops)
         for (int M : {1, 4, 32})
             for (int big = 0; big < 2; ++big) {
+                if (only && (std::strcmp(op.name, only) || M != only_m || big != only_big)) continue;
                 // 256 KB of weights per call stays in L2; the large case walks all of RAM's buffer.
                 const int N = (int)((big ? bytes : (size_t)256 << 10) / op.row) & ~31;
-                if (big && M == 32) continue;
+                if (big && M == 32 && !only) continue;
                 out.assign((size_t)M * N, 0.0f);
                 for (int th = 1; th <= max_th; ++th) {
                     set_num_threads(th);
                     const double t = time_call([&] { op.f(a.data(), w.p, out.data(), M, K, N); });
+                    if (only) {
+                        printf("GB/s %.4f MAC/cycle %.3f\n", op.row * N / t * 1e-9, (double)M * K * N / (t * hz * th));
+                        return 0;
+                    }
                     printf("%-5s M%-3d %s %dT  %6.2f MAC/cycle/core  %6.2f GB/s weights\n", op.name, M,
                            big ? "RAM" : "L2 ", th, (double)M * K * N / (t * hz * th), op.row * N / t * 1e-9);
                 }

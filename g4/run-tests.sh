@@ -1,10 +1,12 @@
 #!/bin/sh
 # Benchmarks for the PowerBook G4. Everything goes into one log on the Desktop.
-#   ./run-tests.sh                     memory and kernel tests, no model
+#   ./run-tests.sh                     memory and kernel tests, then tuning, no model
 #   ./run-tests.sh /path/model.gguf    the same, then timed runs of the model
 # Options, as in  RUNS=1 ./run-tests.sh model.gguf :
 #   RUNS=n    rounds of model runs (default 3)     TOKENS=n  words per run (default 32)
 #   ONLY=model  skip the memory and kernel tests   FORCE=1   run at a reduced clock
+# Tuning tries the prefetch and tile settings on this machine and saves the best in
+# tuned.env next to this script. forge-cli uses it. Delete the file to undo that.
 # Safe to stop with Ctrl-C: the log keeps everything so far.
 D=$(cd "$(dirname "$0")" && pwd)
 case "$(sw_vers -productVersion)" in 10.4*) V=10.4 ;; *) V=10.5 ;; esac
@@ -28,7 +30,7 @@ LOG="$OUT/forge-g4-results-$(date +%Y%m%d-%H%M%S).txt"
 say() { echo "$@" | tee -a "$LOG"; }
 
 {
-  echo "Forge G4 test build 2, log format 1"
+  echo "Forge G4 test build 3, log format 2"
   date
   echo "== system"
   sw_vers
@@ -48,6 +50,52 @@ if [ "$ONLY" != model ]; then
   "$B/bench_mem" 64 3 2>&1 | tee -a "$LOG"
   say "== B. kernels (a few minutes)"
   "$B/bench_ops" 0.4 48 "$MHZ" 1 2>&1 | tee -a "$LOG"
+
+  say "== T. tuning (several minutes)"
+  # rate <format> <rows> <ram|l2> <column> <settings>: best of three
+  rate() {
+    F=$1; M=$2; W=$3; C=$4; shift 4
+    for k in 1 2 3; do env "$@" "$B/bench_ops" 0.3 48 "$MHZ" 1 $F $M $W; done 2>/dev/null |
+      awk -v c=$C '$c+0 > b {b = $c+0} END {printf "%.4f\n", b}'
+  }
+  better() { awk -v a="$1" -v b="$2" -v f="$3" 'BEGIN {exit !(a > b * f)}'; }
+  # Decode: weights from RAM, one row. GB/s, higher is better.
+  G5="FORGE_PPC_LINE=128 FORGE_PPC_PF=768 FORGE_PPC_TLB=0"
+  V5=$(rate q4_K 1 ram 2 $G5)
+  say "T decode q4_K  $V5 GB/s  $G5  (the G5 pattern)"
+  BEST="FORGE_PPC_LINE=32 FORGE_PPC_TLB=1 FORGE_PPC_PF=256"; VB=0; PB=256
+  for pf in 256 96 128 192 320 384 512 768; do
+    S="FORGE_PPC_LINE=32 FORGE_PPC_TLB=1 FORGE_PPC_PF=$pf"
+    X=$(rate q4_K 1 ram 2 $S); say "T decode q4_K  $X GB/s  $S"
+    # Change the default only for a gain of 2% or more.
+    if better $X $VB 1.02; then BEST=$S; VB=$X; PB=$pf; fi
+  done
+  for S in "FORGE_PPC_LINE=32 FORGE_PPC_TLB=0 FORGE_PPC_PF=$PB" "FORGE_PPC_LINE=32 FORGE_PPC_TLB=2 FORGE_PPC_PF=$PB" \
+           "FORGE_PPC_DST=1 FORGE_PPC_PF=128" "FORGE_PPC_DST=1 FORGE_PPC_PF=256" "FORGE_PPC_DST=1 FORGE_PPC_PF=512" \
+           "FORGE_PPC_DST=2 FORGE_PPC_PF=128" "FORGE_PPC_DST=2 FORGE_PPC_PF=256" "FORGE_PPC_DST=2 FORGE_PPC_PF=512" \
+           "FORGE_PPC_PF=0"; do
+    X=$(rate q4_K 1 ram 2 $S); say "T decode q4_K  $X GB/s  $S"
+    if better $X $VB 1.02; then BEST=$S; VB=$X; fi
+  done
+  if better $V5 $VB 1.02; then BEST=$G5; VB=$V5; fi
+  say "T decode q6_K  $(rate q6_K 1 ram 2 $G5) GB/s with the G5 pattern, $(rate q6_K 1 ram 2 $BEST) with the best for q4_K"
+  # Prompt reading: weights in the L2, 32 rows. MAC per cycle, higher is better.
+  VP=$(rate q4_K 32 l2 4 FORGE_PPC_KQU=0)
+  say "T prefill q4_K $VP MAC/cycle  FORGE_PPC_KQU=0  (the old kernel)"
+  PBEST="FORGE_PPC_KQU=0"
+  for S in "FORGE_PPC_UNT=12 FORGE_PPC_UCB=4" "FORGE_PPC_UNT=8 FORGE_PPC_UCB=4" "FORGE_PPC_UNT=16 FORGE_PPC_UCB=4" \
+           "FORGE_PPC_UNT=24 FORGE_PPC_UCB=2" "FORGE_PPC_UNT=6 FORGE_PPC_UCB=8" "FORGE_PPC_UNT=32 FORGE_PPC_UCB=8"; do
+    X=$(rate q4_K 32 l2 4 FORGE_PPC_KQU=1 $S); say "T prefill q4_K $X MAC/cycle  FORGE_PPC_KQU=1 $S"
+    if better $X $VP 1.02; then PBEST="FORGE_PPC_KQU=1 $S"; VP=$X; fi
+  done
+  say "T prefill q6_K $(rate q6_K 32 l2 4 FORGE_PPC_KQU=0) MAC/cycle with the old kernel, $(rate q6_K 32 l2 4 $PBEST) with the best for q4_K"
+  if better $VB 0 1; then
+    for x in $BEST $PBEST; do echo $x; done > "$D/tuned.env"
+    say "T best: $BEST $PBEST"
+    say "T saved in $D/tuned.env"
+  else
+    say "T tuning failed; keeping the built-in settings"
+  fi
 fi
 
 if [ -n "$MODEL" ]; then
@@ -69,20 +117,21 @@ if [ -n "$MODEL" ]; then
     [ $RC = 0 ] || echo "   failed with exit code $RC (kept in the log)"
     rm -f "$LOG.run"
   }
+  TUNED=$(cat "$D/tuned.env" 2>/dev/null | tr '\n' ' ')
+  say "tuned settings: ${TUNED:-none, using the built-in ones}"
+  OLDSET="FORGE_PPC_LINE=128 FORGE_PPC_PF=768 FORGE_PPC_TLB=0 FORGE_PPC_KQU=0 FORGE_PPC_L2KB=576"
   run() {
     case $1 in
       1) [ -n "$OLD" ] && one "baseline, test build 1" "$OLD" "A=1" ;;
-      2) one "build 2" "$B/forge-cli" "FORGE_PPC_Q32R=0" ;;
-      3) one "build 2, no prefetch" "$B/forge-cli" "FORGE_PPC_PF=0" ;;
-      4) one "build 2, prefetch 256" "$B/forge-cli" "FORGE_PPC_PF=256" ;;
-      5) one "build 2, L1-blocked prefill" "$B/forge-cli" "FORGE_PPC_KQORD=1 FORGE_PPC_NT=16 FORGE_PPC_KB=4" ;;
-      6) one "build 2, speculation" "$B/forge-cli" "A=1" "--spec --spec-draft 3 --spec-stats" ;;
+      2) one "build 3 with the G5 settings" "$B/forge-cli" "$OLDSET" ;;
+      3) one "build 3, tuned" "$B/forge-cli" "A=1 $TUNED" ;;
+      4) one "build 3, tuned, speculation" "$B/forge-cli" "A=1 $TUNED" "--spec --spec-draft 3 --spec-stats" ;;
     esac
   }
   R=1
   while [ $R -le "$RUNS" ]; do
     # Every other round runs backwards, so heat and drift even out.
-    if [ $((R % 2)) = 1 ]; then ORDER="1 2 3 4 5 6"; else ORDER="6 5 4 3 2 1"; fi
+    if [ $((R % 2)) = 1 ]; then ORDER="1 2 3 4"; else ORDER="4 3 2 1"; fi
     for i in $ORDER; do run $i; done
     R=$((R + 1))
   done

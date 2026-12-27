@@ -23,12 +23,36 @@ kernels and switches it inherits.
 - **`g4/leopard_compat.h`:** stand-ins for `posix_memalign` and `strnlen`, which
   Leopard and Tiger lack.
 
+## G4 speed work
+
+All of it is **predicted to help, not yet timed**. None of it changes results:
+output is bit-identical with every switch setting. 64-bit (G5) builds keep their
+old defaults.
+
+| Switch | Default on a G4 | What it does |
+| --- | --- | --- |
+| `FORGE_PPC_LINE` | 32 | Prefetch every 32-byte cache line once. 128 = the G5 pattern, which skips more than half of a G4's lines. |
+| `FORGE_PPC_PF` | 256 | Prefetch distance in bytes (768 on the G5; a G4 can only have five misses waiting). |
+| `FORGE_PPC_TLB` | 1 | The chip drops a prefetch to a page whose address it has not looked up. Look the next page up first: 1 = one-line `dst`, 2 = a load, 0 = off. |
+| `FORGE_PPC_DST` | 0 | 1 or 2: `dst` / `dstt` hardware streams instead of `dcbt`. |
+| `FORGE_PPC_KQU` | 1 | Prompt reading for Q4_K, Q5_K and Q6_K: unpack each weight tile once, then run all prompt rows against it. For `FORGE_PPC_KQU_MIN` (8) or more rows. |
+| `FORGE_PPC_UNT`, `FORGE_PPC_UCB` | 12, 4 | Size of that tile: weight rows x blocks. |
+| `FORGE_PPC_L2KB` | 384 | L2 space a prompt tile may fill (576 on the G5). |
+| `FORGE_DEFAULT_CTX` | 2048 | Context when `-c` is not given, on 32-bit builds. 0 = the model's own length. |
+| `FORGE_KV_RESERVE_MB` | 64 | Memory held back when sizing the context (256 elsewhere). The old value left a 2 GB Mac with 256 tokens. |
+
+`g4/tests/cycle_model.py` estimates cycles for a compiled loop. For 1024
+multiply-adds of prompt reading, with all data in the L1: Q4_K 175 -> 116,
+Q5_K 208 -> 116, Q6_K 249 -> 128. It is a model, not a measurement.
+
 ## Test in the emulator
 
     # after a powerpc-linux-gnu build of forge-cli in BUILD
     BITS=32 g5/tests/run.sh BUILD
 
-All 16 kernel tests pass.
+All 16 kernel tests pass. `g4/tests/test_g4.cpp` checks the G4 paths, with every
+matrix ending at an unreadable page. `g4/tests/run-switches.sh` repeats a test
+under every switch setting.
 
 ## Build for the Mac (on Linux)
 
@@ -44,10 +68,12 @@ All 16 kernel tests pass.
 
 ## Measure on the Mac
 
-`run-tests.sh` runs everything and writes one log to the Desktop.
+`run-tests.sh` runs everything and writes one log to the Desktop. It also tries the
+switch settings on the machine and saves the best in `tuned.env`, which the
+`forge-cli` launcher then uses.
 
 - `g4/tests/bench_mem.cpp`: clock (A0), memory latency (A1), weight streaming
   with different prefetch methods and distances (A2), and whether the L2 fetches
-  the other half of its 64-byte lines (A3). **A2 decides how prefetch is rewritten.**
+  the other half of its 64-byte lines (A3). A2 compares prefetch methods.
 - `g5/tests/bench_ops.cpp`: whole weight operations. Takes the clock in MHz and
   the thread count: `bench_ops 0.4 48 1667 1`.

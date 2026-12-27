@@ -332,7 +332,15 @@ static inline int ppc_env_int(const char* name, int dflt, int lo, int hi) {
 }
 // Read once at program start (C++17 inline variables), so the hot loops see a
 // plain load rather than a call plus a guarded static.
-inline const int g_ppc_pf_bytes = ppc_env_int("FORGE_PPC_PF", 768, 0, 8192);
+// FORGE_PPC_G4: 32-bit builds are tuned for the PowerPC 7450 family (32-byte cache
+// lines, 512 KB L2, five outstanding misses, no hardware streams). 64-bit
+// builds keep the 970 code paths and defaults.
+#if defined(__powerpc64__) || defined(__ppc64__) || defined(__LITTLE_ENDIAN__)
+#    define FORGE_PPC_G4 0
+#else
+#    define FORGE_PPC_G4 1
+#endif
+inline const int g_ppc_pf_bytes = ppc_env_int("FORGE_PPC_PF", FORGE_PPC_G4 ? 256 : 768, 0, 8192);
 inline const int g_ppc_gemv_rows = ppc_env_int("FORGE_PPC_ROWS", 1, 1, 2);
 // FORGE_PPC_X4=0 turns off the 4-row prefill microkernels (A/B only).
 inline const int g_ppc_prefill_x4 = ppc_env_int("FORGE_PPC_X4", 1, 0, 1);
@@ -383,9 +391,12 @@ inline const int g_ppc_mt = ppc_env_int("FORGE_PPC_MT", 0, 0, 256);
 inline const int g_ppc_nt = ppc_env_int("FORGE_PPC_NT", 32, 1, 64);
 // M tile for K-element activation rows of act_bytes each and a weight tile of
 // tile_bytes: a multiple of 4 in [32, 256], or FORGE_PPC_MT (rounded to 4).
+// FORGE_PPC_L2KB: KB of L2 a prefill tile may fill. 384 is three quarters of the
+// 7447A's 512 KB (random replacement: a fuller tile evicts itself).
+inline const int g_ppc_l2kb = ppc_env_int("FORGE_PPC_L2KB", FORGE_PPC_G4 ? 384 : 576, 64, 8192);
 static inline int ppc_auto_mt(size_t act_bytes, size_t tile_bytes) {
     if (g_ppc_mt > 0) return g_ppc_mt < 4 ? 4 : g_ppc_mt & ~3;
-    const size_t budget = (size_t)576 << 10;
+    const size_t budget = (size_t)g_ppc_l2kb << 10;
     const size_t room = tile_bytes < budget ? budget - tile_bytes : 0;
     const size_t mt = room / (act_bytes ? act_bytes : 1) & ~size_t(3);
     return mt < 32 ? 32 : mt > 256 ? 256 : (int)mt;
@@ -432,6 +443,111 @@ static FORGE_PPC_INLINE void ppc_stream_ahead(const uint8_t* p, int pfs) {
     const uintptr_t end = (uintptr_t)p + pfs + STEP;
     if (__builtin_expect((end & 4095) < (uintptr_t)STEP, 0)) ppc_dcbt_stream(end & ~(uintptr_t)4095);
 }
+
+// ---------------------------------------------------------------------------
+// Weight prefetch for a sequential sweep in blocks of STEP bytes.
+//   ppc_pf_head<STEP, SPAN>(x, pf)       once at the start of block x
+//   ppc_pf_part<STEP, I, OF>(x, pf)      I = 1..OF-1, spread through the block
+// 64-bit builds: head is ppc_dcbt_span<SPAN>(x + pf), parts are empty.
+// G4 (none of these change results):
+//   FORGE_PPC_LINE  32 (default) touches every 32-byte line once; 128 = the 970 pattern
+//   FORGE_PPC_TLB   a dcbt to a page missing from the TLB is dropped, so prime the
+//                   next page first: 1 (default) one-line dst, 2 a load, 0 off
+//   FORGE_PPC_DST   1 = a dst stream over the next FORGE_PPC_PF bytes instead of
+//                   dcbt, 2 = dstt (L1 only, transient), 0 (default) off
+// ---------------------------------------------------------------------------
+#if FORGE_PPC_G4
+inline const int g_ppc_line = ppc_env_int("FORGE_PPC_LINE", 32, 32, 128);
+inline const int g_ppc_tlb = ppc_env_int("FORGE_PPC_TLB", 1, 0, 2);
+inline const int g_ppc_dst = ppc_env_int("FORGE_PPC_DST", 0, 0, 2);
+// The weights being read. FORGE_PPC_TLB=2 only loads from pages inside it.
+struct ppc_weight_range {
+    const uint8_t* lo = nullptr;
+    const uint8_t* hi = nullptr;
+};
+inline ppc_weight_range g_ppc_weights;
+struct ppc_weights_scope {
+    ppc_weights_scope(const uint8_t* w, size_t n) { g_ppc_weights = {w, w + n}; }
+    ~ppc_weights_scope() {
+        g_ppc_weights = {};
+        if (g_ppc_dst) __asm__ volatile("dss 0\n\tdss 1");
+    }
+    ppc_weights_scope(const ppc_weights_scope&) = delete;
+    ppc_weights_scope& operator=(const ppc_weights_scope&) = delete;
+};
+static FORGE_PPC_INLINE void ppc_touch(const uint8_t* p, long off) {
+    __asm__ volatile("dcbt %0,%1" : : "b"(p), "r"(off));
+}
+// dst control word: 32-byte units, n of them, one after another.
+static constexpr int ppc_dst_ctl(int n) { return (2 << 24) | (n << 16) | 32; }
+template <int STEP>
+static FORGE_PPC_INLINE void ppc_prime_page(const uint8_t* x, int pf) {
+    // Early enough for the table walk, and before the touches get there.
+    const int lead = pf + 256 > 512 ? pf + 256 : 512;
+    const uintptr_t next = (uintptr_t)x + lead + STEP;
+    if (__builtin_expect((next & 4095) >= (uintptr_t)STEP, 1)) return;
+    const uint8_t* page = reinterpret_cast<const uint8_t*>(next & ~(uintptr_t)4095);
+    if (g_ppc_tlb == 1) {
+        __asm__ volatile("dst %0,%1,1" : : "b"(page), "r"(ppc_dst_ctl(1)));
+    } else if (g_ppc_tlb == 2 && page >= g_ppc_weights.lo && page < g_ppc_weights.hi) {
+        unsigned int t;
+        __asm__ volatile("lbz %0,0(%1)" : "=r"(t) : "b"(page));
+    }
+}
+template <int STEP, int I, int OF>
+static FORGE_PPC_INLINE void ppc_touch_part(const uint8_t* x, int pf) {
+    constexpr int lines = (STEP + 31) / 32;
+#    pragma GCC unroll 16
+    for (int l = lines * I / OF; l < lines * (I + 1) / OF; ++l) ppc_touch(x + 32 * l, pf);
+}
+#else
+struct ppc_weights_scope {
+    ppc_weights_scope(const uint8_t*, size_t) {}
+};
+#endif
+template <int STEP, int SPAN = STEP, int OF = 1>
+static FORGE_PPC_INLINE void ppc_pf_head(const uint8_t* x, int pf) {
+#if FORGE_PPC_G4
+    if (__builtin_expect(g_ppc_dst != 0, 0)) {
+        const int n = (pf + STEP + 31) / 32, ctl = ppc_dst_ctl(n > 255 ? 255 : n);
+        if (g_ppc_dst == 2) __asm__ volatile("dstt %0,%1,0" : : "b"(x), "r"(ctl));
+        else __asm__ volatile("dst %0,%1,0" : : "b"(x), "r"(ctl));
+        return;
+    }
+    if (g_ppc_tlb) ppc_prime_page<STEP>(x, pf);
+    if (g_ppc_line == 32) {
+        ppc_touch_part<STEP, 0, OF>(x, pf);
+        return;
+    }
+#endif
+    ppc_dcbt_span<SPAN>(x + pf);
+}
+template <int STEP, int I, int OF>
+static FORGE_PPC_INLINE void ppc_pf_part(const uint8_t* x, int pf) {
+#if FORGE_PPC_G4
+    if (g_ppc_line == 32 && !g_ppc_dst) ppc_touch_part<STEP, I, OF>(x, pf);
+#else
+    (void)x;
+    (void)pf;
+#endif
+}
+// Touch one block of STEP bytes at p (not a sequential sweep).
+template <int STEP>
+static FORGE_PPC_INLINE void ppc_pf_next_row(const uint8_t* p) {
+#if FORGE_PPC_G4
+    ppc_touch_part<STEP, 0, 1>(p, 0);
+#else
+    ppc_dcbt_span<STEP>(p);
+#endif
+}
+// FORGE_PPC_KQU=1: K-quant prefill unpacks each weight tile once and runs every
+// prompt row against it (kqu_tiled in gemm.h); bit-identical to KQS. For
+// FORGE_PPC_KQU_MIN or more rows. Tile: FORGE_PPC_UNT weight rows x
+// FORGE_PPC_UCB blocks, which with four activation rows should fit the L1.
+inline const int g_ppc_kqu = ppc_env_int("FORGE_PPC_KQU", FORGE_PPC_G4, 0, 1);
+inline const int g_ppc_kqu_min = ppc_env_int("FORGE_PPC_KQU_MIN", 8, 2, 4096);
+inline const int g_ppc_unt = ppc_env_int("FORGE_PPC_UNT", 12, 1, 64);
+inline const int g_ppc_ucb = ppc_env_int("FORGE_PPC_UCB", 4, 1, 32);
 
 }  // namespace cpu
 }  // namespace forge

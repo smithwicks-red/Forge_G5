@@ -426,7 +426,7 @@ static FORGE_PPC_INLINE void dot_q32_row_vepi_st(const uint8_t* blk, const activ
     __vector float acc1 = vec_splats(0.0f);
     int i = 0;
     for (; i + 4 <= nb; i += 4, blk += 4 * BB, qa += 128) {
-        if (pf) ppc_dcbt_span<4 * BB>(blk + pf);
+        if (pf) ppc_pf_head<4 * BB>(blk, pf);
         if (pfs) ppc_stream_ahead<4 * BB>(blk, pfs);
         const __vector signed int t = ppc_reduce4_i32(body(blk, qa), body(blk + BB, qa + 32),
                                                       body(blk + 2 * BB, qa + 64),
@@ -549,7 +549,7 @@ static FORGE_PPC_INLINE void dot_q32_row_x4_vepi(const uint8_t* blk,
     for (int k = 0; k < 4; ++k) acc0[k] = acc1[k] = vec_splats(0.0f);
     int i = 0;
     for (; i + 4 <= nb; i += 4, blk += 4 * BB) {
-        if (pf) ppc_dcbt_span<4 * BB>(blk + pf);
+        if (pf) ppc_pf_head<4 * BB>(blk, pf);
         __vector unsigned char w[8];
         for (int k = 0; k < 4; ++k) Body::u(blk + k * BB, w[2 * k], w[2 * k + 1]);
         const __vector float dw = ppc_half4_to_f32(blk, blk + BB, blk + 2 * BB, blk + 3 * BB);
