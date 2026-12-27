@@ -8,7 +8,10 @@ set -e
 cd "$(dirname "$0")/.."
 BUILD=${1:?build dir}; OUT=${2:?output dir}
 : "${G4_CROSS:?}" "${G4_SDK:?}" "${G4_MIN:?}"; export G4_CROSS G4_SDK G4_MIN
-LINK="-static-libgcc -static-libstdc++"
+mkdir -p "$BUILD" "$OUT"
+CLOCK=$(cd "$BUILD" && pwd)/mac_clock.o
+"${G4_CROSS}g++" -std=c++20 -O2 -mcpu=7450 -mmacosx-version-min="$G4_MIN" -c g4/mac_clock.cpp -o "$CLOCK"
+LINK="-static-libgcc -static-libstdc++ $CLOCK"
 cmake -S . -B "$BUILD" -DCMAKE_TOOLCHAIN_FILE="$PWD/g4/cross.cmake" -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CXX_FLAGS="-mcpu=7450 -include $PWD/g4/leopard_compat.h" -DCMAKE_EXE_LINKER_FLAGS="$LINK" \
   -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF -DFORGE_CPU_FEATURES=ALTIVEC -DFORGE_NATIVE_BUILD=OFF \
@@ -20,4 +23,6 @@ X="${G4_CROSS}g++ -std=c++20 -O3 -mcpu=7450 -maltivec -mmacosx-version-min=$G4_M
 $X g4/tests/bench_mem.cpp -o "$OUT/bench_mem"
 L=$(find "$BUILD" -name '*.a')
 $X -DUSE_ALTIVEC -DFORGE_ARCH_PPC -Isrc -Isrc/operators -Iinclude g5/tests/bench_ops.cpp $L $L $L -latomic -o "$OUT/bench_ops"
+$X -DUSE_ALTIVEC -DFORGE_ARCH_PPC -Isrc -Isrc/operators -Iinclude g4/tests/bench_kqu.cpp $L $L $L -latomic -o "$OUT/bench_kqu"
+$X -DUSE_ALTIVEC -DFORGE_ARCH_PPC -Isrc -Isrc/operators -Iinclude g4/tests/bench_prompt.cpp $L $L $L -latomic -o "$OUT/bench_prompt"
 cp "$BUILD/forge-cli" "$OUT/"

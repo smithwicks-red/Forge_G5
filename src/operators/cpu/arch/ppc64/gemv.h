@@ -3,6 +3,7 @@
 // All functions compute out = a * w^T, where a is [M, K] and w is [N, K].
 
 #include "ppc_simd.h"
+#include "scratch.h"
 #include <cstdint>
 #include <cstring>
 #include <cmath>
@@ -106,9 +107,9 @@ static inline void gemv_fp32_transB_vsx(const float* a, const float* b,
 // per-block quant sums.
 struct activations_q8_32 {
     int nb;
-    scratch_vec<int8_t> qs;  // nb * 32, host pool allocations are 64-byte aligned
-    scratch_vec<float> d;
-    scratch_vec<int> sum;
+    raw_scratch<int8_t> qs;  // nb * 32, host pool allocations are 64-byte aligned
+    raw_scratch<float> d;
+    raw_scratch<int> sum;
 
     activations_q8_32(const float* a, int K)
         : nb(K / 32), qs((size_t)(K / 32) * 32), d(K / 32), sum(K / 32) {
@@ -123,7 +124,7 @@ struct activations_q8_32 {
 
     // quantize_row_q8_0_act (scalar), then the per-block sums.
     void quantize_scalar(const float* a) {
-        scratch_vec<block_q8_0_act> blocks(nb);
+        raw_scratch<block_q8_0_act> blocks(nb);
         quantize_row_q8_0_act(a, blocks.data(), nb * 32);
         for (int i = 0; i < nb; ++i) {
             std::memcpy(qs.data() + (size_t)i * 32, blocks[i].qs, 32);
@@ -154,7 +155,7 @@ struct activations_q8_32 {
         // Pass 1: |x| max per block, as an unsigned max of the sign-cleared bit
         // patterns (order-preserving for non-negative floats, and blind to
         // VSCR[NJ], which would flush denormals in vmaxfp).
-        scratch_vec<float> am((size_t)nb * 4), rid(nb);
+        raw_scratch<float> am((size_t)nb * 4), rid(nb);
         for (int i = 0; i < nb; ++i) {
             const float* p = a + (size_t)i * 32;
             vu m0 = vec_and((vu)ppc_load(p), sm), m1 = vec_and((vu)ppc_load(p + 4), sm);
@@ -967,7 +968,7 @@ static inline void gemm_q32_panel(const float* a, const uint8_t* w, const uint8_
                                   float* out, int M, int K, int N) {
     const int nb = K / 32, nb4 = nb & ~3, ng = nb4 / 4, np = (M + 3) / 4;
     const size_t row_bytes = (size_t)nb * BB, pbytes = (size_t)ng * Q32_PANEL_GROUP;
-    scratch_vec<uint8_t> pan((size_t)np * pbytes);
+    raw_scratch<uint8_t> pan((size_t)np * pbytes);
     std::vector<std::unique_ptr<activations_q8_32>> q8(M);
     cpu::parallel_for_chunks(np, 1, [&](int p0, int p1) {
         for (int p = p0; p < p1; ++p) {
@@ -982,12 +983,15 @@ static inline void gemm_q32_panel(const float* a, const uint8_t* w, const uint8_
                 for (int r = 0; r < 4 && 4 * p + r < M; ++r) q8[4 * p + r].reset();
         }
     });
-    const int NT = g_ppc_nt, CB = g_ppc_kb;  // weight rows, block groups
+    // Without repacked rows (wr null, FORGE_PPC_Q32T) each tile is unpacked just before use.
+    const bool own = wr == nullptr;
+    const int NT = own ? g_ppc_unt : g_ppc_nt, CB = own ? 2 * g_ppc_ucb : g_ppc_kb;  // weight rows, block groups
     // Panels per tile. A tile walks K in chunks, so the weight tile is only
     // NT rows x CB groups; the activations of the whole tile must stay in L2.
     const int MT = ppc_auto_mt(pbytes / 4, (size_t)NT * CB * 144) / 4;
     cpu::parallel_for_chunks(N, NT, [&](int n0, int n1) {
         std::unique_ptr<__vector float[]> buf(new __vector float[(size_t)4 * MT * NT]);
+        raw_scratch<uint8_t> tile(own ? (size_t)NT * CB * 144 : 0);
         for (int nt = n0; nt < n1; nt += NT) {
             const int nt1 = nt + NT < n1 ? nt + NT : n1, nw = nt1 - nt;
             for (int pt = 0; pt < np; pt += MT) {
@@ -995,16 +999,25 @@ static inline void gemm_q32_panel(const float* a, const uint8_t* w, const uint8_
                 for (int k = 0; k < (pt1 - pt) * nw * 4; ++k) buf[k] = vec_splats(0.0f);
                 for (int g = 0; g < ng; g += CB) {
                     const int cg = g + CB < ng ? CB : ng - g;
+                    if (own)
+                        for (int n = nt; n < nt1; ++n) {
+                            const uint8_t* r = w + (size_t)n * row_bytes + (size_t)g * 4 * BB;
+                            if (n + 1 < nt1 && g_ppc_pf_bytes)
+                                for (int b = 0; b < cg * 4 * BB; b += 32) __builtin_prefetch(r + row_bytes + b);
+                            q32r_pack_row<BB, SHIFT, Body>(r, 4 * cg, tile.data() + (size_t)(n - nt) * CB * 144);
+                        }
+                    const uint8_t* const w0 = own ? tile.data() : wr + (size_t)nt * rrow + (size_t)g * 144;
+                    const size_t ws = own ? (size_t)CB * 144 : rrow;
                     for (int p = pt; p < pt1; ++p) {
                         const uint8_t* pp = pan.data() + (size_t)p * pbytes + (size_t)g * Q32_PANEL_GROUP;
                         __vector float* A = buf.get() + (size_t)(p - pt) * nw * 4;
                         int n = nt;
                         for (; n + 2 <= nt1; n += 2, A += 8) {
-                            const uint8_t* g0 = wr + (size_t)n * rrow + (size_t)g * 144;
-                            q32_panel_kernel<true>(g0, g0 + rrow, pp, cg, A);
+                            const uint8_t* g0 = w0 + (size_t)(n - nt) * ws;
+                            q32_panel_kernel<true>(g0, g0 + ws, pp, cg, A);
                         }
                         if (n < nt1) {
-                            const uint8_t* g0 = wr + (size_t)n * rrow + (size_t)g * 144;
+                            const uint8_t* g0 = w0 + (size_t)(n - nt) * ws;
                             q32_panel_kernel<false>(g0, g0, pp, cg, A);
                         }
                     }
@@ -1178,7 +1191,8 @@ static inline void gemv_q32_transB_ppc(const float* a, const uint8_t* w, float* 
     // interleaved kernels; bit-identical to them.
     size_t rrow = 0;
     const uint8_t* wr = (inter && X4rRange != nullptr && RGet != nullptr) ? RGet(w, K, N, &rrow) : nullptr;
-    if (wr != nullptr && Panel != nullptr && g_ppc_q32p && g_ppc_q32w2) {
+    if (Panel != nullptr && inter && g_ppc_q32p && g_ppc_q32w2 &&
+        (wr != nullptr || (g_ppc_q32t && M >= g_ppc_kqu_min && K >= 128))) {
         Panel(a, w, wr, rrow, out, M, K, N);
         return;
     }

@@ -18,7 +18,7 @@ int main() {
     struct Case { const char* name; Fn f; int per, bb; std::vector<int> half; };
     const Case cases[] = {{"q4_K", gemm_q4_K_vsx, 256, 144, {0, 2}}, {"q5_K", gemm_q5_K_vsx, 256, 176, {0, 2}},
                           {"q6_K", gemm_q6_K_vsx, 256, 210, {208}},  {"q8_0", gemv_q8_0_transB_vsx, 32, 34, {0}},
-                          {"q4_0", gemv_q4_0_transB_vsx, 32, 18, {0}}};
+                          {"q4_0", gemv_q4_0_transB_vsx, 32, 18, {0}}, {"q5_0", gemv_q5_0_transB_vsx, 32, 22, {0}}};
     int bad = 0;
     for (const Case& c : cases) {
         const bool kq = c.per == 256;

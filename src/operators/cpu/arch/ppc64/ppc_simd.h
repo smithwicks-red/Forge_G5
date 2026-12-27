@@ -545,6 +545,16 @@ static FORGE_PPC_INLINE void ppc_pf_next_row(const uint8_t* p) {
 // FORGE_PPC_KQU_MIN or more rows. Tile: FORGE_PPC_UNT weight rows x
 // FORGE_PPC_UCB blocks, which with four activation rows should fit the L1.
 inline const int g_ppc_kqu = ppc_env_int("FORGE_PPC_KQU", FORGE_PPC_G4, 0, 1);
+// FORGE_PPC_PANPF=1: while a weight tile runs against one activation panel, fetch
+// the next panel from the L2 into the L1, one line per step inside the kernels.
+inline const int g_ppc_panpf = ppc_env_int("FORGE_PPC_PANPF", FORGE_PPC_G4, 0, 1);
+// FORGE_PPC_Q32T=1: prefill of the 32-element-block formats unpacks one weight
+// tile at a time (FORGE_PPC_UNT rows x 2 * FORGE_PPC_UCB block groups) into the
+// layout of FORGE_PPC_Q32R and runs its panel kernel: the same speed-up without a
+// second copy of the model. Used when no Q32R copy exists; bit-identical to it.
+inline const int g_ppc_q32t = ppc_env_int("FORGE_PPC_Q32T", FORGE_PPC_G4, 0, 1);
+// FORGE_PPC_KQU2=1: two weight rows per pass, sharing the activation loads.
+inline const int g_ppc_kqu2 = ppc_env_int("FORGE_PPC_KQU2", FORGE_PPC_G4, 0, 1);
 inline const int g_ppc_kqu_min = ppc_env_int("FORGE_PPC_KQU_MIN", 8, 2, 4096);
 inline const int g_ppc_unt = ppc_env_int("FORGE_PPC_UNT", 12, 1, 64);
 inline const int g_ppc_ucb = ppc_env_int("FORGE_PPC_UCB", 4, 1, 32);

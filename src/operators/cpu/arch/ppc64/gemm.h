@@ -7,6 +7,7 @@
 
 #include "lowbit.h"
 #include "ppc_simd.h"
+#include "scratch.h"
 #include <cstring>
 #include <cmath>
 #include <cstdint>
@@ -66,13 +67,13 @@ static inline void decode_q4_k_scales_vsx(const uint8_t scales[12],
 // M rows of Q8_K activations: 16-byte aligned quants plus bsums and scales.
 struct activations_q8_K {
     int nb;
-    scratch_vec<int8_t> qs;      // [M * nb][256]
-    scratch_vec<int16_t> bsums;  // [M * nb][16]: sums of 16-element groups
-    scratch_vec<float> d;        // [M * nb]
-    scratch_vec<float> d4;       // [M * nb][4]: d replicated (16-byte aligned vector loads)
+    raw_scratch<int8_t> qs;      // [M * nb][256]
+    raw_scratch<int16_t> bsums;  // [M * nb][16]: sums of 16-element groups
+    raw_scratch<float> d;        // [M * nb]
+    raw_scratch<float> d4;       // [M * nb][4]: d replicated (16-byte aligned vector loads)
     // [M * nb][8]: sums of the 32-element sub-blocks k in the order
     // 0, 4, 1, 5, 2, 6, 3, 7 (Q4_K/Q5_K minimums, see kq_mn_order)
-    scratch_vec<int16_t> bsums8;
+    raw_scratch<int16_t> bsums8;
 
     activations_q8_K(const float* a, int M, int K)
         : nb((K + 255) / 256),
@@ -96,7 +97,7 @@ struct activations_q8_K {
             return;
         }
 #endif
-        scratch_vec<block_q8_K> blocks(nb);
+        raw_scratch<block_q8_K> blocks(nb);
         for (int m = m0; m < m1; ++m) {
             quantize_row_q8_K(a + (size_t)m * K, blocks.data(), K);
             for (int i = 0; i < nb; ++i) put_block(blocks[i], (size_t)m * nb + i);
@@ -144,7 +145,7 @@ struct activations_q8_K {
             vec_st(vec_mergeh(mx, mn), 0, d4.data() + (b0 + i) * 4);
         }
         // Pass 2: iscale = -127 / (the signed value of largest magnitude).
-        scratch_vec<float> is4((size_t)nb * 4);
+        raw_scratch<float> is4((size_t)nb * 4);
         scratch_vec<unsigned char> slow(nb, 0);
         for (int i = 0; i < nf; ++i) {
             const float* t = d4.data() + (b0 + i) * 4;
@@ -1372,6 +1373,28 @@ static void kq_tiled(const activations_q8_K& q8, const uint8_t* w, float* out, i
 // ---------------------------------------------------------------------------
 enum { KQU_PANEL = 1024 + 64 + 128 };
 
+// The two-row kernels below are written one instruction at a time: 31 of the 32
+// vector registers are live, and GCC's scheduler otherwise hoists the loads and
+// spills most of them. Volatile asm keeps this order; GCC still picks the registers.
+#define KQ2_LD(v, p, o) __asm__ volatile("lvx %0,%1,%2" : "=v"(v) : "b"(p), "r"(o))
+#define KQ2_LD0(v, p) __asm__ volatile("lvx %0,0,%1" : "=v"(v) : "r"(p))
+#define KQ2_MS(d, x, u, c) __asm__ volatile("vmsummbm %0,%1,%2,%3" : "=v"(d) : "v"(x), "v"(u), "v"(c))
+#define KQ2_PK(d, a, b) __asm__ volatile("vpkuwum %0,%1,%2" : "=v"(d) : "v"(a), "v"(b))
+#define KQ2_MH(i, a, c) __asm__ volatile("vmsumshm %0,%1,%2,%0" : "+v"(i) : "v"(a), "v"(c))
+// Four activation vectors at p against weight vectors U and V; A0-A3 and C0-C3
+// become x * weight + the matching P or R.
+#define KQ2_QUAD(p, U, V, A0, A1, A2, A3, C0, C1, C2, C3, P0, P1, P2, P3, R0, R1, R2, R3) \
+    KQ2_MS(A0, x, U, P0); KQ2_MS(C0, x, V, R0); KQ2_LD(x, p, o32);                       \
+    KQ2_MS(A1, y, U, P1); KQ2_MS(C1, y, V, R1); KQ2_LD(y, p, o48);                       \
+    KQ2_MS(A2, x, U, P2); KQ2_MS(C2, x, V, R2)
+#define KQ2_LAST(U, V, A3, C3, P3, R3) \
+    KQ2_MS(A3, y, U, P3); __asm__ volatile("dcbt 0,%0" : : "r"(pf)); pf += pfs; KQ2_MS(C3, y, V, R3)
+#define KQ2_FOLD(c, d)                                                             \
+    KQ2_PK(a0, a0, b0); KQ2_PK(c0, c0, d0); KQ2_PK(a1, a1, b1); KQ2_PK(c1, c1, d1); \
+    KQ2_MH(i0, a0, c); KQ2_PK(a2, a2, b2); KQ2_MH(k0, c0, d); KQ2_PK(c2, c2, d2);   \
+    KQ2_MH(i1, a1, c); KQ2_PK(a3, a3, b3); KQ2_MH(k1, c1, d); KQ2_PK(c3, c3, d3);   \
+    KQ2_MH(i2, a2, c); KQ2_MH(k2, c2, d); KQ2_MH(i3, a3, c); KQ2_MH(k3, c3, d)
+
 template <bool Q5>
 struct kqu45 {
     static constexpr int BB = Q5 ? 176 : 144;
@@ -1413,6 +1436,79 @@ struct kqu45 {
         vec_st(kq_mn_order(h.mn), 0, lowbit::lb_ptr(b->mn));
         vec_st(h.d, 0, lowbit::lb_ptr(b->d));
         vec_st(h.dmin, 0, lowbit::lb_ptr(b->dmin));
+    }
+    // Two weight rows (b, b + step) x four activation rows: each activation
+    // vector is loaded once for both, which matters because the G4 has one
+    // load unit. Same operations per row as run(), so bit-identical.
+    static __attribute__((noinline)) void run2(const block* b, int step, const uint8_t* p, int nb, kq_vf* acc,
+                                               const uint8_t* pf, long pfs) {
+        const kq_vsi z = vec_splats(0);
+        long o16 = 16, o32 = 32, o48 = 48;  // kept in registers
+        __asm__("" : "+r"(o16), "+r"(o32), "+r"(o48));
+        do {
+            const signed char* q = reinterpret_cast<const signed char*>(p);
+            const unsigned char *u = b->u, *v = b[step].u;
+            const short *sc = b->sc[0], *sd = b[step].sc[0];
+            kq_vsi i0 = z, i1 = z, i2 = z, i3 = z, k0 = z, k1 = z, k2 = z, k3 = z;
+#pragma GCC unroll 4
+            for (int j = 0; j < 4; ++j) {
+                kq_vuc U, V;
+                kq_vsc x, y;
+                kq_vsi a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0, d1, d2, d3;
+                kq_vss c, d;
+                KQ2_LD0(U, u); KQ2_LD0(x, q); KQ2_LD0(V, v); KQ2_LD(y, q, o16);
+                KQ2_QUAD(q, U, V, a0, a1, a2, a3, c0, c1, c2, c3, z, z, z, z, z, z, z, z);
+                q += 64;
+                KQ2_LD0(x, q);
+                KQ2_LAST(U, V, a3, c3, z, z);
+                KQ2_LD(U, u, o16); KQ2_LD(V, v, o16); KQ2_LD(y, q, o16);
+                KQ2_QUAD(q, U, V, a0, a1, a2, a3, c0, c1, c2, c3, a0, a1, a2, a3, c0, c1, c2, c3);
+                q += 64;
+                KQ2_LD0(x, q);
+                KQ2_LAST(U, V, a3, c3, a3, c3);
+                KQ2_LD(U, u, o32); KQ2_LD(V, v, o32); KQ2_LD(y, q, o16);
+                KQ2_QUAD(q, U, V, b0, b1, b2, b3, d0, d1, d2, d3, z, z, z, z, z, z, z, z);
+                q += 64;
+                KQ2_LD0(x, q);
+                KQ2_LAST(U, V, b3, d3, z, z);
+                KQ2_LD(U, u, o48); KQ2_LD(V, v, o48); KQ2_LD(y, q, o16);
+                KQ2_QUAD(q, U, V, b0, b1, b2, b3, d0, d1, d2, d3, b0, b1, b2, b3, d0, d1, d2, d3);
+                q += 64;
+                KQ2_LAST(U, V, b3, d3, b3, d3);
+                u += 64;
+                KQ2_LD0(c, sc);
+                v += 64;
+                KQ2_LD0(d, sd);
+                sc += 8;
+                sd += 8;
+                KQ2_FOLD(c, d);
+            }
+            const float* e = reinterpret_cast<const float*>(q);
+            const short* s = reinterpret_cast<const short*>(q + 64);
+            const kq_vss s0 = vec_ld(0, s), s1 = vec_ld(32, s), s2 = vec_ld(64, s), s3 = vec_ld(96, s);
+            const kq_vf d0 = vec_ld(0, e), d1 = vec_ld(16, e), d2 = vec_ld(32, e), d3 = vec_ld(48, e);
+            kqu_finish(i0, i1, i2, i3, sc, s0, s1, s2, s3, d0, d1, d2, d3, acc);
+            kqu_finish(k0, k1, k2, k3, sd, s0, s1, s2, s3, d0, d1, d2, d3, acc + 4);
+            ++b;
+            p += KQU_PANEL;
+        } while (--nb > 0);
+    }
+    static FORGE_PPC_INLINE void kqu_finish(kq_vsi i0, kq_vsi i1, kq_vsi i2, kq_vsi i3, const short* sc, kq_vss s0,
+                                            kq_vss s1, kq_vss s2, kq_vss s3, kq_vf d0, kq_vf d1, kq_vf d2, kq_vf d3,
+                                            kq_vf* acc) {
+        const kq_vsi z = vec_splats(0);
+        const kq_vf nz = vec_splats(-0.0f);
+        const kq_vss mn = vec_ld(0, sc);
+        const kq_vf d = vec_ld(16, reinterpret_cast<const float*>(sc));
+        const kq_vf dm = vec_ld(32, reinterpret_cast<const float*>(sc));
+        kq_vf A0 = vec_madd(vec_ctf(i0, 0), vec_madd(d, d0, nz), acc[0]);
+        kq_vf A1 = vec_madd(vec_ctf(i1, 0), vec_madd(d, d1, nz), acc[1]);
+        kq_vf A2 = vec_madd(vec_ctf(i2, 0), vec_madd(d, d2, nz), acc[2]);
+        kq_vf A3 = vec_madd(vec_ctf(i3, 0), vec_madd(d, d3, nz), acc[3]);
+        acc[0] = vec_nmsub(vec_ctf(vec_msum(s0, mn, z), 0), vec_madd(dm, d0, nz), A0);
+        acc[1] = vec_nmsub(vec_ctf(vec_msum(s1, mn, z), 0), vec_madd(dm, d1, nz), A1);
+        acc[2] = vec_nmsub(vec_ctf(vec_msum(s2, mn, z), 0), vec_madd(dm, d2, nz), A2);
+        acc[3] = vec_nmsub(vec_ctf(vec_msum(s3, mn, z), 0), vec_madd(dm, d3, nz), A3);
     }
     // One weight row x four activation rows over nb blocks.
     static __attribute__((noinline)) void run(const block* b, const uint8_t* p, int nb, kq_vf* acc) {
@@ -1504,6 +1600,68 @@ struct kqu6 {
         vec_st(s1, 16, lowbit::lb_ptr(b->s16[0]));
         vec_st(q6_d(x), 0, lowbit::lb_ptr(b->d));
     }
+    static FORGE_PPC_INLINE void finish(kq_vsi i0, kq_vsi i1, kq_vsi i2, kq_vsi i3, const short* sc, const short* s,
+                                        const float* e, kq_vf* acc) {
+        const kq_vsi z = vec_splats(0);
+        const kq_vf nz = vec_splats(-0.0f);
+        const __vector unsigned int five = vec_splats(5u);
+        const kq_vss s0 = vec_ld(0, sc), s1 = vec_ld(16, sc);
+        const kq_vf d = vec_ld(32, reinterpret_cast<const float*>(sc));
+        const kq_vsi o0 = vec_msum(vec_ld(16, s), s1, vec_msum(vec_ld(0, s), s0, z));
+        const kq_vsi o1 = vec_msum(vec_ld(48, s), s1, vec_msum(vec_ld(32, s), s0, z));
+        const kq_vsi o2 = vec_msum(vec_ld(80, s), s1, vec_msum(vec_ld(64, s), s0, z));
+        const kq_vsi o3 = vec_msum(vec_ld(112, s), s1, vec_msum(vec_ld(96, s), s0, z));
+        acc[0] = vec_madd(vec_ctf(vec_sub(i0, vec_sl(o0, five)), 0), vec_madd(d, vec_ld(0, e), nz), acc[0]);
+        acc[1] = vec_madd(vec_ctf(vec_sub(i1, vec_sl(o1, five)), 0), vec_madd(d, vec_ld(16, e), nz), acc[1]);
+        acc[2] = vec_madd(vec_ctf(vec_sub(i2, vec_sl(o2, five)), 0), vec_madd(d, vec_ld(32, e), nz), acc[2]);
+        acc[3] = vec_madd(vec_ctf(vec_sub(i3, vec_sl(o3, five)), 0), vec_madd(d, vec_ld(48, e), nz), acc[3]);
+    }
+    // Two weight rows per pass, as kqu45::run2.
+    static __attribute__((noinline)) void run2(const block* b, int step, const uint8_t* p, int nb, kq_vf* acc,
+                                               const uint8_t* pf, long pfs) {
+        const kq_vsi z = vec_splats(0);
+        long o16 = 16, o32 = 32, o48 = 48;  // kept in registers
+        __asm__("" : "+r"(o16), "+r"(o32), "+r"(o48));
+        do {
+            const signed char* q = reinterpret_cast<const signed char*>(p);
+            const block* bb = b + step;
+            const short *sc = b->sc[0], *sd = bb->sc[0];
+            kq_vsi i0 = z, i1 = z, i2 = z, i3 = z, k0 = z, k1 = z, k2 = z, k3 = z;
+            const signed char* qa = q;
+            const unsigned char *u = b->u, *v = bb->u;
+#pragma GCC unroll 8
+            for (int k = 0; k < 8; ++k) {
+                // From chunk k to the next in the order 0, 4, 1, 5, 8, 12, 9, 13.
+                const int up = k == 3 ? 48 : k & 1 ? -48 : 64;
+                kq_vuc U, V;
+                kq_vsc x, y;
+                kq_vsi a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0, d1, d2, d3;
+                kq_vss c, d;
+                KQ2_LD0(U, u); KQ2_LD0(x, qa); KQ2_LD0(V, v); KQ2_LD(y, qa, o16);
+                KQ2_QUAD(qa, U, V, a0, a1, a2, a3, c0, c1, c2, c3, z, z, z, z, z, z, z, z);
+                qa += 128;
+                KQ2_LD0(x, qa);
+                KQ2_LAST(U, V, a3, c3, z, z);
+                KQ2_LD(U, u, o32); KQ2_LD(V, v, o32); KQ2_LD(y, qa, o16);
+                KQ2_QUAD(qa, U, V, b0, b1, b2, b3, d0, d1, d2, d3, z, z, z, z, z, z, z, z);
+                qa += 4 * up - 128;
+                KQ2_LAST(U, V, b3, d3, z, z);
+                u += up;
+                KQ2_LD0(c, sc);
+                v += up;
+                KQ2_LD0(d, sd);
+                sc += 8;
+                sd += 8;
+                KQ2_FOLD(c, d);
+            }
+            const float* e = reinterpret_cast<const float*>(q + 1024);
+            const short* s = reinterpret_cast<const short*>(q + 1088);
+            finish(i0, i1, i2, i3, sc, s, e, acc);
+            finish(k0, k1, k2, k3, sd, s, e, acc + 4);
+            ++b;
+            p += KQU_PANEL;
+        } while (--nb > 0);
+    }
     static __attribute__((noinline)) void run(const block* b, const uint8_t* p, int nb, kq_vf* acc) {
         const kq_vsi z = vec_splats(0);
         const kq_vf nz = vec_splats(-0.0f);
@@ -1556,7 +1714,7 @@ static void kqu_tiled(const activations_q8_K& q8, const uint8_t* w, float* out, 
     typedef typename F::block block;
     const int nb = q8.nb, np = (M + 3) / 4;
     const size_t row_bytes = (size_t)nb * F::BB, pbytes = (size_t)nb * KQU_PANEL;
-    scratch_vec<uint8_t> pan((size_t)np * pbytes);
+    raw_scratch<uint8_t> pan((size_t)np * pbytes);
     cpu::parallel_for_chunks(np, 1, [&](int p0, int p1) {
         for (int p = p0; p < p1; ++p)
             for (int i = 0; i < nb; ++i) {
@@ -1577,8 +1735,8 @@ static void kqu_tiled(const activations_q8_K& q8, const uint8_t* w, float* out, 
     // Four-row panels per tile: a tile's activations stay in the L2.
     const int PT = ppc_auto_mt(pbytes / 4, (size_t)NT * CB * sizeof(block)) / 4;
     cpu::parallel_for_chunks(N, NT, [&](int n0, int n1) {
-        scratch_vec<block> tile((size_t)NT * CB);
-        scratch_vec<kq_vf> buf((size_t)4 * PT * NT);
+        raw_scratch<block> tile((size_t)NT * CB);
+        raw_scratch<kq_vf> buf((size_t)4 * PT * NT);
         for (int nt = n0; nt < n1; nt += NT) {
             const int nw = nt + NT < n1 ? NT : n1 - nt;
             for (int pt = 0; pt < np; pt += PT) {
@@ -1599,7 +1757,19 @@ static void kqu_tiled(const activations_q8_K& q8, const uint8_t* w, float* out, 
                     for (int p = 0; p < pw; ++p) {
                         const uint8_t* a = pan.data() + (size_t)(pt + p) * pbytes + (size_t)i0 * KQU_PANEL;
                         kq_vf* acc = buf.data() + (size_t)4 * p * nw;
-                        for (int n = 0; n < nw; ++n, acc += 4) F::run(tile.data() + (size_t)n * CB, a, cb, acc);
+                        int n = 0;
+                        // What the next panel iteration reads, spread over this one's calls
+                        // (16 lines per block and call).
+                        const uint8_t* nx = p + 1 < pw ? a + pbytes
+                                          : pan.data() + (size_t)pt * pbytes + (size_t)(i0 + cb) * KQU_PANEL;
+                        const uint8_t* nxe = nx + (size_t)cb * KQU_PANEL;
+                        if (!g_ppc_panpf || (p + 1 == pw && i0 + 2 * cb > nb)) nxe = nx = a;
+                        if (g_ppc_kqu2)
+                            for (; n + 2 <= nw; n += 2, acc += 8, nx += 512 * cb) {
+                                const bool on = nx < nxe;
+                                F::run2(tile.data() + (size_t)n * CB, CB, a, cb, acc, on ? nx : a, on ? 32 : 0);
+                            }
+                        for (; n < nw; ++n, acc += 4) F::run(tile.data() + (size_t)n * CB, a, cb, acc);
                     }
                 }
                 for (int p = 0; p < pw; ++p)
