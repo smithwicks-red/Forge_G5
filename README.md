@@ -1,13 +1,17 @@
-# forge-cli for G4 Leopard (test 1)
+# Forge for the PowerBook G4: prebuilt downloads
 
-**Built with AI help:** Claude diagnosed the bug, made the fix and cross-compiled this binary.
+**AI disclosure:** these builds and benchmarks were made with an AI assistant
+(Claude, by Anthropic). The code was tested in a G4 emulator. The Mac programs
+themselves had not been run on a real Mac when they were posted.
 
-Test build of `forge-cli` for a PowerPC G4 (7450 family) on Mac OS X 10.5 Leopard. No MacPorts needed to run it.
+For a PowerPC G4 (7450 family). MacPorts is not needed. This branch only holds
+downloads: don't merge it. The source is on branch `g4`.
 
-Fixes a bus error on the first reply with models that have no `output.weight` tensor, such as Llama 3.2 1B.
+| File | What | MD5 |
+| --- | --- | --- |
+| `forge-g4-build2.tar.gz` | Test build 2, for 10.5.8 and 10.4.11, with benchmarks (`run-tests.sh`) | `f56df05d58eb4ae7714a2461789f9643` |
+| `forge-g4-leopard.tar.gz` | Test build 1, for 10.5: the baseline | `a7b68cd7ef917ef8e0527a5e854cec69` |
 
-The same source, built for Linux, ran correctly in a G4 emulator. This Mac binary had not been run on a real Mac when it was posted.
-
-Based on Forge `f90e765` plus the forge-llm 0.5.0-20261013_2 patches from macos-powerpc/powerpc-ports. The fix is included as a patch file.
-
-MD5: `a7b68cd7ef917ef8e0527a5e854cec69`
+Test build 2 is based on `g5-all`. Neither build has been timed yet.
+Build 1 fixes a crash on models with no `output.weight`, such as Llama 3.2 1B.
+Build 2 also loads Llama 3.2's position data, which build 1 ignores.
