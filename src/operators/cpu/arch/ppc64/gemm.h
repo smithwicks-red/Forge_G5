@@ -8,6 +8,7 @@
 #include "lowbit.h"
 #include "ppc_simd.h"
 #include "scratch.h"
+#include "tiled.h"
 #include <cstring>
 #include <cmath>
 #include <cstdint>
@@ -130,6 +131,7 @@ struct activations_q8_K {
             const float* p = a + (size_t)i * 256;
             vf mx = ppc_load(p), mn = mx, mx2 = ppc_load(p + 4), mn2 = mx2;
             for (int j = 8; j < 256; j += 8) {
+                if (g_ppc_pf_bytes) __builtin_prefetch(p + j + 64);
                 const vf x = ppc_load(p + j), y = ppc_load(p + j + 4);
                 mx = vec_max(mx, x);
                 mn = vec_min(mn, x);
@@ -182,6 +184,10 @@ struct activations_q8_K {
             vi g[4];
             for (int j = 0; j < 16; ++j) {
                 const float* s = p + 16 * j;
+                if (g_ppc_pf_bytes) {
+                    __builtin_prefetch(s + 48);
+                    __builtin_prefetch(s + 56);
+                }
                 const vi i0 = vec_sub((vi)vec_madd(ppc_load(s), isv, magic), mbits);
                 const vi i1 = vec_sub((vi)vec_madd(ppc_load(s + 4), isv, magic), mbits);
                 const vi i2 = vec_sub((vi)vec_madd(ppc_load(s + 8), isv, magic), mbits);
@@ -1710,10 +1716,54 @@ struct kqu6 {
 };
 
 template <typename F>
+struct kqu_ops {
+    static constexpr int PB = KQU_PANEL, UB = sizeof(typename F::block), PF = 512;
+    typedef typename F::block block;
+    const activations_q8_K& q8;
+    const uint8_t* w;
+    size_t row_bytes;
+    float* out;
+    int M, N, CU;
+    void pack(int p, int i, uint8_t* dst) const {
+        signed char* o = reinterpret_cast<signed char*>(dst);
+        for (int r = 0; r < 4; ++r) {
+            const int m = 4 * p + r < M ? 4 * p + r : M - 1;  // pad with the last row
+            const signed char* q = q8.q(m, i);
+            for (int c = 0; c < 16; ++c) vec_st(vec_ld(16 * c, q), 64 * c + 16 * r, o);
+            vec_st((kq_vsc)vec_ld(0, q8.scale4(m, i)), 1024 + 16 * r, o);
+            const int16_t* s = F::B8 ? q8.bs8(m, i) : q8.bs(m, i);
+            vec_st((kq_vsc)vec_ld(0, s), 1088 + 32 * r, o);
+            if (!F::B8) vec_st((kq_vsc)vec_ld(16, s), 1104 + 32 * r, o);
+        }
+    }
+    void touch(int n, int i, int cb, int tag) const {
+        ppc_touch_row(w + (size_t)n * row_bytes + (size_t)i * F::BB, (size_t)cb * F::BB, tag);
+    }
+    void unpack(int n, int i, int cb, uint8_t* t) const {
+        const uint8_t* x = w + (size_t)n * row_bytes + (size_t)i * F::BB;
+        for (int k = 0; k < cb; ++k) F::unpack(x + (size_t)k * F::BB, reinterpret_cast<block*>(t) + k);
+    }
+    void run2(const uint8_t* t, size_t, const uint8_t* a, int cb, kq_vf* acc, const uint8_t* pf, long pfs) const {
+        F::run2(reinterpret_cast<const block*>(t), CU, a, cb, acc, pf, pfs);
+    }
+    void run1(const uint8_t* t, const uint8_t* a, int cb, kq_vf* acc) const {
+        F::run(reinterpret_cast<const block*>(t), a, cb, acc);
+    }
+    void store(int p, int n, const kq_vf* acc) const {
+        for (int r = 0; r < 4 && 4 * p + r < M; ++r) ppc_hsum_store(acc[r], out + (size_t)(4 * p + r) * N + n);
+    }
+};
+
+template <typename F>
 static void kqu_tiled(const activations_q8_K& q8, const uint8_t* w, float* out, int M, int N) {
     typedef typename F::block block;
     const int nb = q8.nb, np = (M + 3) / 4;
     const size_t row_bytes = (size_t)nb * F::BB, pbytes = (size_t)nb * KQU_PANEL;
+    if (g_ppc_kqu2 && ppc_use_tiled3((size_t)np * pbytes)) {
+        const kqu_ops<F> op{q8, w, row_bytes, out, M, N, g_ppc_ucb};
+        ppc_tiled3(op, M, N, nb);
+        return;
+    }
     raw_scratch<uint8_t> pan((size_t)np * pbytes);
     cpu::parallel_for_chunks(np, 1, [&](int p0, int p1) {
         for (int p = p0; p < p1; ++p)

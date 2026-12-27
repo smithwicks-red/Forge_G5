@@ -4,6 +4,7 @@
 
 #include "ppc_simd.h"
 #include "scratch.h"
+#include "tiled.h"
 #include <cstdint>
 #include <cstring>
 #include <cmath>
@@ -158,6 +159,8 @@ struct activations_q8_32 {
         raw_scratch<float> am((size_t)nb * 4), rid(nb);
         for (int i = 0; i < nb; ++i) {
             const float* p = a + (size_t)i * 32;
+            if (g_ppc_pf_bytes)
+                for (int b = 64; b < 96; b += 8) __builtin_prefetch(p + b);
             vu m0 = vec_and((vu)ppc_load(p), sm), m1 = vec_and((vu)ppc_load(p + 4), sm);
             vu m2 = vec_and((vu)ppc_load(p + 8), sm), m3 = vec_and((vu)ppc_load(p + 12), sm);
             m0 = vec_max(m0, vec_and((vu)ppc_load(p + 16), sm));
@@ -870,11 +873,11 @@ static FORGE_PPC_INLINE void q32_x4_finish(const uint8_t* row, const activations
 constexpr int Q32_PANEL_GROUP = 640;
 
 template <int SHIFT>
-static inline void q32_panel_pack(const activations_q8_32* const* q, int nb4, uint8_t* dst) {
+static inline void q32_panel_pack(const activations_q8_32* const* q, int nb4, uint8_t* dst, int from = 0) {
     typedef __vector unsigned int vui;
     const __vector signed int zero = vec_splats(0);
     const __vector unsigned int sh = vec_splats((unsigned int)SHIFT);
-    for (int i = 0; i < nb4; i += 4, dst += Q32_PANEL_GROUP) {
+    for (int i = from; i < from + nb4; i += 4, dst += Q32_PANEL_GROUP) {
         for (int r = 0; r < 4; ++r) {
             uint8_t* o = dst + 16 * r;
             if (q[r] == nullptr) {
@@ -903,7 +906,8 @@ static inline void q32_panel_pack(const activations_q8_32* const* q, int nb4, ui
 // acc[0..3]: row g0 x activation rows 0..3, acc[4..7]: row g1.
 template <bool TWO>
 static FORGE_PPC_NOSCHED void q32_panel_kernel(const uint8_t* g0, const uint8_t* g1, const uint8_t* p,
-                                               int ng, __vector float* acc) {
+                                               int ng, __vector float* acc,
+                                               const uint8_t* pf = nullptr, long pfs = 0) {
     typedef __vector signed int vi;
     typedef __vector signed char vc;
     typedef __vector unsigned char vuc;
@@ -922,6 +926,10 @@ static FORGE_PPC_NOSCHED void q32_panel_kernel(const uint8_t* g0, const uint8_t*
             const vuc w0 = vec_ld(16 * j, g0);
             const vuc w1 = TWO ? vec_ld(16 * j, g1) : w0;
             const vc x0 = vec_ld(0, pj), x1 = vec_ld(16, pj), x2 = vec_ld(32, pj), x3 = vec_ld(48, pj);
+            if (TWO && pfs) {
+                __asm__ volatile("dcbt 0,%0" : : "r"(pf));
+                pf += pfs;
+            }
             s0 = ppc_msum_u8s8(w0, x0, s0);
             if (TWO) t0 = ppc_msum_u8s8(w1, x0, t0);
             s1 = ppc_msum_u8s8(w0, x1, s1);
@@ -961,6 +969,48 @@ static FORGE_PPC_NOSCHED void q32_panel_kernel(const uint8_t* g0, const uint8_t*
     if (TWO) { acc[4] = b0; acc[5] = b1; acc[6] = b2; acc[7] = b3; }
 }
 
+template <int BB, int SHIFT, typename Body>
+struct q32_ops {
+    static constexpr int PB = Q32_PANEL_GROUP, UB = 144, PF = 256;
+    const std::vector<std::unique_ptr<activations_q8_32>>& q8;
+    const uint8_t* w;
+    size_t row_bytes;
+    float* out;
+    int M, N, nb, nb4, CU;
+    void pack(int p, int g, uint8_t* dst) const {
+        const activations_q8_32* qq[4];
+        for (int r = 0; r < 4; ++r) qq[r] = 4 * p + r < M ? q8[4 * p + r].get() : nullptr;
+        q32_panel_pack<SHIFT>(qq, 4, dst, 4 * g);
+    }
+    void touch(int n, int g, int cg, int tag) const {
+        ppc_touch_row(w + (size_t)n * row_bytes + (size_t)g * 4 * BB, (size_t)cg * 4 * BB, tag);
+    }
+    void unpack(int n, int g, int cg, uint8_t* t) const {
+        q32r_pack_row<BB, SHIFT, Body>(w + (size_t)n * row_bytes + (size_t)g * 4 * BB, 4 * cg, t);
+    }
+    void run2(const uint8_t* t, size_t ws, const uint8_t* a, int cg, __vector float* acc, const uint8_t* pf,
+              long pfs) const {
+        q32_panel_kernel<true>(t, t + ws, a, cg, acc, pf, pfs);
+    }
+    void run1(const uint8_t* t, const uint8_t* a, int cg, __vector float* acc) const {
+        q32_panel_kernel<false>(t, t, a, cg, acc);
+    }
+    void store(int p, int n, const __vector float* v) const {
+        const __vector float z = vec_splats(0.0f);
+        alignas(16) float r[4];
+        vec_st(ppc_reduce4_f32(vec_add(v[0], z), vec_add(v[1], z), vec_add(v[2], z), vec_add(v[3], z)), 0, r);
+        for (int k = 0; k < 4 && 4 * p + k < M; ++k) {
+            float s = r[k];
+            if (nb4 != nb) {
+                const activations_q8_32& q = *q8[4 * p + k];
+                s += q32_tail<BB, SHIFT>(w + (size_t)n * row_bytes + (size_t)nb4 * BB,
+                                         q.qs.data() + (size_t)nb4 * 32, q, nb4, Body{});
+            }
+            out[(size_t)(4 * p + k) * N + n] = s;
+        }
+    }
+};
+
 // out[M, N] = a[M, K] * w^T from the repacked rows wr (q32r_get): the L1-blocked
 // loop order of gemv_q32_transB_ppc over activation panels.
 template <int BB, int SHIFT, typename Body>
@@ -968,6 +1018,13 @@ static inline void gemm_q32_panel(const float* a, const uint8_t* w, const uint8_
                                   float* out, int M, int K, int N) {
     const int nb = K / 32, nb4 = nb & ~3, ng = nb4 / 4, np = (M + 3) / 4;
     const size_t row_bytes = (size_t)nb * BB, pbytes = (size_t)ng * Q32_PANEL_GROUP;
+    if (wr == nullptr && ppc_use_tiled3((size_t)np * pbytes)) {
+        std::vector<std::unique_ptr<activations_q8_32>> q8(M);
+        cpu::parallel_for(M, [&](int m) { q8[m].reset(new activations_q8_32(a + (size_t)m * K, K)); });
+        const q32_ops<BB, SHIFT, Body> op{q8, w, row_bytes, out, M, N, nb, nb4, 2 * g_ppc_ucb};
+        ppc_tiled3(op, M, N, ng);
+        return;
+    }
     raw_scratch<uint8_t> pan((size_t)np * pbytes);
     std::vector<std::unique_ptr<activations_q8_32>> q8(M);
     cpu::parallel_for_chunks(np, 1, [&](int p0, int p1) {

@@ -36,7 +36,12 @@ old defaults.
 | `FORGE_PPC_TLB` | 1 | The chip drops a prefetch to a page whose address it has not looked up. Look the next page up first: 1 = one-line `dst`, 2 = a load, 0 = off. |
 | `FORGE_PPC_DST` | 0 | 1 or 2: `dst` / `dstt` hardware streams instead of `dcbt`. |
 | `FORGE_PPC_KQU` | 1 | Prompt reading for Q4_K, Q5_K and Q6_K: unpack each weight tile once, then run all prompt rows against it. For `FORGE_PPC_KQU_MIN` (8) or more rows. |
-| `FORGE_PPC_UNT`, `FORGE_PPC_UCB` | 12, 4 | Size of that tile: weight rows x blocks. |
+| `FORGE_PPC_KQU2` | 1 | Two weight rows per pass in that kernel. |
+| `FORGE_PPC_Q32T` | 1 | The same tile unpacking for Q8_0, Q4_0 and Q5_0 prompts (many "Q4_K_M" files hold Q5_0 when the model's width is not a multiple of 256). |
+| `FORGE_PPC_UNT`, `FORGE_PPC_UCB` | 16, 2 | Size of that tile: weight rows x blocks. |
+| `FORGE_PPC_UNC`, `FORGE_PPC_UMT` | 64, 96 | Weight rows x prompt rows per L2 block in the three-level loop (`tiled.h`). `UNC=0` turns it off. |
+| `FORGE_PPC_PANPF` | 1 | Fetch the next activation panel while working on this one. |
+| `FORGE_PPC_SCRATCH` | 1 | Do not clear scratch buffers (0 = clear, 2 = fill with garbage, for tests). |
 | `FORGE_PPC_L2KB` | 384 | L2 space a prompt tile may fill (576 on the G5). |
 | `FORGE_DEFAULT_CTX` | 2048 | Context when `-c` is not given, on 32-bit builds. 0 = the model's own length. |
 | `FORGE_KV_RESERVE_MB` | 64 | Memory held back when sizing the context (256 elsewhere). The old value left a 2 GB Mac with 256 tokens. |
@@ -44,6 +49,20 @@ old defaults.
 `g4/tests/cycle_model.py` estimates cycles for a compiled loop. For 1024
 multiply-adds of prompt reading, with all data in the L1: Q4_K 175 -> 116,
 Q5_K 208 -> 116, Q6_K 249 -> 128. It is a model, not a measurement.
+
+## Measured on a PowerBook G4 (7447A, 1.67 GHz, Leopard), test build 4
+
+167-token prompt, 32 generated tokens, one or two runs each. Tokens per second:
+
+| Model | Prompt, build 1 | Prompt, build 4 | Reply, build 1 | Reply, build 4 |
+| --- | --- | --- | --- | --- |
+| Qwen2.5 0.5B Q4_K_M | 5.8 | 14 | 1.5 | 2.5 |
+| Qwen2.5 0.5B Q8_0 | 6.2 | 14 | 1.1 | 2.0 |
+| Llama 3.2 1B Q4_K_M | 2.3 | 5.2 | 0.7 | 1.3 |
+
+Weights stream at 1.10 GB/s of the bus's 1.33 GB/s peak (0.60 with the G5
+settings). The cycle model above was too optimistic: the inner kernel takes about
+150 cycles from the L1 where the model says 116.
 
 ## Test in the emulator
 

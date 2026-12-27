@@ -545,6 +545,15 @@ static FORGE_PPC_INLINE void ppc_pf_next_row(const uint8_t* p) {
 // FORGE_PPC_KQU_MIN or more rows. Tile: FORGE_PPC_UNT weight rows x
 // FORGE_PPC_UCB blocks, which with four activation rows should fit the L1.
 inline const int g_ppc_kqu = ppc_env_int("FORGE_PPC_KQU", FORGE_PPC_G4, 0, 1);
+// FORGE_PPC_UNC: weight rows per L2 block in the three-level prompt loop of
+// tiled.h (0 = the two-level loops), FORGE_PPC_UMT: prompt rows per block.
+inline const int g_ppc_unc = ppc_env_int("FORGE_PPC_UNC", FORGE_PPC_G4 ? 64 : 0, 0, 512);
+inline const int g_ppc_umt = ppc_env_int("FORGE_PPC_UMT", 96, 4, 1024);
+// Prompts whose panels all fit FORGE_PPC_L2KB keep the two-level loops, which
+// are up to 15% faster there; past that the three-level loop is up to 1.7x faster.
+static inline bool ppc_use_tiled3(size_t panel_bytes) {
+    return g_ppc_unc > 0 && panel_bytes > (size_t)g_ppc_l2kb << 10;
+}
 // FORGE_PPC_PANPF=1: while a weight tile runs against one activation panel, fetch
 // the next panel from the L2 into the L1, one line per step inside the kernels.
 inline const int g_ppc_panpf = ppc_env_int("FORGE_PPC_PANPF", FORGE_PPC_G4, 0, 1);
@@ -556,8 +565,8 @@ inline const int g_ppc_q32t = ppc_env_int("FORGE_PPC_Q32T", FORGE_PPC_G4, 0, 1);
 // FORGE_PPC_KQU2=1: two weight rows per pass, sharing the activation loads.
 inline const int g_ppc_kqu2 = ppc_env_int("FORGE_PPC_KQU2", FORGE_PPC_G4, 0, 1);
 inline const int g_ppc_kqu_min = ppc_env_int("FORGE_PPC_KQU_MIN", 8, 2, 4096);
-inline const int g_ppc_unt = ppc_env_int("FORGE_PPC_UNT", 12, 1, 64);
-inline const int g_ppc_ucb = ppc_env_int("FORGE_PPC_UCB", 4, 1, 32);
+inline const int g_ppc_unt = ppc_env_int("FORGE_PPC_UNT", 16, 1, 64);
+inline const int g_ppc_ucb = ppc_env_int("FORGE_PPC_UCB", 2, 1, 32);
 
 }  // namespace cpu
 }  // namespace forge

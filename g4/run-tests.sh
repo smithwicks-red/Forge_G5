@@ -30,7 +30,7 @@ LOG="$OUT/forge-g4-results-$(date +%Y%m%d-%H%M%S).txt"
 say() { echo "$@" | tee -a "$LOG"; }
 
 {
-  echo "Forge G4 test build 3, log format 2"
+  echo "Forge G4 test build 4, log format 2"
   date
   echo "== system"
   sw_vers
@@ -79,16 +79,25 @@ if [ "$ONLY" != model ]; then
   done
   if better $V5 $VB 1.02; then BEST=$G5; VB=$V5; fi
   say "T decode q6_K  $(rate q6_K 1 ram 2 $G5) GB/s with the G5 pattern, $(rate q6_K 1 ram 2 $BEST) with the best for q4_K"
-  # Prompt reading: weights in the L2, 32 rows. MAC per cycle, higher is better.
-  VP=$(rate q4_K 32 l2 4 FORGE_PPC_KQU=0)
-  say "T prefill q4_K $VP MAC/cycle  FORGE_PPC_KQU=0  (the old kernel)"
-  PBEST="FORGE_PPC_KQU=0"
-  for S in "FORGE_PPC_UNT=12 FORGE_PPC_UCB=4" "FORGE_PPC_UNT=8 FORGE_PPC_UCB=4" "FORGE_PPC_UNT=16 FORGE_PPC_UCB=4" \
-           "FORGE_PPC_UNT=24 FORGE_PPC_UCB=2" "FORGE_PPC_UNT=6 FORGE_PPC_UCB=8" "FORGE_PPC_UNT=32 FORGE_PPC_UCB=8"; do
-    X=$(rate q4_K 32 l2 4 FORGE_PPC_KQU=1 $S); say "T prefill q4_K $X MAC/cycle  FORGE_PPC_KQU=1 $S"
-    if better $X $VP 1.02; then PBEST="FORGE_PPC_KQU=1 $S"; VP=$X; fi
+  # Prompt reading: a 168-token prompt against a matrix of real size, so the
+  # caches are used as in a model. MAC per cycle, higher is better.
+  prate() {
+    F=$1; K=$2; N=$3; shift 3
+    env "$@" "$B/bench_prompt" "$MHZ" $F 168 $K $N 2>/dev/null | awk '{printf "%.4f\n", $5}'
+  }
+  OLDP="FORGE_PPC_KQU=0 FORGE_PPC_Q32T=0"
+  say "T prefill q4_K $(prate q4_K 8192 1024 $OLDP) MAC/cycle  (the old kernels)"
+  PBEST="FORGE_PPC_UNT=16 FORGE_PPC_UCB=2 FORGE_PPC_UNC=64 FORGE_PPC_UMT=96"
+  VP=$(prate q4_K 8192 1024 $PBEST); say "T prefill q4_K $VP MAC/cycle  $PBEST"
+  for S in "FORGE_PPC_UNT=8 FORGE_PPC_UCB=2 FORGE_PPC_UNC=64 FORGE_PPC_UMT=96" "FORGE_PPC_UNT=24 FORGE_PPC_UCB=2 FORGE_PPC_UNC=72 FORGE_PPC_UMT=96" \
+           "FORGE_PPC_UNT=16 FORGE_PPC_UCB=2 FORGE_PPC_UNC=64 FORGE_PPC_UMT=64" "FORGE_PPC_UNT=16 FORGE_PPC_UCB=2 FORGE_PPC_UNC=96 FORGE_PPC_UMT=64" \
+           "FORGE_PPC_UNT=16 FORGE_PPC_UCB=1 FORGE_PPC_UNC=64 FORGE_PPC_UMT=96" "FORGE_PPC_UNT=16 FORGE_PPC_UCB=3 FORGE_PPC_UNC=64 FORGE_PPC_UMT=64"; do
+    X=$(prate q4_K 8192 1024 $S); say "T prefill q4_K $X MAC/cycle  $S"
+    if better $X $VP 1.02; then PBEST=$S; VP=$X; fi
   done
-  say "T prefill q6_K $(rate q6_K 32 l2 4 FORGE_PPC_KQU=0) MAC/cycle with the old kernel, $(rate q6_K 32 l2 4 $PBEST) with the best for q4_K"
+  for f in "q6_K 8192 512" "q5_0 4864 896" "q8_0 4864 896"; do
+    say "T prefill ${f%% *} $(prate $f $OLDP) MAC/cycle with the old kernels, $(prate $f $PBEST) with the best for q4_K"
+  done
   if better $VB 0 1; then
     for x in $BEST $PBEST; do echo $x; done > "$D/tuned.env"
     say "T best: $BEST $PBEST"
@@ -119,13 +128,13 @@ if [ -n "$MODEL" ]; then
   }
   TUNED=$(cat "$D/tuned.env" 2>/dev/null | tr '\n' ' ')
   say "tuned settings: ${TUNED:-none, using the built-in ones}"
-  OLDSET="FORGE_PPC_LINE=128 FORGE_PPC_PF=768 FORGE_PPC_TLB=0 FORGE_PPC_KQU=0 FORGE_PPC_L2KB=576"
+  OLDSET="FORGE_PPC_LINE=128 FORGE_PPC_PF=768 FORGE_PPC_TLB=0 FORGE_PPC_KQU=0 FORGE_PPC_Q32T=0 FORGE_PPC_SCRATCH=0 FORGE_PPC_L2KB=576"
   run() {
     case $1 in
       1) [ -n "$OLD" ] && one "baseline, test build 1" "$OLD" "A=1" ;;
-      2) one "build 3 with the G5 settings" "$B/forge-cli" "$OLDSET" ;;
-      3) one "build 3, tuned" "$B/forge-cli" "A=1 $TUNED" ;;
-      4) one "build 3, tuned, speculation" "$B/forge-cli" "A=1 $TUNED" "--spec --spec-draft 3 --spec-stats" ;;
+      2) one "build 4 with the G5 settings" "$B/forge-cli" "$OLDSET" ;;
+      3) one "build 4, tuned" "$B/forge-cli" "A=1 $TUNED" ;;
+      4) one "build 4, tuned, speculation" "$B/forge-cli" "A=1 $TUNED" "--spec --spec-draft 3 --spec-stats" ;;
     esac
   }
   R=1
